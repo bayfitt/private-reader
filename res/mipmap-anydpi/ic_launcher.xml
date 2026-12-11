@@ -1,0 +1,1 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android"><item><shape android:shape="rectangle"><solid android:color="#321D19"/><corners android:radius="20dp"/></shape></item><item android:drawable="@drawable/book_compass"/></layer-list>

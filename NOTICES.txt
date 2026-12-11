@@ -1,0 +1,23 @@
+Private Reader
+
+The app retrieves texts on demand from a server you pair. Available editions and source notices come from that server.
+
+Native dependencies and licenses (versions pinned by Cargo.lock):
+Krilla 0.8.2: MIT OR Apache-2.0; positioned vector PDF with embedded fonts.
+Rustybuzz: MIT; a Rust port of HarfBuzz (MIT).
+Fontdue: MIT OR Apache-2.0 OR Zlib.
+SHA-2 / RustCrypto: MIT OR Apache-2.0.
+Serde, serde_json, JNI-rs: MIT OR Apache-2.0.
+html-escape: MIT. unicode-segmentation: MIT OR Apache-2.0.
+Transitive crate license metadata is in Cargo.lock's corresponding crate sources.
+The Rust standard library is MIT OR Apache-2.0.
+
+Noto Sans / Noto Sans Hebrew / Noto Serif / Noto Serif Hebrew and the project-derived cantillation faces retain
+their embedded copyright and license name-table records. See FONT-LICENSES.txt
+in the project for extracted font copyright/license metadata and provenance.
+The custom faces are existing private-reader inputs, not newly published fonts.
+
+Color temperature uses the unmodified CIE 1931 2 degree colour-matching functions.
+International Commission on Illumination (CIE), 2019, DOI 10.25039/CIE.DS.xvudnb9b.
+Dataset: https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer
+Dataset license: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/

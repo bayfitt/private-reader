@@ -1,0 +1,11 @@
+target/
+out/
+*.apk
+*.efi
+*.sqfs
+*.key
+*.p12
+*.password
+*.sqlite
+allowed_clients
+enrollment-verifier

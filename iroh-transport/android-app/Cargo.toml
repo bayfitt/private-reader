@@ -1,0 +1,19 @@
+[package]
+name = "private-reader-iroh-android"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "reader_iroh"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+iroh.workspace = true
+nostr.workspace = true
+postcard.workspace = true
+reader-shared.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

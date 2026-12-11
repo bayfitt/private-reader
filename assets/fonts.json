@@ -1,0 +1,118 @@
+[
+  {
+    "id": "trope-sans",
+    "sha256": "70a3652d794ccb511e94f99962f5277d99163f1488271fc6167d309ff85909fe",
+    "bytes": 361724
+  },
+  {
+    "id": "trope-serif",
+    "sha256": "30e73eec797d12dba48e7f875ea21cf2d263f1c53f86beeb1027687e818947d6",
+    "bytes": 676048
+  },
+  {
+    "id": "hebrew",
+    "sha256": "f0cd034c0770f97645a55826d264aebec61aff3bb5753c34c6fc1342a26038bf",
+    "source_woff2_sha256": "d26bfa24ecf593f44ce2807f47a16dd12794cdaa3473bcf1384c9c4cfd1cf966",
+    "bytes": 26720
+  },
+  {
+    "id": "regular",
+    "sha256": "99ed0ffc6f046006710098611c493b3258741f196728b893df5aa60b79f70534",
+    "source_woff2_sha256": "055999aba0eda399f62743576961edb5b0377d547c9a3d85a21a3ea424a4c090",
+    "bytes": 326752
+  },
+  {
+    "id": "latin-serif",
+    "sha256": "9d7583b7dc9e812afd32a14280c5cac3160012efe50c8d08938f4fea266ff67f",
+    "bytes": 588876
+  },
+  {
+    "id": "hebrew-serif",
+    "sha256": "789b7e7e3ff4d95a5e105872a385db12c50c08b60ad5b773d25a3bec86621abf",
+    "bytes": 31172
+  },
+  {
+    "id": "ezra-sil-sr",
+    "sha256": "9794bf85dfe22ed7c87a3765b647987e1b87f11b6b082711d64567855ed61b35",
+    "family": "Ezra SIL SR",
+    "source": "https://software.sil.org/downloads/r/ezra/EzraSIL-2.51.zip",
+    "version": "2.51"
+  },
+  {
+    "id": "source-fallback-0",
+    "sha256": "8c67eaa2f0086872628fc3f7f760386f83c8be5c5e9a1ba3a38891237b2ac7cb",
+    "source": "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+    "family": "NotoNaskhArabic-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-1",
+    "sha256": "876598db5f1e3bef2bc77c4d94c5b0d5d2c1620be4878a06f18fb5434e331688",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "family": "NotoSansSymbols2-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-2",
+    "sha256": "49917b4472e91dfb37291ef4f4821957f4225edaddb6100b1d8736df3910b237",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansSyriac-Regular.ttf",
+    "family": "NotoSansSyriac-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-3",
+    "sha256": "8242bd1e55368b27e32455260754cf9aa58f3ad7ea80664b66c21f1b09910d6c",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+    "family": "NotoSansMath-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-4",
+    "sha256": "24b615ceb7d50a2c09060664ca9e24a160c9beb6bfca0563e8359369a4bc0993",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    "family": "NotoSansSymbols-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-5",
+    "sha256": "9681bb92c70f4ff74a6a004a139719b6778dfabfcad17cec978a9601d9c69d29",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansCoptic-Regular.ttf",
+    "family": "NotoSansCoptic-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-6",
+    "sha256": "6b692c4b6d15ccf59f1c1fe8d11cb8a92f51960f3e9f1f523781755a3af7e29f",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "family": "NotoSansMono-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-7",
+    "sha256": "acb6440a713d880a13a21b468ba7cd43f5a2b2934972e51be791c880730777b8",
+    "source": "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "family": "DroidSansFallbackFull",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-8",
+    "sha256": "26e1100003585ae36f3e88569626e4e0d99af3f835cb118fe27919d76351047b",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansPhagsPa-Regular.ttf",
+    "family": "NotoSansPhagsPa-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-9",
+    "sha256": "32b4aeb731e3819d7a31216c885208a96e402ceeebb30fc39723b99220708fef",
+    "source": "/usr/share/fonts/truetype/noto/NotoSerifBengali-Regular.ttf",
+    "family": "NotoSerifBengali-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  },
+  {
+    "id": "source-fallback-10",
+    "sha256": "66b4f453f27d176045bab8e168397ec46322d74306931c807f500eb41c984157",
+    "source": "/usr/share/fonts/truetype/noto/NotoSansCanadianAboriginal-Regular.ttf",
+    "family": "NotoSansCanadianAboriginal-Regular",
+    "role": "Reading-only fallback for existing library scripts"
+  }
+]
