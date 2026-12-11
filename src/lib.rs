@@ -626,10 +626,10 @@ impl Layout {
         self.size * 1.85
     }
     pub fn font(&self) -> usize {
-        if self.trope {
-            2 + self.face
-        } else {
-            1
+        match (self.trope, self.face) {
+            (true, face) => 2 + face,
+            (false, 1) => 5,
+            (false, _) => 1,
         }
     }
 }
@@ -1298,9 +1298,7 @@ impl Reader {
         for (label, col) in [
             ("Hebrew", 0),
             (
-                if !c.trope {
-                    "Latin / regular"
-                } else if c.face == 0 {
+                if c.face == 0 {
                     "Latin / sans"
                 } else {
                     "Latin / serif"

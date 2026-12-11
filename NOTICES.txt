@@ -12,10 +12,9 @@ html-escape: MIT. unicode-segmentation: MIT OR Apache-2.0.
 Transitive crate license metadata is in Cargo.lock's corresponding crate sources.
 The Rust standard library is MIT OR Apache-2.0.
 
-Noto Sans / Noto Sans Hebrew / Noto Serif / Noto Serif Hebrew and the project-derived cantillation faces retain
-their embedded copyright and license name-table records. See FONT-LICENSES.txt
-in the project for extracted font copyright/license metadata and provenance.
-The custom faces are existing private-reader inputs, not newly published fonts.
+The fonts use the SIL Open Font License or Apache 2.0. The reader’s Hebrew
+and transliteration typefaces use Ezra SIL SR cantillation outlines. See
+FONT-LICENSES.txt for the original copyright and font license notices.
 
 Color temperature uses the unmodified CIE 1931 2 degree colour-matching functions.
 International Commission on Illumination (CIE), 2019, DOI 10.25039/CIE.DS.xvudnb9b.

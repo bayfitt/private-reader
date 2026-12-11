@@ -54,6 +54,7 @@ mapfile -t java_sources < <(find android -name '*.java' -type f | sort)
 javac --release 8 -Xlint:-options -classpath "$sdk/platforms/android-36/android.jar:$zxing" -d "$build_tmp/classes" "${java_sources[@]}"
 mapfile -t classes < <(find "$build_tmp/classes" -name '*.class' -type f | sort)
 "$bt/d8" --min-api 26 --lib "$sdk/platforms/android-36/android.jar" --output "$build_tmp/dex" "${classes[@]}" "$zxing"
+cp LICENSE "$build_tmp/assets/LICENSE.txt"
 cp NOTICES.txt "$build_tmp/assets/NOTICES.txt"
 cp FONT-LICENSES.txt "$build_tmp/assets/FONT-LICENSES.txt"
 cp THIRD-PARTY-LICENSES.txt "$build_tmp/assets/THIRD-PARTY-LICENSES.txt"

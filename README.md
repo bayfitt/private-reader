@@ -19,8 +19,16 @@ Run `nix build ./iroh-transport` on x86-64 Linux to build the UKI and static Rea
 Supply a SquashFS library disk with `reader.sqlite` at its root. The Reader loads schema version 1 from this disk. The snapshot builder in `iroh-transport/deploy` documents the catalog and source inputs. Create the optional release disk with:
 
 ```bash
-./iroh-transport/uki/pack-release.sh Private-Reader-0.6.4.apk "$ANDROID_SDK_ROOT/build-tools/36.0.0" release.sqfs
+./iroh-transport/uki/pack-release.sh Private-Reader-0.6.5.apk "$ANDROID_SDK_ROOT/build-tools/36.0.0" release.sqfs
 ./iroh-transport/uki/run-qemu.sh result/iroh-server.efi reader.sqfs /path/to/keys release.sqfs
 ```
 
 The update listener serves a release manifest and a resumable APK. It offers one transfer at a time in queue order and caps APK payload at 5 Mbps. Publish by replacing the release disk on the host and restarting the appliance. Use `--paused` when packing an image to pause that release. Keep data, release images, and keys in the operator's storage.
+
+## License
+
+Private Reader’s original source is available under the [MIT License](LICENSE). Bundled libraries, fonts, and data retain their upstream licenses. The APK includes the [project notices](NOTICES.txt), [font licenses](FONT-LICENSES.txt), and [library licenses](THIRD-PARTY-LICENSES.txt).
+
+The font files are ready to use. To rebuild the Noto faces with Ezra SIL cantillation, run `python3 scripts/build-trope-fonts.py` with FontTools 4.61.1.
+
+The optional Linux UKI includes system components under their upstream licenses.

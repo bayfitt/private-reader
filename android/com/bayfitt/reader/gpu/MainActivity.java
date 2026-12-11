@@ -62,7 +62,7 @@ public final class MainActivity extends Activity {
     private static native void nativeReading(String options);
     static native String nativePalette(String profile);
     static native int[] nativePreview(String options, int width, float density,
-        int hebrew, int english, int latin, int mask);
+        int hebrew, int english, int latin, boolean trope, int mask);
     private static native void nativeEmbeddedNotes(boolean show);
     private static native void nativeDismissFootnote();
     private static native void nativeSeek(float fraction);
@@ -399,8 +399,8 @@ public final class MainActivity extends Activity {
             android.content.SharedPreferences p=getPreferences(MODE_PRIVATE);
             int hf=p.getInt("hebrew02",0);
             nativeReading(readingOptions(palette));
-            nativeConfigure(hf==2?6:hf==1?4:0,p.getInt("english02",0)==0?1:5,columnMask,theme,
-                st==1?1:0,st!=2,typePixels(),0);
+            nativeConfigure(hf==0?0:4,p.getInt("english02",0)==0?1:5,columnMask,theme,
+                st,p.getBoolean("transliterationCantillation",true),typePixels(),0);
         });
     }
 
@@ -669,16 +669,22 @@ public final class MainActivity extends Activity {
         box.addView(hyphenation);
         SeekBar leading=slider(box,"Line spacing",140,Math.max(0,Math.min(140,Math.round(lineScale*100)-125)));
         SeekBar gap=slider(box,"Column spacing",ReaderSettings.MAX_COLUMN_GAP,columnSpacing);
+        String[] families={"Sans","Serif"};
         settingLabel(box,"Hebrew font");
-        Spinner hFont=choices(new String[]{"Sans","Serif","Ezra SIL SR"},prefs.getInt("hebrew02",0));
+        Spinner hFont=choices(families,Math.min(prefs.getInt("hebrew02",0),1));
         box.addView(hFont);
         settingLabel(box,"English font");
-        Spinner eFont=choices(new String[]{"Sans","Serif"},prefs.getInt("english02",0));
+        Spinner eFont=choices(families,prefs.getInt("english02",0));
         box.addView(eFont);
         settingLabel(box,"Transliteration font");
-        Spinner latinFont=choices(new String[]{"Trope Sans","Trope Serif","Regular"},prefs.getInt("style",0));
+        int savedStyle=prefs.getInt("style",0);
+        Spinner latinFont=choices(families,savedStyle==1?1:0);
         style=latinFont;
         box.addView(latinFont);
+        Switch cantillation=new Switch(this);
+        cantillation.setText("Show cantillation in transliteration");
+        cantillation.setChecked(prefs.getBoolean("transliterationCantillation",savedStyle!=2));
+        box.addView(cantillation);
 
         ReadingPreview preview=new ReadingPreview(this);
         menuPane.addView(preview,new LinearLayout.LayoutParams(-1,-2));
@@ -696,7 +702,8 @@ public final class MainActivity extends Activity {
             flingFriction=frictionAt(friction.getProgress());
             prefs.edit().putInt("hebrew02",hFont.getSelectedItemPosition())
                 .putInt("english02",eFont.getSelectedItemPosition())
-                .putInt("style",latinFont.getSelectedItemPosition()).putFloat("lineScale05",lineScale)
+                .putInt("style",latinFont.getSelectedItemPosition())
+                .putBoolean("transliterationCantillation",cantillation.isChecked()).putFloat("lineScale05",lineScale)
                 .putInt("columnSpacing04",columnSpacing).putFloat("friction05",flingFriction)
                 .putInt("columns02",columnMask).putBoolean("limitEnglishCompression",limitEnglishCompression)
                 .putInt("maxEnglishCompression",maximumEnglishCompression)
@@ -706,12 +713,13 @@ public final class MainActivity extends Activity {
             frictionLabel.setText(String.format(Locale.ROOT,"%.2f× standard friction",flingFriction));
             AppPalette previewColors=new AppPalette(appearance.profiles[appearance.selected]);
             preview.update(readingOptions(previewColors),hFont.getSelectedItemPosition(),
-                eFont.getSelectedItemPosition(),latinFont.getSelectedItemPosition(),columnMask);
+                eFont.getSelectedItemPosition(),latinFont.getSelectedItemPosition(),cantillation.isChecked(),columnMask);
             applyStyle();
         };
         apply[0]=change;
         limit.setOnCheckedChangeListener((view,on)->change.run());
         hyphenation.setOnCheckedChangeListener((view,on)->change.run());
+        cantillation.setOnCheckedChangeListener((view,on)->change.run());
         onSlider(maxCompression,value->change.run());
         onSlider(friction,value->change.run());
         settingLabel(box,"Flick to test");

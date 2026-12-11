@@ -10,7 +10,7 @@ pub fn preview(layout: Layout, options: &Options, fonts: &Fonts) -> Result<Previ
     let mut layout = layout;
     layout.width = layout.width.clamp(40., 1440.);
     layout.size = layout.size.clamp(8., 40.);
-    let short = ("אָב וָאֵם", "Father and mother");
+    let short = ("בָּרָ֣א אֱלֹהִ֑ים", "God created");
     let long = ("קוֹל גָּדוֹל", "A loud voice was heard in the distance. The people stopped to listen, and the sound carried from one end of the valley to the other.");
     let verses: Vec<_> = [short, long]
         .into_iter()

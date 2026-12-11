@@ -2,6 +2,7 @@
 name = "private-reader-iroh-android"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "reader_iroh"

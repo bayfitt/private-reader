@@ -294,6 +294,7 @@ fn print_never_loses_attested_english_across_overrides() {
     let mut s = Settings::default();
     s.title = "x".into();
     s.overrides.insert(2, 24.);
+    s.english_hyphenation = false;
     let snap = paginate(
         &[source],
         s,

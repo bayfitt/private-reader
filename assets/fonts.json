@@ -1,19 +1,30 @@
 [
   {
     "id": "trope-sans",
-    "sha256": "70a3652d794ccb511e94f99962f5277d99163f1488271fc6167d309ff85909fe",
-    "bytes": 361724
+    "sha256": "edee0bcbf83ee8c6864c81079e18e089c302b1792ecf12ba8d496222264fb83c",
+    "bytes": 386884,
+    "sources": [
+      "fonts/regular.ttf",
+      "fonts/ezra-sil-sr.ttf"
+    ]
   },
   {
     "id": "trope-serif",
-    "sha256": "30e73eec797d12dba48e7f875ea21cf2d263f1c53f86beeb1027687e818947d6",
-    "bytes": 676048
+    "sha256": "3ab7290f723a718ebea5ae6f8570b6f49b5682589dbd1d5fe2255eddbe565b63",
+    "bytes": 647612,
+    "sources": [
+      "fonts/latin-serif.ttf",
+      "fonts/ezra-sil-sr.ttf"
+    ]
   },
   {
     "id": "hebrew",
-    "sha256": "f0cd034c0770f97645a55826d264aebec61aff3bb5753c34c6fc1342a26038bf",
-    "source_woff2_sha256": "d26bfa24ecf593f44ce2807f47a16dd12794cdaa3473bcf1384c9c4cfd1cf966",
-    "bytes": 26720
+    "sha256": "adf11ab094aefd84038ae7a0d9c0b03d00cc0646f990fd1a9e89351fb187deab",
+    "bytes": 25676,
+    "sources": [
+      "font-sources/NotoSansHebrew-Regular.ttf",
+      "fonts/ezra-sil-sr.ttf"
+    ]
   },
   {
     "id": "regular",
@@ -28,8 +39,12 @@
   },
   {
     "id": "hebrew-serif",
-    "sha256": "789b7e7e3ff4d95a5e105872a385db12c50c08b60ad5b773d25a3bec86621abf",
-    "bytes": 31172
+    "sha256": "50272f3bccdd06117997e8048429caf799c82fa1c58ec5d2186503b13ee0d056",
+    "bytes": 30052,
+    "sources": [
+      "font-sources/NotoSerifHebrew-Regular.ttf",
+      "fonts/ezra-sil-sr.ttf"
+    ]
   },
   {
     "id": "ezra-sil-sr",

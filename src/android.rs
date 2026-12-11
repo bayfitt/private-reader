@@ -589,7 +589,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePalette(
 #[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePreview(
     mut env: JNIEnv, _: JClass, options: JString, width: jint, density: jfloat,
-    hebrew: jint, english: jint, latin: jint, mask: jint,
+    hebrew: jint, english: jint, latin: jint, trope: jboolean, mask: jint,
 ) -> jintArray {
     static PREVIEW_FONTS: OnceLock<Result<Fonts>> = OnceLock::new();
     let build = || -> Option<jintArray> {
@@ -598,8 +598,8 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePreview(
         let fonts = PREVIEW_FONTS.get_or_init(Fonts::load).as_ref().ok()?;
         let layout = Layout {
             width: width.clamp(40, 1440) as f32, height: 540., size: density.clamp(1., 3.) * 15.,
-            density: density.clamp(1., 3.), face: usize::from(latin == 1), trope: latin != 2,
-            hebrew_font: match hebrew { 2 => 6, 1 => 4, _ => 0 },
+            density: density.clamp(1., 3.), face: usize::from(latin == 1), trope: trope != 0,
+            hebrew_font: if hebrew == 1 { 4 } else { 0 },
             english_font: if english == 1 { 5 } else { 1 },
             columns: std::array::from_fn(|i| mask & (1 << i) != 0), theme: 0,
         };

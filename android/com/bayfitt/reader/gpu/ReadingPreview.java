@@ -7,7 +7,7 @@ import android.widget.ImageView;
 final class ReadingPreview extends ImageView {
     private String options;
     private int hebrew, english, latin, columns;
-    private boolean posted;
+    private boolean posted, trope;
     private String rendered;
 
     ReadingPreview(Context context) {
@@ -18,11 +18,12 @@ final class ReadingPreview extends ImageView {
         setContentDescription("Reading preview with a short verse and a long translation");
     }
 
-    void update(String options, int hebrew, int english, int latin, int columns) {
+    void update(String options, int hebrew, int english, int latin, boolean trope, int columns) {
         this.options=options;
         this.hebrew=hebrew;
         this.english=english;
         this.latin=latin;
+        this.trope=trope;
         this.columns=columns;
         requestPreview();
     }
@@ -39,10 +40,10 @@ final class ReadingPreview extends ImageView {
             posted=false;
             int width=Math.min(1440,getWidth());
             if(width<40)return;
-            String key=options+"/"+width+"/"+hebrew+"/"+english+"/"+latin+"/"+columns;
+            String key=options+"/"+width+"/"+hebrew+"/"+english+"/"+latin+"/"+trope+"/"+columns;
             if(key.equals(rendered))return;
             int[] pixels=MainActivity.nativePreview(options,width,getResources().getDisplayMetrics().density,
-                hebrew,english,latin,columns);
+                hebrew,english,latin,trope,columns);
             if(pixels!=null&&pixels.length>=width){
                 setImageBitmap(Bitmap.createBitmap(pixels,width,pixels.length/width,Bitmap.Config.ARGB_8888));
                 rendered=key;
