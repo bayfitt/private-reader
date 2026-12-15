@@ -27,7 +27,9 @@ pub struct Hub {
     psk_root: [u8; 32],
     secret: [u8; 32],
     public: PublicKey,
-    rate_limiter: Arc<RateLimiter>,
+    // The shared ingress limit is enforced before peer lookup or allocation.
+    rate_limiter: RateLimiter,
+    tunnel_verifier: Arc<RateLimiter>,
     peers: HashMap<[u8; 32], PeerState>,
     by_index: HashMap<u32, [u8; 32]>,
 }
@@ -43,7 +45,12 @@ impl Hub {
             psk_root,
             secret,
             public,
-            rate_limiter: Arc::new(RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT)),
+            rate_limiter: RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT),
+            // BoringTun 0.7.1 keeps handle_verified_packet private. Its public
+            // decapsulate rechecks the MAC. Sharing the ingress counter there
+            // would charge valid handshakes twice. Only ingress issues cookies,
+            // so a retry never has to satisfy two different cookie secrets.
+            tunnel_verifier: Arc::new(RateLimiter::new(&public, u64::MAX)),
             peers: HashMap::new(),
             by_index: HashMap::new(),
         })
@@ -131,6 +138,7 @@ impl Hub {
             ),
         };
 
+        // Pass only the exact datagram approved by verify_packet above.
         let mut output = vec![0u8; datagram.len().max(MIN_WIREGUARD_BUFFER)];
         let result = self
             .peers
@@ -377,7 +385,7 @@ impl Hub {
             ),
             None,
             index,
-            Some(self.rate_limiter.clone()),
+            Some(self.tunnel_verifier.clone()),
         );
         self.by_index.insert(index, node_key);
         self.peers.insert(
@@ -533,6 +541,55 @@ mod tests {
             hub.receive_datagram(peer_endpoint, &keepalive.bytes, peers),
             Ok(Action::Done)
         );
+    }
+
+    #[test]
+    fn one_handshake_uses_one_slot_and_overflow_still_requires_a_cookie() {
+        let (mut client, mut hub, peers, endpoint) = setup();
+        // A one-slot budget exposes double charging on the very first packet.
+        hub.rate_limiter = RateLimiter::new(&hub.public, 1);
+        let init = client.begin_handshake().unwrap();
+        let mut bad_mac = init.bytes.clone();
+        let mac1 = bad_mac.len() - 32;
+        bad_mac[mac1] ^= 1;
+        assert_eq!(
+            hub.receive_datagram(endpoint, &bad_mac, &peers),
+            Err(Error::WireGuard)
+        );
+        assert_eq!(hub.active_peer_count(), 0);
+
+        let Action::SendToNetwork(first) =
+            hub.receive_datagram(endpoint, &init.bytes, &peers).unwrap()
+        else {
+            panic!("missing first reply");
+        };
+        assert!(
+            matches!(
+                Tunn::parse_incoming_packet(&first.bytes),
+                Ok(Packet::HandshakeResponse(_))
+            ),
+            "the first valid initiation must fit in a one-slot budget"
+        );
+
+        let other = SocketAddr::new(endpoint.ip(), endpoint.port() + 1);
+        let next = client.begin_handshake().unwrap();
+        let Action::SendToNetwork(cookie) =
+            hub.receive_datagram(other, &next.bytes, &peers).unwrap()
+        else {
+            panic!("missing cookie reply");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&cookie.bytes),
+            Ok(Packet::PacketCookieReply(_))
+        ));
+        assert_eq!(hub.peers[client.node_key()].endpoint, Some(endpoint));
+        assert_eq!(
+            client.receive_datagram(endpoint, &cookie.bytes, &peers),
+            Ok(Action::Done)
+        );
+        assert!(!client.handshake_complete());
+        complete_handshake_from(&mut client, &mut hub, &peers, endpoint, other);
+        assert_eq!(hub.peers[client.node_key()].endpoint, Some(other));
     }
 
     #[test]

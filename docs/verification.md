@@ -58,3 +58,27 @@ The [Asterinas patch series](../reader-control-hardening/README.md) applied in o
 Seven offline Firecracker boots exercised the pinned root, replacement and manifest tampering, seccomp enforcement and state recovery. Snapshot preservation and the ext2 filesystem check passed. Two further offline Arti boots retained the restricted service identity and reopened the redb cache.
 
 The [Hermit and Uhyve flake](../flake.nix) and [broker flake](../headscale_mini/flake.nix) were parsed and their descriptions evaluated with iets. No fresh full flake or kernel rebuild is claimed. Six bounded PuzzleFS Kani checks passed in an earlier run. They were not repeated during this release. These results apply to this integrated stack. Any patches rebased onto upstream main need their own build and test results.
+
+## Post-release Hermit hub check
+
+The 0.7.9 APK and tag are unchanged. In the original 22-read fault test, two new sessions waited about two seconds before the first successful handshake. The Reader waits that long before retrying. On the hub, packet admission and BoringTun’s tunnel decoder charged the same counter twice. The fix gives admission sole ownership of the ten-handshake budget. Both layers still verify the packet MAC. Unknown peers cannot create a session.
+
+To reproduce the boundary without network access or a corpus, run these commands from `headscale_mini` with dependencies cached.
+
+```sh
+cargo test --offline --locked -p wg-link
+cargo test --offline --locked -p wg-link --test handshake_burst -- --ignored
+```
+
+The ordinary suite exercises a one-slot budget, invalid MACs, endpoint stability and a successful cookie retry. The [11-reader test](../headscale_mini/wg-link/tests/handshake_burst.rs) uses the real one-second window. Run it on an idle host. Use separate Cargo target directories for comparisons across checkouts.
+
+A separate KVM test booted each Hermit ELF under Uhyve on an isolated TAP with a read-only snapshot and disposable keys. A native test client sent signed peer updates and simulated IPv4 and IPv6 source addresses over the private adapter. It used the Reader’s TCP module and answered cookies immediately. Each trial used 11 fresh identities.
+
+| Measurement | Release hub | Updated hub |
+| --- | --- | --- |
+| Challenged readers in each of three trials | 6 through 11 | 11 |
+| Time for all 11 handshakes per trial | 171, 171, 172 ms | 124, 119, 122 ms |
+| Passages matching both the expected SHA-256 and the 13,210-byte length | 33 of 33 | 33 of 33 |
+| Post-revocation trials with a silent revoked peer and a successful retained peer | 3 of 3 | 3 of 3 |
+
+The revocation check waited 520 ms for the revoked reader after a signed acknowledgment. The other reader retrieved the same passage. These timings describe a local adapter test with immediate cookie retries. Phone retry timing, carrier NAT, enrollment and Tor availability are outside this comparison.
