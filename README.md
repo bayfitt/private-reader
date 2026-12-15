@@ -30,6 +30,8 @@ Issuing or revoking an invitation uses a signed management exchange with the run
 
 ## Source and tests
 
+[Upstream pull requests and comparative tests](docs/upstream.md) cover the seven changes submitted to Asterinas, Hermit and Uhyve. The [release verification report](docs/verification.md) covers the versions used by Reader.
+
 | Area | Code |
 | --- | --- |
 | Android, layout, GPU rendering and PDFs | [Android shell](android/), [Rust reader](src/), [APK builder](build.sh) |
