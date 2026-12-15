@@ -154,9 +154,18 @@ fn sync_records(list: &mut Index, records: &[Record]) -> Result<()> {
     );
     Ok(())
 }
+// A renewal confirms the control exchange only. The next read can still
+// travel over direct UDP. Normalize saved labels before de-duplicating logs.
+const LEASE_RENEWED: &str = "WireGuard lease renewed via Tor";
+
 fn apply_events(index: &mut Index, log: &[events::Event]) {
     let mut devices = BTreeMap::new();
-    for (serial, entry) in index.iter() {
+    for (serial, entry) in index.iter_mut() {
+        for (_, label) in &mut entry.events {
+            if label == "Device reconnected through Tor" {
+                *label = LEASE_RENEWED.into();
+            }
+        }
         if let Some(device) = &entry.device {
             devices.insert(device.clone(), serial.clone());
         }
@@ -190,7 +199,7 @@ fn apply_events(index: &mut Index, log: &[events::Event]) {
                     if event.kind == "enrolled" {
                         "Device enrolled"
                     } else {
-                        "Device reconnected through Tor"
+                        LEASE_RENEWED
                     },
                 );
             }
@@ -574,6 +583,30 @@ mod tests {
         assert!(!id("../../../../../../etc/passwd"));
         assert!(id("AABB00112233445566778899"));
     }
+    #[test]
+    fn renewal_does_not_claim_a_data_relay_or_duplicate_saved_history() {
+        let key = "AABB00112233445566778899".to_string();
+        let mut entry = Entry {
+            enrolled: Some(1),
+            device: Some("one".into()),
+            ..Entry::default()
+        };
+        entry.add(2, "Device reconnected through Tor");
+        let mut m = Index::from([(key.clone(), entry)]);
+        let event = |at| events::Event {
+            at,
+            kind: "renewed".into(),
+            serial: Some(key.clone()),
+            device: Some("one".into()),
+        };
+        apply_events(&mut m, &[event(2), event(3)]);
+        assert_eq!(
+            m[&key].events,
+            vec![(2, LEASE_RENEWED.into()), (3, LEASE_RENEWED.into())]
+        );
+        assert_eq!(m[&key].enrolled, Some(1));
+    }
+
     #[test]
     fn activity_joins_only_on_known_devices_and_never_reactivates() {
         let key = "AABB00112233445566778899".to_string();

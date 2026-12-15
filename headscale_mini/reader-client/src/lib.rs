@@ -336,14 +336,14 @@ impl Reader {
                 coordinate: servers.is_some() && !force_tor,
                 force_tor,
             },
-            async |reader, site, request, key, offer| {
+            async |reader, site, request, key, (offer, nonce)| {
                 let name = HsId::from(site.onion_id).display_unredacted().to_string();
                 let mut sockets = Sockets::default();
                 let mut sent = Paths::default();
                 let data =
                     onion::exchange_ready(&reader.dir, &name, key, invite.is_some(), async || {
                         if let Some(servers) = servers.filter(|_| !force_tor) {
-                            (sockets, sent) = Sockets::gather(servers, hints).await;
+                            (sockets, sent) = Sockets::gather(servers, hints, &nonce).await;
                             offer
                                 .with_paths(&request, &reader.id.sign, sent, now()?)
                                 .map_err(|_| anyhow!("invalid path claim"))
@@ -479,7 +479,7 @@ impl Reader {
             Site,
             Vec<u8>,
             Key,
-            &reader_kem::Offer,
+            (&reader_kem::Offer, Key),
         ) -> Result<(Vec<u8>, Sockets, Paths)>,
         mut direct: impl AsyncFnMut(
             &reader_kem::Session,
@@ -599,7 +599,13 @@ impl Reader {
                     // publication cycle. The overall bound remains 120 s.
                     Duration::from_secs(if invite.is_some() { 103 } else { 85 }),
                 ),
-                exchange(self, site, bytes, discovery, &offer),
+                exchange(
+                    self,
+                    site,
+                    bytes,
+                    discovery,
+                    (&offer, authenticated_request.nonce),
+                ),
             )
             .await
             {

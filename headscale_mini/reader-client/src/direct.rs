@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, ensure};
 use control_proto::{EndpointLease, Key, peer_wire::Peer};
 use safelog::DisplayRedacted;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::atomic::Ordering::Relaxed,
     time::Duration,
 };
@@ -102,10 +102,6 @@ impl DirectSession {
             link.node_key() == &node,
             "lease does not belong to this device"
         );
-        let local = match endpoint.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        };
         let counters = diagnostics::udp(endpoint);
         counters.candidates.fetch_add(1, Relaxed);
         let socket = match socket {
@@ -113,7 +109,7 @@ impl DirectSession {
                 counters.reserved.fetch_add(1, Relaxed);
                 reserved
             }
-            None => UdpSocket::bind((local, 0))
+            None => crate::paths::bind_for_lease(endpoint, &lease.nonce)
                 .await
                 .inspect_err(|e| counters.io_error(e))?,
         };

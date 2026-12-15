@@ -15,6 +15,8 @@ pub(crate) struct Counters {
     pub(crate) observed: AtomicU64,
     pub(crate) probes: AtomicU64,
     pub(crate) reserved: AtomicU64,
+    pub(crate) preferred: AtomicU64,
+    pub(crate) ephemeral: AtomicU64,
     pub(crate) initiations: AtomicU64,
     pub(crate) handshakes: AtomicU64,
     pub(crate) windows: AtomicU64,
@@ -61,6 +63,12 @@ impl Counters {
                 n(&self.probes),
                 n(&self.candidates),
                 n(&self.reserved)
+            );
+            let _ = writeln!(
+                out,
+                "    UDP binds · lease port={} OS fallback={}",
+                n(&self.preferred),
+                n(&self.ephemeral)
             );
             let _ = writeln!(
                 out,
@@ -111,10 +119,13 @@ fn socket_diagnostics_classify_errors_without_recording_context() {
     c.io_error(&io::Error::new(io::ErrorKind::ConnectionRefused, "secret"));
     c.io_error(&io::Error::from_raw_os_error(13));
     c.candidates.store(2, Relaxed);
+    c.preferred.store(1, Relaxed);
+    c.ephemeral.store(2, Relaxed);
     c.handshakes.store(1, Relaxed);
     let mut out = String::new();
     c.append(&mut out, "IPv6 UDP", true);
     assert!(out.contains("no route/address=1 refused=1 other=1 last errno=13"));
     assert!(out.contains("authenticated=1 unanswered 2s windows=0"));
+    assert!(out.contains("lease port=1 OS fallback=2"));
     assert!(!out.contains("secret"));
 }

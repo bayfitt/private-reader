@@ -82,3 +82,75 @@ A separate KVM test booted each Hermit ELF under Uhyve on an isolated TAP with a
 | Post-revocation trials with a silent revoked peer and a successful retained peer | 3 of 3 | 3 of 3 |
 
 The revocation check waited 520 ms for the revoked reader after a signed acknowledgment. The other reader retrieved the same passage. These timings describe a local adapter test with immediate cookie retries. Phone retry timing, carrier NAT, enrollment and Tor availability are outside this comparison.
+
+## Post-release cached reconnect checks
+
+These changes are in the source after 0.7.9. The published APK retains its original bytes.
+
+A separate physical Android check verified an in-place upgrade from 0.7.8 to the signed 0.7.9 release. Enrollment survived and the phone opened the verified live catalog. The saved lease was valid, but the first UDP attempts received no response. After a Tor lease renewal, direct IPv6 WireGuard succeeded. The app reported zero relayed reading bytes. This check covered the catalog. The passage checks above ran in the emulator.
+
+On that Wi-Fi path, a separate two-way UDP experiment found that the phone could reopen the same local port after 3, 35 and 104 seconds and reach the host on both IP families. After 135 seconds, the host had to send first. A new phone port also needed the host to send first. This observation is specific to that path.
+
+Reader now uses the signed offer nonce to choose one preferred local UDP port per address family for the life of the lease. The mapping is a hint. WireGuard still authenticates every session. A port conflict lets the OS pick a free port. There is no additional idle timer, permanent device identifier or change to the signed format. The console describes the lease renewal without making a claim about which route carries the next passage.
+
+### What passed
+
+- On the previous code, discarding the client and restoring the same lease changed the UDP source port. With the fix, 20 of 20 isolated host runs matched the port used for STUN and exchanged encrypted data before and after reopening, on both IP families.
+- The Android 15 x86-64 KVM guest ran the [native replay](../headscale_mini/reader-client/examples/cached_reopen.rs) three times. Each family used four fresh processes to check a preloaded lease, reuse, an occupied port and recovery. All 24 exchanged authenticated data on loopback with no Tor. This tests the native client separately from Android UI, routing and carrier NAT.
+- Both ARM64 and x86-64 Android transport libraries built with 16 KiB load segment alignment. The two-ISP test ran with disposable keys in Linux network namespaces.
+- The host suites passed 22 Reader client tests including the opt-in loopback case, 18 WireGuard and key exchange tests, 21 operator tests and 22 Android transport tests. These counts exclude separate live, timed and external-vector tests.
+
+### Two simulated ISPs
+
+All 12 cases matched expectations in each of three runs. The fixture drives the actual cached client and a userspace WireGuard hub. It seeds a signed test lease and learns a port from a reachable test hub. A single hub datagram to that known port models the server side of a coordinated punch. Changing the conntrack zone models a lost mapping. The test stops at the request for a Tor refresh. It does not contact Tor.
+
+| Case | Observed result |
+| --- | --- |
+| Reachable hub, then both routers using endpoint-independent mapping after one punch | Encrypted echo on both connections |
+| Fresh process with a live mapping and no new punch | Encrypted echo in 46–65 ms |
+| Local port occupied, then released | Requested refresh, then encrypted echo in 40–63 ms after release |
+| Mapping lost, then a new server punch | Requested refresh, then encrypted echo in 47–63 ms |
+| Both routers strict symmetric, or strict client with filtered hub | Requested refresh |
+| Strict symmetric client with reachable hub | Encrypted echo in 50–53 ms |
+| Peer UDP blocked, then permitted | Requested refresh, then encrypted echo |
+
+Timings include process launch and local scheduling. Across the three rounds, 21 connections returned an encrypted echo and 15 requested a refresh after 3.030–3.063 s. The strict profiles deliberately translate to disjoint port ranges. The real mapping and filtering policies on other networks may differ.
+
+### Reproduce
+
+From `headscale_mini`, build the example and tests before entering an isolated network. The commands below assume Linux with unprivileged user namespaces and an offline Cargo cache for the test run.
+
+```sh
+cargo build --locked -p reader-client --example cached_reopen
+cargo test --locked -p reader-client --lib --no-run
+export replay="$(realpath "${CARGO_TARGET_DIR:-target}/debug/examples/cached_reopen")"
+unshare --user --map-root-user --net -- sh -eu -c '
+    ip link set dev lo up
+    cargo test --offline --locked -p reader-client --lib -- --include-ignored --test-threads=1
+    "$replay"
+'
+```
+
+For the router matrix, use the [two-ISP lab](../tools/reader-lab/isp/README.md) and a fresh lab home. The following runs without an AVD or live Tor uplink. It requires the current `reader-lab`, `reader-isp`, `jq` and `nsenter` on PATH and the dedicated lab SDK. The controller installs rules only in the lab namespaces.
+
+```sh
+(
+    set -eu
+    sdk="$HOME/.local/share/private-reader-android-emulator/sdk"
+    test -x "$sdk/platform-tools/adb"
+    export HOME="$(mktemp -d)"
+    lab="$HOME/.local/share/private-reader-android-emulator"
+    mkdir -p "$lab/lab"
+    chmod 700 "$lab/lab"
+    ln -s "$sdk" "$lab/sdk"
+    reader-lab start wifi --network-only
+    trap 'reader-lab stop' EXIT
+    reader-isp start
+    trap 'reader-isp stop || true
+        reader-lab stop' EXIT
+    wifi=$(jq -er .pid "$lab/lab/active.json")
+    server=$(reader-isp status | jq -er '"/proc/\(.pid)/task/\(.test_srv)/ns/net"')
+    nsenter --preserve-credentials --user="/proc/$wifi/ns/user" --net="$server" \
+        -- "$replay" --two-isp "$wifi"
+)
+```

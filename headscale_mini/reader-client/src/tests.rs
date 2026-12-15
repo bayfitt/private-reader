@@ -46,7 +46,10 @@ fn profile(hub: Key) -> Bootstrap {
     }
 }
 fn respond(req: &[u8], seed: &Key) -> Vec<u8> {
-    let offer = reader_kem::VerifiedOffer::parse(req).unwrap();
+    respond_at(req, seed, "127.0.0.1:51820".parse().unwrap())
+}
+fn respond_at(req: &[u8], seed: &Key, endpoint: SocketAddr) -> Vec<u8> {
+    let (offer, _) = reader_kem::VerifiedOffer::parse_with_paths(req, now().unwrap()).unwrap();
     let r = offer.request();
     let t = now().unwrap();
     offer
@@ -57,7 +60,7 @@ fn respond(req: &[u8], seed: &Key) -> Vec<u8> {
                 hub: r.hub,
                 nonce: r.nonce,
                 assigned: [100, 64, 0, 2],
-                endpoint: "127.0.0.1:51820".parse().unwrap(),
+                endpoint,
                 issued: t,
                 expires: t + 3600,
             },
@@ -701,7 +704,8 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
     let mut exchanges = 0;
     let mut dial_count = 0;
     let mut tor_attempts = 0;
-    let mut broker = async |_: &Reader, site: Site, request: Vec<u8>, _, _: &reader_kem::Offer| {
+    use reader_kem::Offer;
+    let mut broker = async |_: &Reader, site: Site, request: Vec<u8>, _, _: (&Offer, Key)| {
         let offer = reader_kem::VerifiedOffer::parse(&request).unwrap();
         let r = offer.request();
         assert_eq!(r.invite.is_some(), exchanges == 0);
@@ -772,5 +776,134 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
         events.iter().filter(|s| **s == Stage::Refreshing).count(),
         1
     );
+    Ok(())
+}
+
+// This uses the actual hub port on loopback. Run in a private network
+// namespace with only lo up. No live broker, public address or site key.
+#[tokio::test]
+#[ignore = "requires isolated IPv4 and IPv6 loopback on port 51820"]
+async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
+    use control_proto::peer_wire::Peer;
+    use tokio::{net::UdpSocket, time::timeout};
+    use wg_link::{hub::Hub, Action};
+
+    async fn probe(conn: &mut DirectSession, payload: &[u8; 4]) -> Result<()> {
+        // 24-byte IPv4 packet, protocol 253, from the test peer to the hub.
+        // Swapping the addresses preserves the header checksum.
+        let mut packet = [
+            0x45, 0, 0, 24, 0, 0, 0, 0, 64, 253, 0xb1, 0x66, 100, 64, 0, 2, 100, 64, 0, 1, 0, 0, 0,
+            0,
+        ];
+        packet[20..].copy_from_slice(payload);
+        conn.send_ipv4(&packet).await?;
+        packet[12..20].rotate_left(4);
+        assert_eq!(conn.receive_ipv4().await?, packet);
+        Ok(())
+    }
+
+    for endpoint in ["127.0.0.1:51820", "[::1]:51820"] {
+        let addr: SocketAddr = endpoint.parse()?;
+        let socket = UdpSocket::bind(addr).await?;
+        let stun = UdpSocket::bind(SocketAddr::new(addr.ip(), 3478)).await?;
+        let mut servers = Paths::default();
+        match stun.local_addr()? {
+            SocketAddr::V4(a) => servers.v4 = Some(a),
+            SocketAddr::V6(a) => servers.v6 = Some(a),
+        }
+        let observed: SocketAddr = if addr.is_ipv6() {
+            "[2001:db8::72]:52345"
+        } else {
+            "198.51.100.72:52345"
+        }
+        .parse()?;
+        let mut hub = Hub::new(random()?, [7; 32])?;
+        let dir = TestDir::new()?;
+        let root = random()?;
+        let hub_key = hub.public_key();
+        let bootstrap = profile(hub_key);
+        let mut r = Reader::open(&dir.0, public(&root), hub.public_key())?;
+        r.rotate(&bootstrap.sign(&root).unwrap())?;
+        let peers = [Peer {
+            key: r.node_public(),
+            ip: [100, 64, 0, 2],
+        }];
+        let serve = async {
+            use control_proto::stun::{decode_binding_request, encode_binding_success};
+            let mut buf = [0; 1500];
+            let (n, probe) = stun.recv_from(&mut buf).await?;
+            let tx = decode_binding_request(&buf[..n]).unwrap();
+            let reply = encode_binding_success(tx, observed).unwrap();
+            stun.send_to(&reply, probe).await?;
+            let mut echoes = 0;
+            while echoes < 2 {
+                let (n, from) = socket.recv_from(&mut buf).await?;
+                assert_eq!(
+                    from, probe,
+                    "wire path changed between STUN and the cached dial"
+                );
+                let packet = match hub.receive_datagram(from, &buf[..n], &peers)? {
+                    Action::SendToNetwork(response) => response,
+                    Action::DeliverIpv4(mut ip) => {
+                        ip[12..20].rotate_left(4);
+                        echoes += 1;
+                        hub.send_ipv4(&ip, &peers)?
+                    }
+                    Action::Done => continue,
+                };
+                assert_eq!(packet.endpoint, from);
+                socket.send_to(&packet.bytes, from).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let pinned = || Pinned {
+            invite: None,
+            discovery: [8; 32],
+            hints: &[],
+            coordinate: true,
+            force_tor: false,
+        };
+        let client = async {
+            let mut dial = async |session: &reader_kem::Session, key, candidates, sockets, _| {
+                DirectSession::dial_candidates(session, key, candidates, sockets).await
+            };
+            let (route, mut connection) = r
+                .connect_pinned(
+                    pinned(),
+                    async |reader, _, request, _, (offer, nonce)| {
+                        let (sockets, sent) = Sockets::gather(servers, &[], &nonce).await;
+                        assert_eq!(sent.iter().next(), Some(observed));
+                        let request = offer
+                            .with_paths(&request, &reader.id.sign, sent, now()?)
+                            .unwrap();
+                        Ok((respond_at(&request, &[4; 32], addr), sockets, sent))
+                    },
+                    &mut dial,
+                    async |_, _, _, _| panic!("unexpected relay"),
+                    |_| {},
+                )
+                .await?;
+            assert_eq!(route, Route::Primary);
+            probe(&mut connection, b"open").await?;
+            drop(connection);
+            drop(r);
+            let reopened = Reader::open(&dir.0, public(&root), hub_key)?;
+            let (route, mut resumed) = reopened
+                .connect_pinned(
+                    pinned(),
+                    async |_, _, _, _, _| panic!("cached handshake woke Tor"),
+                    &mut dial,
+                    async |_, _, _, _| panic!("cached handshake used a relay"),
+                    |_| {},
+                )
+                .await?;
+            assert_eq!(route, Route::Cached);
+            probe(&mut resumed, b"back").await
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(serve, client)
+        })
+        .await??;
+    }
     Ok(())
 }
