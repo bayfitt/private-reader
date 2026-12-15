@@ -32,7 +32,10 @@ impl Lane {
             }
         }
         let start = text.len();
-        text.push_str(body);
+        // Spreadsheet cells can contain tabs or manual line breaks. No
+        // outline is needed for them. Keep offsets stable for footnotes,
+        // selection and emphasis, and keep the original copy text intact.
+        text.extend(body.chars().map(|ch| if ch.is_ascii_control() { ' ' } else { ch }));
         for span in &verse.bold[track] {
             if span.start < span.end
                 && body.is_char_boundary(span.start)
@@ -106,13 +109,10 @@ fn pieces(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn paired_ranges(verse: &Verse, trope: bool) -> (String, [Vec<Range<usize>>; 2]) {
+fn text_ranges(verse: &Verse, trope: bool) -> (String, [Vec<Range<usize>>; 2], bool) {
     let hebrew = &verse.hebrew;
     let mut source = words(hebrew);
-    if source.is_empty() {
-        return (String::new(), [source, Vec::new()]);
-    }
-    let plain = if trope {
+    let plain = if trope && !verse.display.trim().is_empty() {
         &verse.l_display
     } else {
         &verse.l_plain
@@ -124,19 +124,22 @@ fn paired_ranges(verse: &Verse, trope: bool) -> (String, [Vec<Range<usize>>; 2])
             .iter()
             .zip(&verse.h_words)
             .all(|(r, word)| &hebrew[r.clone()] == word);
+    // A curated paragraph can have an exact reading and no per-word map.
+    // Keep that reading verbatim and wrap the two lanes independently. In
+    // particular, do not manufacture empty Latin ranges for every Hebrew word.
+    if !proved {
+        let latin = texts(verse, trope)[1];
+        return (latin.to_owned(), [source, words(latin)], false);
+    }
     let mut latin = String::new();
     let mut latin_words = Vec::with_capacity(source.len());
-    if proved {
-        source.truncate(verse.h_words.len());
-    }
-    for i in 0..source.len() {
+    source.truncate(verse.h_words.len());
+    for (i, word) in plain.iter().enumerate() {
         if i > 0 {
             latin.push(' ');
         }
         let at = latin.len();
-        if proved {
-            latin.push_str(&plain[i]);
-        }
+        latin.push_str(word);
         latin_words.push(at..latin.len());
     }
 
@@ -156,7 +159,7 @@ fn paired_ranges(verse: &Verse, trope: bool) -> (String, [Vec<Range<usize>>; 2])
     if let Some(last) = pairs[0].last_mut() {
         last.end = hebrew.trim_end().len();
     }
-    (latin, pairs)
+    (latin, pairs, true)
 }
 
 struct Line {
@@ -173,6 +176,121 @@ impl Line {
 
 fn measure(shape: &Shape) -> f32 {
     shape.hi.max(shape.advance) - shape.lo.min(0.)
+}
+
+const UNPAIRED_UNLIMITED_TARGET_SCALE: f32 = 0.35;
+
+// Without mapped Hebrew words, an unlimited transliteration line still needs
+// a readable packing target. A single overlong word may shrink further below.
+fn transliteration_minimum(options: &Options, hebrew_fallback: bool, paired: bool) -> f32 {
+    if hebrew_fallback {
+        1.
+    } else {
+        options.transliteration_compression_limit.map_or_else(
+            || {
+                if paired {
+                    0.
+                } else {
+                    UNPAIRED_UNLIMITED_TARGET_SCALE
+                }
+            },
+            |_| options.minimum_transliteration_scale(),
+        )
+    }
+}
+
+fn transliteration_fits(
+    width: f32,
+    available: f32,
+    options: &Options,
+    hebrew_fallback: bool,
+    paired: bool,
+) -> bool {
+    width * transliteration_minimum(options, hebrew_fallback, paired) <= available
+}
+
+fn transliteration_scale(
+    width: f32,
+    available: f32,
+    options: &Options,
+    hebrew_fallback: bool,
+    paired: bool,
+    units: usize,
+) -> Option<f32> {
+    let scale = (available / width.max(0.01)).min(1.);
+    let minimum = if !paired
+        && units == 1
+        && !hebrew_fallback
+        && options.transliteration_compression_limit.is_none()
+    {
+        0.
+    } else {
+        transliteration_minimum(options, hebrew_fallback, paired)
+    };
+    if scale + 0.0001 < minimum {
+        None
+    } else {
+        Some(scale)
+    }
+}
+
+fn wrap_uncompressed(
+    line: &Line,
+    font: usize,
+    rtl: bool,
+    f: &Fonts,
+    c: Layout,
+    width: f32,
+) -> Result<Vec<Line>> {
+    let fragments = wrap(&line.shape.text, font, rtl, f, c, width, None)?;
+    let mut offset = line.offset;
+    let mut rows = Vec::with_capacity(fragments.len().max(1));
+    for fragment in fragments {
+        let text = fragment.text;
+        let shaped = shape(f, &text, font, c.size, rtl)?;
+        rows.push(Line {
+            offset,
+            shape: Rc::new(shaped),
+            scale: 1.,
+        });
+        offset += text.len();
+    }
+    if rows.is_empty() {
+        rows.push(Line {
+            offset: line.offset,
+            shape: Rc::clone(&line.shape),
+            scale: 1.,
+        });
+    }
+    Ok(rows)
+}
+
+// Distribute a small amount of slack at real spaces on continuing Hebrew
+// lines. Never scale the outlines or move a vowel away from its base cluster.
+// Keep short final lines ragged and do not perturb mixed-direction quotations.
+pub(crate) fn fill_hebrew_line(shape: &Shape, width: f32) -> Option<Shape> {
+    let slack = width - shape.width();
+    if slack < 0.5 || !shape.text.chars().any(|c| ('א'..='ת').contains(&c))
+        || shape.text.chars().any(|c| c.is_alphabetic() && !('\u{0590}'..='\u{05ff}').contains(&c))
+    {
+        return None;
+    }
+    // Wrapped runs can end with a separator. Stretch internal word gaps only.
+    let text = shape.text.trim_end();
+    let leading = text.len() - text.trim_start().len();
+    let spaces: Vec<usize> = text.match_indices(' ')
+        .filter_map(|(i, _)| (i > leading).then_some(i))
+        .collect();
+    if spaces.is_empty() { return None; }
+    let per_gap = (slack / spaces.len() as f32).min(0.32 * shape.size);
+    let mut line = shape.clone();
+    for g in &mut line.glyphs {
+        let after = spaces.partition_point(|s| *s < g.cluster as usize);
+        g.x += per_gap * (spaces.len() - after) as f32;
+    }
+    line.hi += per_gap * spaces.len() as f32;
+    line.advance += per_gap * spaces.len() as f32;
+    Some(line)
 }
 
 fn longest(
@@ -225,7 +343,14 @@ impl Flow {
         options: &Options,
         marker_style: Option<Emphasis>,
     ) -> Result<Self> {
-        let (latin, [hebrew_words, latin_words]) = paired_ranges(v, c.trope);
+        let (mut latin, [hebrew_words, mut latin_words], paired) = text_ranges(v, c.trope);
+        let latin_fallback =
+            widths[1] > 0. && texts(v, c.trope)[1].trim().is_empty() && !v.hebrew.trim().is_empty();
+        let paired_lanes = paired && widths[0] > 0. && widths[1] > 0.;
+        if latin_fallback {
+            latin = v.hebrew.clone();
+            latin_words = hebrew_words.clone();
+        }
         let english = v.english.as_deref().unwrap_or("");
         let count = hebrew_words.len();
         let labels = std::array::from_fn::<_, 3, _>(|i| marker(v, index, i));
@@ -240,7 +365,7 @@ impl Flow {
             Lane::new(
                 body,
                 words,
-                marker_style.map(|style| (labels[track].as_str(), style)),
+                marker_style.filter(|_| !body.trim().is_empty()).map(|style| (labels[track].as_str(), style)),
                 v,
                 track,
             )
@@ -309,7 +434,14 @@ impl Flow {
                         range.end,
                         if track == 2 { &hyphens } else { &[] },
                     );
-                    let shaped = Rc::new(shape(f, &shown, font(c, track), c.size, track == 0)?);
+                    let latin_fallback = track == 1 && latin_fallback;
+                    let shaped = Rc::new(shape(
+                        f,
+                        &shown,
+                        if latin_fallback { c.hebrew_font } else { font(c, track) },
+                        c.size,
+                        track == 0 || latin_fallback,
+                    )?);
                     if range.len() <= 384 && cache.len() < 256 {
                         cache.insert(key, Rc::clone(&shaped));
                     }
@@ -341,38 +473,159 @@ impl Flow {
         let capacity =
             |track: usize, row: usize| widths[track] - if row == 0 { inset[track] } else { 0. };
         let mut rows = Vec::<Row>::new();
-        if widths[..2].iter().any(|w| *w > 0.) {
+        if !paired_lanes {
+            // Keep verse starts synchronized, without inferring a word-to-word
+            // correspondence. Only visible lanes contribute rows and labels.
+            for track in 0..2 {
+                if widths[track] <= 0. {
+                    continue;
+                }
+                let mut first = 0;
+                let mut r = 0;
+                let lane = &lanes[track];
+                while first < lane.words.len() {
+                    let end = longest(first, lane.words.len(), |end| {
+                        let width = get(track, lane.range(first, end))?.width();
+                        Ok(if track == 1 {
+                            transliteration_fits(
+                                width,
+                                capacity(track, r),
+                                options,
+                                latin_fallback,
+                                false,
+                            )
+                        } else {
+                            width <= capacity(track, r)
+                        })
+                    })?
+                    .max(first + 1);
+                    let mut line = get(track, lane.range(first, end))?;
+                    if track == 1 {
+                        if let Some(scale) = transliteration_scale(
+                            line.width(),
+                            capacity(track, r),
+                            options,
+                            latin_fallback,
+                            false,
+                            end - first,
+                        ) {
+                            line.scale = scale;
+                            if r == rows.len() {
+                                rows.push([None, None, None]);
+                            }
+                            rows[r][track] = Some(line);
+                            r += 1;
+                        } else {
+                            for fragment in wrap_uncompressed(
+                                &line,
+                                if latin_fallback {
+                                    c.hebrew_font
+                                } else {
+                                    font(c, track)
+                                },
+                                latin_fallback,
+                                f,
+                                c,
+                                capacity(track, r),
+                            )? {
+                                if r == rows.len() {
+                                    rows.push([None, None, None]);
+                                }
+                                rows[r][track] = Some(fragment);
+                                r += 1;
+                            }
+                        }
+                    } else {
+                        line.scale = (capacity(track, r) / line.width().max(0.01)).min(1.);
+                        if r == rows.len() {
+                            rows.push([None, None, None]);
+                        }
+                        rows[r][track] = Some(line);
+                        r += 1;
+                    }
+                    first = end;
+                }
+            }
+        } else if paired_lanes {
             let mut first = 0;
             while first < count {
                 let r = rows.len();
                 let end = longest(first, count, |end| {
                     for track in 0..2 {
-                        if widths[track] > 0.
-                            && get(track, lanes[track].range(first, end))?.width()
-                                > capacity(track, r)
-                        {
-                            return Ok(false);
+                        if widths[track] > 0. {
+                            let width = get(track, lanes[track].range(first, end))?.width();
+                            let fits = if track == 1 {
+                                transliteration_fits(
+                                    width,
+                                    capacity(track, r),
+                                    options,
+                                    latin_fallback,
+                                    true,
+                                )
+                            } else {
+                                width <= capacity(track, r)
+                            };
+                            if !fits {
+                                return Ok(false);
+                            }
                         }
                     }
                     Ok(true)
                 })?
                 .max(first + 1);
                 let mut row = [None, None, None];
-                let mut scale = 1f32;
                 for track in 0..2 {
                     if widths[track] == 0. {
                         continue;
                     }
-                    let line = get(track, lanes[track].range(first, end))?;
-                    scale = scale.min(capacity(track, r) / line.width().max(0.01));
+                    let mut line = get(track, lanes[track].range(first, end))?;
+                    if track == 0 {
+                        line.scale = (capacity(track, r) / line.width().max(0.01)).min(1.);
+                    }
                     row[track] = Some(line);
-                }
-                for line in row.iter_mut().flatten() {
-                    line.scale = scale.min(1.);
                 }
                 rows.push(row);
                 first = end;
             }
+        }
+        if paired_lanes {
+            let mut expanded = Vec::with_capacity(rows.len());
+            for (r, mut row) in rows.into_iter().enumerate() {
+                let Some(mut line) = row[1].take() else {
+                    expanded.push(row);
+                    continue;
+                };
+                if let Some(scale) = transliteration_scale(
+                    line.width(),
+                    capacity(1, r),
+                    options,
+                    latin_fallback,
+                    true,
+                    1,
+                ) {
+                    line.scale = scale;
+                    row[1] = Some(line);
+                    expanded.push(row);
+                } else {
+                    let fragments = wrap_uncompressed(
+                        &line,
+                        if latin_fallback {
+                            c.hebrew_font
+                        } else {
+                            font(c, 1)
+                        },
+                        latin_fallback,
+                        f,
+                        c,
+                        capacity(1, r),
+                    )?;
+                    let mut fragments = fragments.into_iter();
+                    row[1] = fragments.next();
+                    expanded.push(row);
+                    expanded.extend(fragments.map(|line| [None, Some(line), None]));
+                }
+            }
+            rows = expanded;
         }
         let shared = rows.len();
         let mut first = 0;
@@ -539,7 +792,10 @@ impl Flow {
         let tail = Tail {
             widths,
             used,
-            open: shared == 0 || shared == rows.len(),
+            // A Latin continuation occupies its own line. The next paired
+            // verse must not start beside the preceding verse's last word.
+            open: (shared == 0 || shared == rows.len())
+                && (!paired_lanes || rows.last().is_some_and(|r| r[0].is_some() && r[1].is_some())),
         };
         Ok(Self {
             lanes,
@@ -599,8 +855,14 @@ impl Flow {
                     })
                     .collect::<Vec<_>>();
                 let before = items.len();
+                let filled = if track == 0 && line.scale >= 1.
+                    && self.rows.get(i + 1).is_some_and(|next| next[0].is_some()) {
+                    fill_hebrew_line(&line.shape, width)
+                } else {
+                    None
+                };
                 split_shape(
-                    &line.shape,
+                    filled.as_ref().unwrap_or(&line.shape),
                     &spans,
                     track,
                     first_row + i as f32,
@@ -617,5 +879,120 @@ impl Flow {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_latin_continuation_closes_the_line_for_the_next_verse() {
+        let fonts = Fonts::load().unwrap();
+        let c = Layout {
+            width: 320., height: 480., size: 20., density: 1.,
+            face: 0, trope: false, hebrew_font: 0, english_font: 1,
+            columns: [true, true, false], theme: 0,
+        };
+        let word = "thisisalongwordneedinganotherline";
+        let v = Verse {
+            reference: "Book 1:1".into(), hebrew: "א".into(), h_words: vec!["א".into()],
+            plain: word.into(), l_plain: vec![word.into()], ..Verse::default()
+        };
+        let flow = Flow::new(&v, 0, c, &fonts, [140.,140.,0.], Tail::default(),
+            &Options::default(), None).unwrap();
+        assert!(flow.len()>1 && flow.rows.last().unwrap()[0].is_none());
+        assert!(!flow.tail.open);
+    }
+
+    #[test]
+    fn transliteration_limit_is_independent_of_english_limit() {
+        let options = Options {
+            compression_limit: Some(35),
+            transliteration_compression_limit: Some(0),
+            ..Options::default()
+        };
+        assert!((options.minimum_english_scale() - 0.65).abs() < 0.001);
+        assert!((options.minimum_transliteration_scale() - 1.).abs() < 0.001);
+
+        let options = Options {
+            compression_limit: Some(0),
+            transliteration_compression_limit: Some(65),
+            ..Options::default()
+        };
+        assert!((options.minimum_english_scale() - 1.).abs() < 0.001);
+        assert!((options.minimum_transliteration_scale() - 0.35).abs() < 0.001);
+    }
+
+    #[test]
+    fn transliteration_scale_obeys_its_limit_and_preserves_hebrew_fallback() {
+        let options = Options {
+            transliteration_compression_limit: Some(0),
+            ..Options::default()
+        };
+        assert_eq!(
+            transliteration_scale(100., 75., &options, false, true, 1),
+            None
+        );
+
+        let options = Options {
+            transliteration_compression_limit: Some(35),
+            ..Options::default()
+        };
+        assert_eq!(
+            transliteration_scale(100., 75., &options, false, true, 2),
+            Some(0.75)
+        );
+        assert_eq!(
+            transliteration_scale(100., 60., &options, false, true, 1),
+            None
+        );
+
+        let options = Options {
+            transliteration_compression_limit: None,
+            ..Options::default()
+        };
+        assert_eq!(
+            transliteration_scale(100., 30., &options, false, true, 3),
+            Some(0.3)
+        );
+        assert_eq!(
+            transliteration_scale(100., 30., &options, false, false, 2),
+            None
+        );
+        assert_eq!(
+            transliteration_scale(100., 30., &options, false, false, 1),
+            Some(0.3)
+        );
+        assert_eq!(
+            transliteration_scale(100., 75., &options, true, false, 1),
+            None
+        );
+        assert!((transliteration_minimum(&options, false, true) - 0.).abs() < 0.001);
+        assert!((transliteration_minimum(&options, false, false) - 0.35).abs() < 0.001);
+    }
+
+    #[test]
+    fn transliteration_fit_uses_paired_or_standalone_targets() {
+        let options = Options {
+            transliteration_compression_limit: Some(35),
+            ..Options::default()
+        };
+        assert!(transliteration_fits(150., 100., &options, false, true));
+        assert!(!transliteration_fits(160., 100., &options, false, true));
+
+        let options = Options {
+            transliteration_compression_limit: None,
+            ..Options::default()
+        };
+        assert!(transliteration_fits(100_000., 100., &options, false, true));
+        assert!(transliteration_fits(285., 100., &options, false, false));
+        assert!(!transliteration_fits(286., 100., &options, false, false));
+
+        let options = Options {
+            transliteration_compression_limit: Some(0),
+            ..Options::default()
+        };
+        assert!(!transliteration_fits(101., 100., &options, false, false));
     }
 }

@@ -27,6 +27,11 @@ final class ReaderConnectionStatus {
     private final long[] stepEnd = new long[labels.length];
     private final ArrayDeque<String> log = new ArrayDeque<>();
     private boolean usingCachedCatalog;
+    private Runnable observer;
+
+    // The observer only posts to the UI queue. It must never wait for the UI.
+    synchronized void observe(Runnable next) { observer = next; }
+    synchronized boolean connected() { return progress[Step.CONNECT.ordinal()] == COMPLETE; }
 
     ReaderConnectionStatus() {
         for (Step step : Step.values()) {
@@ -48,12 +53,22 @@ final class ReaderConnectionStatus {
         progress[index] = percent;
         if (!label.equals(labels[index])) addLog(now, step.title + " · " + label);
         labels[index] = label;
+        if (observer != null) observer.run();
+    }
+
+    synchronized void cancelCatalog() {
+        int index = Step.CATALOG.ordinal();
+        if (progress[index] != WORKING) return;
+        update(Step.CATALOG, usingCachedCatalog ? "Opened saved catalog" : "Waiting",
+                usingCachedCatalog ? COMPLETE : WAITING);
+        if (!usingCachedCatalog) stepStart[index] = stepEnd[index] = 0;
     }
 
     synchronized void cachedCatalog() {
         if (!usingCachedCatalog) {
             usingCachedCatalog = true;
             addLog(SystemClock.elapsedRealtime(), "Opened saved catalog");
+            if (observer != null) observer.run();
         }
     }
 

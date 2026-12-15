@@ -16,10 +16,12 @@ public final class ServerOrigin {
     }
     private static ServerOrigin compiledDefault(){try{return parse(OwnerFetch.ORIGIN);}catch(IOException e){throw new ExceptionInInitializerError(e);}}
     String cacheKey(){return cacheNamespace;}
-    static ServerOrigin paired(String code){
-        if(code.isEmpty())return DEFAULT;
-        String peer=code.split(":",4)[3].substring(0,64);
-        return new ServerOrigin(DEFAULT.address,"Paired server","iroh:"+peer);
+    boolean isDefaultSelection(){return this==DEFAULT;}
+    boolean usesPrivateWire(){return isDefaultSelection()||cacheNamespace.startsWith("wire:");}
+    static ServerOrigin paired(String hubId){
+        if(hubId.isEmpty())return DEFAULT;
+        if(!hubId.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("Invalid hub identity");
+        return new ServerOrigin(DEFAULT.address,"Private hub","wire:"+hubId);
     }
     public static ServerOrigin parse(String input)throws IOException{
         if(input==null)throw invalid();
@@ -42,6 +44,6 @@ public final class ServerOrigin {
         }catch(URISyntaxException|IllegalArgumentException e){throw invalid();}
     }
     private static IOException invalid(){return new IOException("Enter an HTTPS origin with an explicit port, for example https://reader.example:443. No credentials, path, query or fragment.");}
-    @Override public boolean equals(Object other){return other instanceof ServerOrigin&&address.equals(((ServerOrigin)other).address);}
-    @Override public int hashCode(){return address.hashCode();}
+    @Override public boolean equals(Object other){return other instanceof ServerOrigin&&address.equals(((ServerOrigin)other).address)&&cacheNamespace.equals(((ServerOrigin)other).cacheNamespace);}
+    @Override public int hashCode(){return 31*address.hashCode()+cacheNamespace.hashCode();}
 }

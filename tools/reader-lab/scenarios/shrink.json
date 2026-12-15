@@ -1,0 +1,8 @@
+{
+  "name": "shrink",
+  "resume": true,
+  "steps": [
+    {"action":"pinch","outward":false},
+    {"action":"wait","ms":850}
+  ]
+}

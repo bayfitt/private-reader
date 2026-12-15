@@ -1,0 +1,8 @@
+{
+  "name": "grow",
+  "resume": true,
+  "steps": [
+    {"action":"pinch","outward":true},
+    {"action":"wait","ms":850}
+  ]
+}

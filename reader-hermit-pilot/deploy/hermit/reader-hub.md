@@ -1,0 +1,75 @@
+# Hermit WireGuard hub build and launch contract
+
+`build-reader-hub.sh` builds the pinned Hermit kernel and the Rust
+`reader-hermit-wg-hub` ELF. It uses the checked-in secure-entropy and network
+patches and the pinned nightly under `target/hermit-toolchain`; it does not
+run a Nix build or install a persistent service.
+
+## Build
+
+The build expects the `nightly-2026-12-01-x86_64-unknown-linux-gnu` toolchain
+with `rust-src` under `reader-hermit-pilot/target/hermit-toolchain/toolchains`
+and populated Cargo caches. The kernel input is
+[hermit-os/kernel at 2d4d271](https://github.com/hermit-os/kernel/tree/2d4d271db7eb1785efae6ee656f0c947ebf29916).
+The wrapper checks the archive digest before extracting it. A changed upstream
+tarball requires a fresh review. Run from the root of this checkout.
+
+```sh
+mkdir -p reader-hermit-pilot/target
+curl -fLSs -o reader-hermit-pilot/target/hermit-kernel.tar.gz \
+    https://codeload.github.com/hermit-os/kernel/tar.gz/2d4d271db7eb1785efae6ee656f0c947ebf29916
+printf '%s  %s\n' d2b2d8d7f344c26c9bf9e34003ff8c6803545e39ad3cdb28e2d9a17f5e72f71d \
+    reader-hermit-pilot/target/hermit-kernel.tar.gz | sha256sum -c -
+export READER_HERMIT_BUILD_ROOT=/path/to/private/cache/reader-hermit
+export CARGO_TARGET_DIR="$READER_HERMIT_BUILD_ROOT/target"
+export TMPDIR="$READER_HERMIT_BUILD_ROOT/tmp"
+mkdir -p "$TMPDIR"
+reader-hermit-pilot/deploy/hermit/build-reader-hub.sh
+```
+
+The output is
+`$CARGO_TARGET_DIR/x86_64-unknown-hermit/release/reader-hermit-wg-hub`.
+Keep the build cache outside the library snapshot. The script uses
+`CARGO_INCREMENTAL=0`, two Cargo jobs, and stripped release debug data.
+
+## Launch
+
+The guest command is:
+
+```text
+serve /root /root MANIFEST_SHA256 10.0.4.2 10.0.4.1:51820 PUBLIC_V6_OR_DASH STUN_ADDRESSES_OR_DASH
+```
+
+Use `reader-hermit-pilot/deploy/uhyve/run.sh` with a private TAP and the
+matching `/30` endpoints (`10.0.4.1` host, `10.0.4.2` guest), one vCPU, and
+512 MiB. `PUBLIC_V6_OR_DASH` is `[IPv6]:51820` or `-`. The STUN argument is a
+comma-separated list with at most one IPv4 and one IPv6 reflector, or `-`.
+Only the host relay binds the public v4/v6 UDP sockets. It records the true
+remote source in an ingress WGH1 frame and uses the remote destination from an
+egress frame; no address translation or host route is required. WGH1 has an
+up-to-26-byte header and a maximum 1,446-byte payload. Channel 0 carries permitted
+public WireGuard/STUN datagrams. Channel 1 is limited to the pinned private
+broker control tuple and its approved ephemeral data ports. The Hermit adapter
+rejects malformed, oversized, and cross-channel frames. It uses a nonblocking
+UDP socket and sleeps for 10 ms only when no packet was received; Hermit's
+sub-10 ms `usleep` busy-waits, so this threshold keeps the idle guest off a CPU
+core while bounding idle packet latency to 10 ms.
+
+Map `manifest.bin` and every numbered `shard-*.rkyv` file to `/root` through
+`--storage-dir`, then map these six key files individually to `/root` with
+`--map-file`: `wireguard.key`, `hub-update.key`, `hub-update.pub`,
+`psk-root.key`, `broker-update.pub`, and `broker-addr`. Keep the key directory
+private and do not place key values in command logs or release files. The
+runner checks every mapped input is non-writable or on a read-only mount;
+Uhyve strict file isolation then exposes the snapshot and keys read-only to the
+guest. The guest pins the manifest hash and verifies every shard before it
+opens the WGH1 adapter.
+
+The private print worker uses TCP `10.0.4.1:51821`. The guest worker stream
+connects with a three-second timeout, switches to nonblocking mode, and
+enforces a shared 90-second I/O deadline while retrying `WouldBlock` with a
+short sleep; Hermit TCP does not support `SO_RCVTIMEO` or `SO_SNDTIMEO`.
+
+The runner owns network policy. Permit only the required guest-to-host WGH1
+UDP path and, when print rendering is enabled, guest-to-host TCP port 51821.
+Do not add host routes or general forwarding for the Hermit guest.

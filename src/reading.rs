@@ -1,6 +1,7 @@
 //! Shared continuous reading layout and viewport cache.
 use crate::*;
 mod flow;
+pub(crate) use flow::fill_hebrew_line;
 mod preview;
 pub use preview::{preview, Preview};
 mod window;
@@ -10,6 +11,7 @@ pub(crate) use window::{Anchor, Window, WindowStatus, MAX_SECTIONS};
 #[serde(default)]
 pub struct Options {
     pub compression_limit: Option<u8>,
+    pub transliteration_compression_limit: Option<u8>,
     pub english_hyphenation: bool,
     pub palette: Option<crate::appearance::Palette>,
     /// 0 Compact, 1 Default, 2 Roomy. No effect on wrapping or glyph shaping.
@@ -22,6 +24,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             compression_limit: Some(35),
+            // Preserve natural-size transliteration in existing layouts.
+            transliteration_compression_limit: Some(0),
             english_hyphenation: true,
             palette: None,
             spacing: 1,
@@ -59,6 +63,11 @@ impl Options {
 
     pub(crate) fn minimum_english_scale(&self) -> f32 {
         self.compression_limit.map_or(0., |limit| 1. - limit.min(65) as f32 / 100.)
+    }
+
+    pub(crate) fn minimum_transliteration_scale(&self) -> f32 {
+        self.transliteration_compression_limit
+            .map_or(0., |limit| 1. - limit.min(65) as f32 / 100.)
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -159,8 +168,7 @@ pub(crate) fn texts(v: &Verse, trope: bool) -> [&str; 3] {
 }
 fn present(v: &Verse, trope: bool) -> [bool; 3] {
     let [hebrew, latin, english] = texts(v, trope);
-    [!hebrew.trim().is_empty(), !latin.trim().is_empty()
-        || hebrew.chars().any(|c| matches!(c, '\u{05d0}'..='\u{05ea}')), !english.trim().is_empty()]
+    [!hebrew.trim().is_empty(), !latin.trim().is_empty(), !english.trim().is_empty()]
 }
 fn active(request: [bool; 3], data: [bool; 3]) -> [bool; 3] {
     let mut a = std::array::from_fn(|i| request[i] && data[i]);
@@ -169,10 +177,26 @@ fn active(request: [bool; 3], data: [bool; 3]) -> [bool; 3] {
     }
     a
 }
+// If Latin is the only selected language and a passage has none, reading
+// must remain possible. Show its Hebrew *as Hebrew* in the single available
+// slot. Never duplicate that text or reserve a second slot beside English.
+fn source_in_solo_slot(request: [bool; 3], data: [bool; 3]) -> bool {
+    request[1] && !request[0] && data[0] && !data[1] && !(request[2] && data[2])
+}
+
 pub(crate) fn visible_texts(v: &Verse, layout: Layout) -> [&str; 3] {
-    let mask = active(layout.columns, present(v, layout.trope));
-    let body = texts(v, layout.trope);
+    let mut body = texts(v, layout.trope);
+    let mask = visible_mask(v, layout);
+    if mask[1] && body[1].trim().is_empty() {
+        body[1] = body[0];
+    }
     std::array::from_fn(|track| if mask[track] { body[track] } else { "" })
+}
+
+pub(crate) fn visible_mask(v: &Verse, layout: Layout) -> [bool; 3] {
+    let mut data = present(v, layout.trope);
+    if source_in_solo_slot(layout.columns, data) { data[1] = true; }
+    active(layout.columns, data)
 }
 
 pub fn numeral(mut n: usize) -> String {
@@ -277,6 +301,10 @@ fn covered(f: &Fonts, c: char) -> bool {
 fn allocate(weights: [f32; 3], mask: [bool; 3], usable: f32, gap: f32) -> [f32; 3] {
     let n = mask.iter().filter(|b| **b).count().max(1) as f32;
     let room = (usable - gap * (n - 1.)).max(12.);
+    // A chapter can have just one transliterated paragraph. Weighting it by
+    // the whole chapter alone can squeeze the only real reading to a sliver.
+    let largest = (0..3).filter(|i| mask[*i]).map(|i| weights[i]).fold(0., f32::max);
+    let weights = weights.map(|weight| weight.max(largest * 0.60));
     let sum = (0..3)
         .filter(|i| mask[*i])
         .map(|i| weights[i])
@@ -482,7 +510,11 @@ impl ColumnProfile {
     }
 
     pub fn widths(self, layout: Layout, options: &Options) -> ([f32; 3], [bool; 3], f32) {
-        let enabled = active(layout.columns, self.data[layout.trope as usize]);
+        let mut data = self.data[layout.trope as usize];
+        if source_in_solo_slot(layout.columns, data) {
+            data[1] = true;
+        }
+        let enabled = active(layout.columns, data);
         let usable = (layout.width - 2. * layout.margin()).max(12.);
         let gap = (options.column_gap_dp.clamp(0., 32.) * layout.density.max(1.))
             .min((usable - 12.) / 2.);
@@ -554,7 +586,7 @@ pub(crate) fn build_slice_from(
     let color = options.ink(c);
     let mut row = 0.;
     for (verse, v) in verses.iter().enumerate() {
-        let mask = active(c.columns, present(v, c.trope));
+        let mask = visible_mask(v, c);
         let widths = allocate(profile.weights, mask, usable, gap);
         doc.local_widths.push(widths);
         let opens_section = if verse == 0 {
@@ -742,7 +774,7 @@ fn source_shape(f: &Fonts, text: &str, font: usize, size: f32, rtl: bool) -> Res
     }
     let mut spans: Vec<(usize, String, usize, bool)> = vec![];
     for (at, g) in text.grapheme_indices(true) {
-        let id = std::iter::once(font).chain(0..f.0.len()).find(|i| {
+        let id = [font, crate::DEFAULT_HEBREW_FONT].into_iter().chain(0..f.0.len()).find(|i| {
             let face = &f.0[*i].face;
             g.chars()
                 .all(|c| invisible(c) || face.glyph_index(c).is_some())

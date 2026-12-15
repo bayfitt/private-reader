@@ -19,6 +19,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
@@ -31,11 +32,12 @@ import java.lang.ref.WeakReference;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 final class ReaderUpdates {
-    static final int PERIODIC=641, CHECK=642, DOWNLOAD=643, INSTALL=644;
+    static final int PERIODIC=641, CHECK=642, DOWNLOAD=643, INSTALL=644, MANUAL_CHECK=645;
     private static final long IDLE=15*60_000L;
     private static final long MAX_APK=256L*1024*1024;
     private static final ExecutorService worker=Executors.newSingleThreadExecutor();
@@ -47,19 +49,23 @@ final class ReaderUpdates {
     }
 
     private final Context app;
-    private final IrohReaderAccess access;
+    private final WireReaderAccess access;
     private final SharedPreferences prefs;
     private final File apk;
     private final Handler ui=new Handler(Looper.getMainLooper());
+    private final AtomicLong observerRevision=new AtomicLong();
     private WeakReference<Runnable> observer=new WeakReference<>(null);
     private volatile boolean visible;
     private volatile String status="";
+    private volatile boolean progressVisible;
+    private volatile long progressDone,progressTotal;
+    private long lastProgressNotification;
     private Intent confirmation;
     private WeakReference<Activity> installingFrom=new WeakReference<>(null);
 
     private ReaderUpdates(Context app) {
         this.app=app;
-        access=IrohReaderAccess.forContext(app);
+        access=WireReaderAccess.forContext(app);
         prefs=app.getSharedPreferences("reader_updates",Context.MODE_PRIVATE);
         apk=new File(app.getFilesDir(),"reader-update.apk");
     }
@@ -67,9 +73,21 @@ final class ReaderUpdates {
     private JobScheduler jobs() {return app.getSystemService(JobScheduler.class);}
 
     void start() {
+        // Old installs may already have a persisted periodic job. Respect the
+        // switch after upgrade, including when an update endpoint is absent.
+        if(!automatic()) {
+            if(jobs().getPendingJob(PERIODIC)!=null) jobs().cancel(PERIODIC);
+            return;
+        }
         if(jobs().getPendingJob(PERIODIC)==null) jobs().schedule(job(PERIODIC)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPeriodic(6*60*60_000L).build());
-        if(System.currentTimeMillis()-prefs.getLong("last_check",0)>30*60_000L) schedule(CHECK,0);
+        if(checkDue()) schedule(CHECK,0);
+    }
+
+    private boolean checkDue() {
+        long last=prefs.getLong("last_attempt",prefs.getLong("last_check",0));
+        long now=System.currentTimeMillis();
+        return now<last || now-last>=30*60_000L;
     }
 
     private JobInfo.Builder job(int id) {
@@ -91,32 +109,61 @@ final class ReaderUpdates {
         }
     }
 
-    void pairingChanged() {
+    void addressChanged() {
         jobs().cancel(DOWNLOAD);
         jobs().cancel(INSTALL);
         jobs().cancel(CHECK);
+        jobs().cancel(MANUAL_CHECK);
         changed("");
-        schedule(CHECK,0);
+        prefs.edit().remove("last_attempt").remove("last_check").apply();
+        if(automatic()) schedule(CHECK,0);
     }
 
     boolean automatic() {return prefs.getBoolean("automatic",false);}
 
     void automatic(boolean enabled) {
         prefs.edit().putBoolean("automatic",enabled).apply();
-        if(enabled) schedule(CHECK,0);
+        if(enabled) start();
         else {
+            jobs().cancel(PERIODIC);
+            jobs().cancel(CHECK);
             jobs().cancel(INSTALL);
             if(!prefs.getBoolean("manual",false)) jobs().cancel(DOWNLOAD);
         }
     }
 
-    void checkNow() {schedule(CHECK,0);}
+    void checkNow() {schedule(MANUAL_CHECK,0);}
 
     void observe(Runnable refresh) {observer=new WeakReference<>(refresh);refresh.run();}
 
     private void changed(String value) {
+        progressVisible=false;
+        progressDone=0;
+        progressTotal=0;
         status=value;
-        ui.post(()->{Runnable refresh=observer.get();if(refresh!=null)refresh.run();});
+        notifyObserver();
+    }
+
+    private void byteProgress(String label,long done,long total,boolean force) {
+        if(total<=0)return;
+        long now=SystemClock.elapsedRealtime();
+        if(force||now-lastProgressNotification>=250||done>=total) {
+            lastProgressNotification=now;
+            progressDone=Math.max(0,Math.min(done,total));
+            progressTotal=total;
+            progressVisible=true;
+            status=label+" · "+ProgressUnits.transfer(progressDone,total)+" · "+progressPercent()+"%";
+            notifyObserver();
+        }
+    }
+
+    private void notifyObserver() {
+        long revision=observerRevision.incrementAndGet();
+        ui.post(()->{
+            if(observerRevision.get()!=revision)return;
+            Runnable refresh=observer.get();
+            if(refresh!=null)refresh.run();
+        });
     }
 
     String status() {
@@ -125,8 +172,13 @@ final class ReaderUpdates {
 
     boolean ready() {return apk.isFile()&&prefs.getBoolean("verified",false)&&available();}
 
+    boolean progressVisible() {return progressVisible;}
+    long progressDone() {return progressDone;}
+    long progressTotal() {return progressTotal;}
+    int progressPercent() {return ProgressUnits.percent(progressDone,progressTotal);}
+
     boolean available() {
-        try{return access.settings().code.equals(prefs.getString("origin",""))
+        try{return access.settings().hubId.equals(prefs.getString("origin",""))
             && prefs.getInt("version",0)>installedVersion()&&!prefs.getBoolean("paused",true);}
         catch(Exception error){return false;}
     }
@@ -155,26 +207,39 @@ final class ReaderUpdates {
         return worker.submit(()->{
             boolean retry=false;
             try {execute(id,work);}
-            catch(InterruptedException error){Thread.currentThread().interrupt();}
+            catch(InterruptedException error){
+                Thread.currentThread().interrupt();
+                if(work.stopped())changed("");
+            }
             catch(Exception error){
                 if(!work.stopped()) {
                     changed(id==DOWNLOAD?"Download interrupted. Waiting to retry.":"Update check unavailable");
                     retry=id==DOWNLOAD;
-                }
+                } else changed("");
             }
             finally{if(!work.stopped())done.accept(retry);}
         });
     }
 
     private void execute(int id,Work work) throws Exception {
-        IrohReaderAccess.Settings selected=access.settings();
-        if(selected.code.isEmpty()){changed("Pair with a server to check for updates");return;}
+        // PERIODIC and CHECK may both be queued at startup. One attempt is
+        // sufficient, including a 404. A user-requested check is never gated.
+        if((id==PERIODIC || id==CHECK) && (!automatic()||!checkDue()))return;
+        WireReaderAccess.Settings selected=access.settings();
+        if(selected.hubId.isEmpty()){changed("Set a signed Tor address to check for updates");return;}
+        progressDone=0;
+        progressTotal=1;
+        progressVisible=true;
+        status="Checking for updates… · 0 / 1 manifest · 0%";
+        notifyObserver();
+        prefs.edit().putLong("last_attempt",System.currentTimeMillis()).apply();
         Release release=check(selected,work);
         if(release.version<=installedVersion()||release.paused) {
             changed(release.paused?"Updates paused by the server":"App is up to date");
             return;
         }
         if(id==INSTALL) {
+            changed("");
             boolean manual=prefs.getBoolean("install_now",false);
             if(ready()&&(manual||automatic())) install(release,manual,work);
             return;
@@ -191,7 +256,7 @@ final class ReaderUpdates {
         }
     }
 
-    private Release check(IrohReaderAccess.Settings selected,Work work) throws Exception {
+    private Release check(WireReaderAccess.Settings selected,Work work) throws Exception {
         try(ReaderUpdatePipe pipe=new ReaderUpdatePipe(access,selected,"release",work)) {
             if(pipe.code()!=200)throw new IOException("Update service unavailable");
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();
@@ -203,7 +268,7 @@ final class ReaderUpdates {
             }
             Release release=new Release(new JSONObject(bytes.toString("UTF-8")));
             if(access.settings()!=selected||work.stopped())throw new InterruptedException();
-            boolean same=selected.code.equals(prefs.getString("origin",""))
+            boolean same=selected.hubId.equals(prefs.getString("origin",""))
                 &&release.version==prefs.getInt("version",0)
                 &&release.sha.equals(prefs.getString("digest",""));
             SharedPreferences.Editor saved=prefs.edit();
@@ -211,14 +276,14 @@ final class ReaderUpdates {
                 if(apk.exists()&&!apk.delete())throw new IOException("Could not clear replaced update");
                 saved.putBoolean("verified",false);
             }
-            saved.putString("origin",selected.code).putString("digest",release.sha)
+            saved.putString("origin",selected.hubId).putString("digest",release.sha)
                 .putInt("version",release.version).putBoolean("paused",release.paused)
                 .putLong("last_check",System.currentTimeMillis()).apply();
             return release;
         }
     }
 
-    private boolean download(IrohReaderAccess.Settings selected,Release release,Work work) throws Exception {
+    private boolean download(WireReaderAccess.Settings selected,Release release,Work work) throws Exception {
         for(int attempt=0;;attempt++) {
             try{return transfer(selected,release,work);}
             catch(IOException error) {
@@ -229,7 +294,7 @@ final class ReaderUpdates {
         }
     }
 
-    private boolean transfer(IrohReaderAccess.Settings selected,Release release,Work work) throws Exception {
+    private boolean transfer(WireReaderAccess.Settings selected,Release release,Work work) throws Exception {
         if(apk.length()!=release.size) {
         String resource=release.version+"/"+release.sha;
         for(;;) {
@@ -248,7 +313,7 @@ final class ReaderUpdates {
         if(size>release.size && !apk.delete())throw new IOException("Could not reset update");
         long offset=apk.length();
         if(offset<release.size) {
-            changed("Downloading update");
+            byteProgress("Downloading update",offset,release.size,true);
             try(ReaderUpdatePipe download=new ReaderUpdatePipe(access,selected,"apk/"+resource+"/"+offset,work)) {
                 if(download.code()!=200 || !Long.toString(release.size-offset).equals(download.header("Content-Length")))
                     throw new IOException("Incorrect update transfer length");
@@ -260,15 +325,18 @@ final class ReaderUpdates {
                         if(!unmetered()||access.settings()!=selected)throw new IOException("Update connection changed");
                         int count=in.read(block,0,(int)Math.min(remaining,block.length));
                         if(count<0)throw new IOException("Incomplete update");
+                        if(count==0)continue;
                         out.write(block,0,count);
+                        offset+=count;
                         remaining-=count;
+                        byteProgress("Downloading update",offset,release.size,false);
                     }
                     out.getFD().sync();
                 }
             }
         }
         }
-        if(!verify(release)) {
+        if(!verify(release,work)) {
             if(!apk.delete()&&apk.exists())throw new IOException("Could not remove invalid APK");
             prefs.edit().putBoolean("manual",false).apply();
             changed("Update verification failed");
@@ -296,12 +364,19 @@ final class ReaderUpdates {
         return info.signatures;
     }
 
-    private boolean verify(Release release) throws Exception {
+    private boolean verify(Release release,Work work) throws Exception {
         if(apk.length()!=release.size)return false;
         MessageDigest digest=MessageDigest.getInstance("SHA-256");
         try(FileInputStream in=new FileInputStream(apk)) {
+            long checked=0;
+            byteProgress("Checking update hash",0,release.size,true);
             byte[] bytes=new byte[65536];
-            for(int n;(n=in.read(bytes))!=-1;)digest.update(bytes,0,n);
+            for(int n;(n=in.read(bytes))!=-1;){
+                work.check();
+                digest.update(bytes,0,n);
+                checked+=n;
+                byteProgress("Checking update hash",checked,release.size,false);
+            }
         }
         StringBuilder hex=new StringBuilder();
         for(byte b:digest.digest())hex.append(String.format(Locale.ROOT,"%02x",b&255));
@@ -324,7 +399,8 @@ final class ReaderUpdates {
         if(!manual&&(visible||remainingIdle()>0)){changed("Update ready to install");return;}
         PackageManager manager=app.getPackageManager();
         if(!manager.canRequestPackageInstalls()){changed("Allow update installation in Android");return;}
-        if(!verify(release)){prefs.edit().putBoolean("verified",false).apply();changed("Update verification failed");return;}
+        if(!verify(release,work)){prefs.edit().putBoolean("verified",false).apply();changed("Update verification failed");return;}
+        changed("Update ready to install");
         PackageInstaller installer=manager.getPackageInstaller();
         int previous=prefs.getInt("session",-1);
         if(previous>=0&&installer.getSessionInfo(previous)!=null) {
@@ -341,11 +417,18 @@ final class ReaderUpdates {
         try(PackageInstaller.Session session=installer.openSession(id)) {
             try(FileInputStream in=new FileInputStream(apk);java.io.OutputStream out=session.openWrite("base.apk",0,release.size)) {
                 byte[] block=new byte[32768];
-                for(int n;(n=in.read(block))!=-1;) {work.check();out.write(block,0,n);}
+                long written=0;
+                byteProgress("Preparing Android installer",0,release.size,true);
+                for(int n;(n=in.read(block))!=-1;) {
+                    work.check();
+                    out.write(block,0,n);
+                    written+=n;
+                    byteProgress("Preparing Android installer",written,release.size,false);
+                }
                 session.fsync(out);
             }
             work.check();
-            if(!manual&&(!automatic()||visible))return;
+            if(!manual&&(!automatic()||visible)){changed("Update ready to install");return;}
             Intent result=new Intent(app,ReaderUpdateResult.class);
             int flags=PendingIntent.FLAG_UPDATE_CURRENT;
             if(Build.VERSION.SDK_INT>=31)flags|=PendingIntent.FLAG_MUTABLE;
@@ -395,7 +478,7 @@ final class ReaderUpdates {
 
     private static final class ReaderUpdatePipe implements AutoCloseable {
         final ReaderLocalConnection connection;
-        ReaderUpdatePipe(IrohReaderAccess access,IrohReaderAccess.Settings selected,String path,Work work)throws IOException {
+        ReaderUpdatePipe(WireReaderAccess access,WireReaderAccess.Settings selected,String path,Work work)throws IOException {
             connection=access.update(selected,path);
             work.open(connection);
         }

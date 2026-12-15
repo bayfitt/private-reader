@@ -20,6 +20,8 @@ pub fn preview(layout: Layout, options: &Options, fonts: &Fonts) -> Result<Previ
                 reference: format!("Preview 1:{}", i + 1),
                 hebrew: hebrew.into(),
                 english: Some(english.into()),
+                // Both fixed, pointed samples support the Latin trope preview.
+                vowel_eligibility: Some('1'),
                 ..Verse::default()
             };
             crate::transliteration::fill(&mut verse);

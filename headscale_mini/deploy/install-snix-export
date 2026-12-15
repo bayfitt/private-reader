@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Point this at an unmodified, disposable clone of https://git.snix.dev/snix/snix.git.
+set -euo pipefail
+repo=$(dirname "$(dirname "$(realpath "$0")")")
+cd "${1:?path to pinned Snix source}"
+rev=2de54893874511d479e671abc31342acb6396b20
+test "$(git rev-parse HEAD)" = "$rev"
+git diff --quiet HEAD --
+example=snix/cli/store/src/bin/reader-snix-export.rs
+mkdir -p "$(dirname "$example")"
+(set -C; cat "$repo/tools/asterinas-image/snix-export.rs" > "$example")
+trap 'unlink "$example"' EXIT
+export PROTO_ROOT=$PWD
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+cargo build --manifest-path snix/Cargo.toml --release --locked -p snix-cli-store --no-default-features --features snix-cli-store/fuse --bin reader-snix-export
+install -Dm755 "$CARGO_TARGET_DIR/release/reader-snix-export" "$HOME/.local/bin/reader-snix-export"

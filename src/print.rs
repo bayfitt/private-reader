@@ -1,6 +1,7 @@
 //! Local, cancellable print snapshots. Only a chapter and a page's plans need be
 //! resident while paginating. Snapshot scenes are immutable point coordinates.
 use crate::*;
+pub mod remote;
 mod layout;
 use krilla::{
     geom::{Point, Transform},
@@ -13,6 +14,9 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+fn legacy_transliteration_compression_limit() -> Option<u8> {
+    None
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -31,6 +35,10 @@ pub struct Settings {
     pub overrides: BTreeMap<usize, f32>,
     pub title: String,
     pub compression_limit: Option<u8>,
+    /// Maximum transliteration compression. `None` permits unlimited
+    /// compression; missing fields in older settings use that permissive mode.
+    #[serde(default = "legacy_transliteration_compression_limit")]
+    pub transliteration_compression_limit: Option<u8>,
     pub english_hyphenation: bool,
 }
 impl Default for Settings {
@@ -44,13 +52,14 @@ impl Default for Settings {
             columns: [true; 3],
             top: 36.,
             bottom: 36.,
-            inside: 36.,
+            inside: 24.,
             outside: 24.,
-            gutter: 18.,
+            gutter: 0.,
             right_bound: false,
             overrides: BTreeMap::new(),
             title: "Private Reader".into(),
             compression_limit: Some(35),
+            transliteration_compression_limit: Some(0),
             english_hyphenation: true,
         }
     }
@@ -114,7 +123,7 @@ impl Settings {
             density: 0.,
             face: usize::from(self.serif),
             trope: true,
-            hebrew_font: if self.serif { 4 } else { 0 },
+            hebrew_font: DEFAULT_HEBREW_FONT,
             english_font: if self.serif { 5 } else { 1 },
             columns: self.columns,
             theme: 0,
@@ -150,6 +159,84 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     } else {
         Ok(())
     }
+}
+fn append_footnotes(
+    verse: &Verse,
+    settings: &Settings,
+    dir: &Path,
+    fonts: &Fonts,
+    cancel: &AtomicBool,
+    page: &mut Page,
+    y: &mut f32,
+) -> Result<()> {
+    let latin_fallback = settings.columns[1]
+        && !settings.columns[0]
+        && verse.plain.trim().is_empty()
+        && verse.display.trim().is_empty()
+        && !verse.hebrew.trim().is_empty();
+    let visible = [settings.columns[0] || settings.columns[1] || latin_fallback, false, settings.columns[2]];
+    let mut wrote_note = false;
+    for track in 0..3 {
+        if !visible[track] {
+            continue;
+        }
+        for note in &verse.footnotes[track] {
+            check(cancel)?;
+            if note.text.trim().is_empty() {
+                continue;
+            }
+            let text = if note.number.trim().is_empty() {
+                note.text.clone()
+            } else {
+                format!("{}: {}", note.number, note.text)
+            };
+            wrote_note = true;
+            let rtl = track == 0;
+            let mut offset = 0usize;
+            let mut first_line = true;
+            while offset < text.len() {
+                check(cancel)?;
+                let mut config = settings.layout(page.number);
+                config.size = (config.size * 0.82).max(6.);
+                let width = (config.width - 2. * config.margin()).max(12.);
+                let lines = layout::wrap(&text[offset..], match track {
+                    0 => config.hebrew_font,
+                    1 => config.font(),
+                    _ => config.english_font,
+                }, rtl, fonts, config, width)?;
+                let Some(line) = lines.first() else { break; };
+                let line_height = config.size * 1.42;
+                let gap = if first_line { config.size * 0.3 } else { 0. };
+                if *y + gap + line_height > config.height && !page.text.is_empty() {
+                    write_page(dir, page)?;
+                    *page = new_page(settings, page.number + 1);
+                    *y = 0.;
+                    continue;
+                }
+                if line_height > config.height {
+                    return Err("Footnote row exceeds usable page height".into());
+                }
+                *y += gap;
+                let left = config.margin();
+                page.text.push(Placed {
+                    shape: line.clone(),
+                    x: page.left + if rtl { left + width - line.hi } else { left - line.lo },
+                    baseline: settings.top + *y + config.size * 1.12,
+                    scale_x: 1.,
+                    color: [0., 0., 0., 1.],
+                });
+                offset += line.text.len();
+                *y += line_height;
+                first_line = false;
+            }
+        }
+    }
+    if wrote_note {
+        // Leave enough space that the next verse number cannot touch the last
+        // line of a footnote, even when a note ends exactly at a line boundary.
+        *y += (settings.size * 0.25).clamp(2., 6.);
+    }
+    Ok(())
 }
 pub fn hebrew_number(mut n: usize) -> String {
     let mut s = String::new();
@@ -229,6 +316,41 @@ fn new_page(s: &Settings, n: usize) -> Page {
         text: vec![],
     }
 }
+fn collapse_print_whitespace(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !output.is_empty();
+        } else {
+            if std::mem::take(&mut pending_space) {
+                output.push(' ');
+            }
+            output.push(ch);
+        }
+    }
+    output
+}
+fn bracket_print_footnote_markers(text: &str, notes: &[crate::Footnote]) -> String {
+    let mut spans: Vec<_> = notes.iter().map(|note| note.span.clone()).collect();
+    spans.sort_by_key(|span| (span.start, span.end));
+    let mut output = String::with_capacity(text.len() + spans.len() * 2);
+    let mut cursor = 0;
+    for span in spans {
+        if span.start < cursor || span.end <= span.start || span.end > text.len()
+            || !text.is_char_boundary(span.start) || !text.is_char_boundary(span.end)
+        {
+            continue;
+        }
+        output.push_str(&text[cursor..span.start]);
+        output.push('[');
+        output.push_str(&text[span.clone()]);
+        output.push(']');
+        cursor = span.end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
 /// Sources contain verified chapter slices, written on demand by the platform.
 /// A page override takes effect before re-planning its remaining source.
 pub fn paginate(
@@ -250,8 +372,30 @@ pub fn paginate(
             serde_json::from_slice(&fs::read(source).map_err(io)?).map_err(|e| e.to_string())?;
         for mut v in vv {
             check(cancel)?;
+            // Editorial Latin may contain authored line breaks. Print is a
+            // single flowing body, so collapse control whitespace here only;
+            // the saved/copyable source strings remain unchanged.
+            v.hebrew = bracket_print_footnote_markers(&v.hebrew, &v.footnotes[0]);
+            if let Some(english) = &mut v.english {
+                *english = bracket_print_footnote_markers(english, &v.footnotes[2]);
+            }
+            v.plain = collapse_print_whitespace(&v.plain);
+            v.display = collapse_print_whitespace(&v.display);
+            v.hebrew = collapse_print_whitespace(&v.hebrew);
+            if let Some(english) = &mut v.english {
+                *english = collapse_print_whitespace(english);
+            }
+            v.l_plain.iter_mut().for_each(|text| *text = collapse_print_whitespace(text));
+            v.l_display.iter_mut().for_each(|text| *text = collapse_print_whitespace(text));
             verses += 1;
-            if layout::units(&v).is_none() && !v.hebrew.is_empty() {
+            let verified_authored_latin = v.library_source
+                && v.vowel_eligibility == Some('1')
+                && v.h_words.is_empty()
+                && v.l_plain.is_empty()
+                && v.l_display.is_empty()
+                && !v.plain.trim().is_empty()
+                && !v.display.trim().is_empty();
+            if layout::units(&v).is_none() && !v.hebrew.is_empty() && !verified_authored_latin {
                 crate::transliteration::fill(&mut v);
             }
             let paired = layout::units(&v);
@@ -261,31 +405,42 @@ pub fn paginate(
             let mut english_cursor = 0;
             if paired.is_none() || !(settings.columns[0] && settings.columns[1]) {
                 independent_print(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
+                append_footnotes(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
                 continue;
             }
             let paired = paired.unwrap();
-            let mut pending_rows = std::collections::VecDeque::new();
+            let mut pending_rows = std::collections::VecDeque::<layout::Line>::new();
             let mut planned_size = 0.;
             let mut fixed_scale = None;
-            while cursor < paired.len() || english_cursor < english_len {
+            while cursor < paired.len() || english_cursor < english_len || !pending_rows.is_empty() {
                 check(cancel)?;
                 if page.number > 2048 {
                     return Err("Job exceeds 2048 pages; use a smaller range or text size".into());
                 }
                 let mut c = settings.layout(page.number);
                 c.columns[2] = english_len != 0;
+                let mut carry_rows = std::collections::VecDeque::new();
+                if planned_size != c.size {
+                    while pending_rows
+                        .front()
+                        .is_some_and(|row| row.transliteration_continuation)
+                    {
+                        carry_rows.push_back(pending_rows.pop_front().unwrap());
+                    }
+                }
                 if pending_rows.is_empty() || planned_size != c.size {
                     let remaining_english = v.english.as_ref().map(|text| &text[english_cursor..]);
                     let (mut rows, scale) = layout::plan(&paired[cursor..], remaining_english, fonts, c, cancel, &settings, fixed_scale)?;
                     fixed_scale = scale;
-                    if rows.is_empty() {
+                    if rows.is_empty() && carry_rows.is_empty() {
                         break;
                     }
                     for row in &mut rows {
                         row.end += cursor;
                         row.english_end += english_cursor;
                     }
-                    pending_rows = rows.into();
+                    carry_rows.extend(rows);
+                    pending_rows = carry_rows;
                     planned_size = c.size;
                 }
                 while !pending_rows.is_empty() {
@@ -324,7 +479,7 @@ pub fn paginate(
                     }
                     y += row_height;
                 }
-                if cursor < paired.len() || english_cursor < english_len {
+                if cursor < paired.len() || english_cursor < english_len || !pending_rows.is_empty() {
                     write_page(dir, &page)?;
                     page = new_page(&settings, page.number + 1);
                     y = 0.;
@@ -350,6 +505,7 @@ pub fn paginate(
                     y += c.line() * 0.6;
                 }
             }
+            append_footnotes(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
         }
     }
     if verses == 0 {
@@ -372,8 +528,9 @@ pub fn paginate(
             notices: notices.clone(),
         };
         let mut p = read_page(&snap, n)?;
-        let hf = if settings.serif { 4 } else { 0 };
-        let ef = if settings.serif { 5 } else { 1 };
+        let layout = settings.layout(n);
+        let hf = layout.hebrew_font;
+        let ef = layout.english_font;
         let base = p.height - settings.bottom - 2.;
         let labels = [
             (
@@ -436,9 +593,19 @@ fn independent_print(
     page: &mut Page,
     y: &mut f32,
 ) -> Result<()> {
-    let texts = [v.hebrew.as_str(), v.display.as_str(), v.english.as_deref().unwrap_or("")];
-    let mut visible = std::array::from_fn(|i| s.columns[i]
-        && (!texts[i].is_empty() || (i == 1 && !texts[0].is_empty())));
+    let latin_fallback = s.columns[1] && !s.columns[0]
+        && v.display.trim().is_empty() && v.plain.trim().is_empty() && !v.hebrew.trim().is_empty();
+    let latin = if !v.display.trim().is_empty() {
+        v.display.as_str()
+    } else if !v.plain.trim().is_empty() {
+        v.plain.as_str()
+    } else if latin_fallback {
+        v.hebrew.as_str()
+    } else {
+        ""
+    };
+    let texts = [v.hebrew.as_str(), latin, v.english.as_deref().unwrap_or("")];
+    let mut visible = std::array::from_fn(|i| s.columns[i] && !texts[i].is_empty());
     if !visible.iter().any(|value| *value) {
         visible = texts.map(|text| !text.is_empty());
     }
@@ -489,20 +656,68 @@ fn independent_print(
             }
             let font = match i {
                 0 => c.hebrew_font,
+                1 if latin_fallback => c.hebrew_font,
                 1 => c.font(),
                 _ => c.english_font,
             };
-            let lines = layout::wrap(&texts[i][offsets[i]..], font, i == 0, fonts, c, c.column())?;
+            let rtl = i == 0 || (i == 1 && latin_fallback);
+            let transliteration = i == 1 && !latin_fallback;
+            let minimum_transliteration_scale = s
+                .transliteration_compression_limit
+                .map_or(0.35, |limit| 1. - limit.min(65) as f32 / 100.);
+            let mut wrap_width = c.column();
+            if transliteration {
+                wrap_width /= minimum_transliteration_scale;
+                if s.transliteration_compression_limit.is_none() {
+                    let remaining = &texts[i][offsets[i]..];
+                    if let Some(first_word) = remaining
+                        .split_inclusive(char::is_whitespace)
+                        .next()
+                    {
+                        let word = fonts.shape(first_word, font, c.size, false)?;
+                        let word_width = word.width().max(word.advance).max(0.01);
+                        // Unlimited mode packs ordinary words to a 35% target,
+                        // while a single wider word may shrink further.
+                        wrap_width = wrap_width.max(word_width);
+                    }
+                }
+            }
+            let lines = layout::wrap(
+                &texts[i][offsets[i]..],
+                font,
+                rtl,
+                fonts,
+                c,
+                wrap_width,
+            )?;
             if let Some(sh) = lines.first() {
-                if sh.width() > c.column() + 0.01 {
+                let scale = if transliteration {
+                    let required = (c.column() / sh.width().max(0.01)).min(1.);
+                    s.transliteration_compression_limit.map_or(required, |limit| {
+                        required.max(1. - limit.min(65) as f32 / 100.)
+                    })
+                } else {
+                    1.
+                };
+                if sh.width() * scale > c.column() + 0.01 {
                     return Err("A source glyph exceeds its print column; reduce text size or increase usable paper width".into());
                 }
                 offsets[i] += sh.text.len();
+                let filled = if rtl && !texts[i][offsets[i]..].trim_start().is_empty() {
+                    crate::reading::fill_hebrew_line(sh, c.column())
+                } else {
+                    None
+                };
+                let sh = filled.as_ref().unwrap_or(sh);
                 page.text.push(Placed {
                     shape: sh.clone(),
-                    x: page.left + c.left(i) + if i==0 {c.column()-sh.hi} else {-sh.lo},
+                    x: page.left + c.left(i) + if rtl {
+                        c.column() - sh.hi * scale
+                    } else {
+                        -sh.lo * scale
+                    },
                     baseline: s.top + *y + c.size * 1.2,
-                    scale_x: 1.,
+                    scale_x: scale,
                     color: [0., 0., 0., 1.],
                 });
             }
@@ -594,4 +809,418 @@ pub fn pdf(
     check(cancel)?;
     doc.finish()
         .map_err(|e| format!("PDF serialization: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn fonts() -> &'static Fonts {
+        static FONTS: OnceLock<Fonts> = OnceLock::new();
+        FONTS.get_or_init(|| Fonts::load().unwrap())
+    }
+
+    #[test]
+    fn transliteration_compression_is_separate_from_english_and_legacy_json() {
+        let old_settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old_settings.transliteration_compression_limit, None);
+        assert_eq!(old_settings.compression_limit, Some(35));
+        assert_eq!(Settings::default().transliteration_compression_limit, Some(0));
+
+        let settings_for = |limit| Settings {
+            width: 144.,
+            height: 144.,
+            size: 18.,
+            top: 0.,
+            bottom: 0.,
+            inside: 0.,
+            outside: 0.,
+            columns: [true, true, false],
+            transliteration_compression_limit: limit,
+            ..Default::default()
+        };
+        let plan = |limit| {
+            let settings = settings_for(limit);
+            let config = settings.layout(1);
+            let units = [layout::Unit {
+                hebrew: "בְּרֵאשִׁית".into(),
+                latin: "antidisestablishmentarianism".into(),
+            }];
+            let rows = layout::plan(
+                &units,
+                None,
+                fonts(),
+                config,
+                &AtomicBool::new(false),
+                &settings,
+                None,
+            )
+            .unwrap()
+            .0;
+            (rows, config.column())
+        };
+
+        let (unlimited, width) = plan(None);
+        let first_unlimited = &unlimited[0].text;
+        let hebrew_unlimited = &first_unlimited[0];
+        let latin_unlimited = &first_unlimited[1];
+        assert_eq!(hebrew_unlimited.shape.text, "בְּרֵאשִׁית");
+        assert_eq!(hebrew_unlimited.scale_x, 1.);
+        assert!(latin_unlimited.scale_x < 1.);
+        assert_eq!(latin_unlimited.shape.text, "antidisestablishmentarianism");
+        assert_eq!(unlimited.len(), 1, "unlimited compression fits the word on one row");
+
+        let (none, none_width) = plan(Some(0));
+        assert_eq!(width, none_width);
+        assert!(none.len() > 1, "zero compression wraps an overwide word");
+        assert_eq!(none[0].text[0].shape.text, hebrew_unlimited.shape.text);
+        assert_eq!(none[0].text[0].scale_x, hebrew_unlimited.scale_x);
+        let latin_fragments: Vec<_> = none
+            .iter()
+            .flat_map(|row| row.text.iter())
+            .filter(|placed| placed.shape.text.chars().any(|ch| ch.is_ascii_alphabetic()))
+            .collect();
+        assert!(latin_fragments.len() > 1);
+        assert!(latin_fragments.iter().all(|placed| {
+            placed.scale_x == 1. && placed.shape.width() <= width + 0.01
+        }));
+
+        let (limited, limited_width) = plan(Some(35));
+        assert_eq!(width, limited_width);
+        let hebrew_limited = &limited[0].text[0];
+        assert_eq!(hebrew_limited.shape.text, hebrew_unlimited.shape.text);
+        assert_eq!(hebrew_limited.scale_x, hebrew_unlimited.scale_x);
+        assert!(limited.iter().flat_map(|row| &row.text).all(|placed| {
+            placed.shape.text.chars().all(|ch| !ch.is_ascii_alphabetic())
+                || placed.scale_x >= 0.65
+        }));
+        assert!(limited.iter().flat_map(|row| &row.text).all(|placed| {
+            !placed.shape.text.chars().any(|ch| ch.is_ascii_alphabetic())
+                || placed.shape.width() * placed.scale_x <= width + 0.01
+        }));
+    }
+
+    #[test]
+    fn transliteration_limit_can_fit_more_words_without_compressing_hebrew() {
+        let settings_for = |limit| Settings {
+            width: 144.,
+            height: 144.,
+            size: 14.,
+            top: 0.,
+            bottom: 0.,
+            inside: 0.,
+            outside: 0.,
+            columns: [true, true, false],
+            transliteration_compression_limit: limit,
+            ..Default::default()
+        };
+        let settings = settings_for(Some(0));
+        let config = settings.layout(1);
+        let width = config.column();
+        let latin = fonts()
+            .shape("bereshit shalom", config.font(), config.size, false)
+            .unwrap();
+        let latin_width = latin.width().max(latin.advance).max(0.01);
+        let required_scale = (width / latin_width).min(1.);
+        assert!(required_scale < 1. && required_scale >= 0.35);
+        let limit = ((1. - required_scale) * 100.).ceil() as u8;
+        let hebrew = fonts()
+            .shape("א ב", config.hebrew_font, config.size, true)
+            .unwrap();
+        assert!(hebrew.width().max(hebrew.advance) <= width);
+
+        let units = [
+            layout::Unit {
+                hebrew: "א ".into(),
+                latin: "bereshit ".into(),
+            },
+            layout::Unit {
+                hebrew: "ב".into(),
+                latin: "shalom".into(),
+            },
+        ];
+        let plan = |limit| {
+            let settings = settings_for(limit);
+            layout::plan(
+                &units,
+                None,
+                fonts(),
+                settings.layout(1),
+                &AtomicBool::new(false),
+                &settings,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        let natural = plan(Some(0));
+        let limited = plan(Some(limit));
+        assert!(natural.len() > limited.len());
+        assert_eq!(limited.len(), 1);
+        let hebrew_line = &limited[0].text[0];
+        assert_eq!(hebrew_line.shape.text, "א ב");
+        assert_eq!(hebrew_line.scale_x, 1.);
+        assert!(hebrew_line.shape.width() <= width);
+        let latin_line = &limited[0].text[1];
+        assert_eq!(latin_line.shape.text, "bereshit shalom");
+        assert!(latin_line.scale_x >= required_scale);
+        assert!(latin_line.shape.width() * latin_line.scale_x <= width + 0.01);
+    }
+
+    #[test]
+    fn paired_transliteration_continuations_survive_page_breaks_and_size_overrides() {
+        let latin = "abcdefghijklmnopqrst".repeat(60);
+        let verse = Verse {
+            reference: "Test 1:1".into(),
+            hebrew: "א".into(),
+            h_words: vec!["א".into()],
+            l_display: vec![latin.clone()],
+            l_plain: vec![latin.clone()],
+            vowel_eligibility: Some('1'),
+            ..Verse::default()
+        };
+        let source = std::env::temp_dir().join(format!("reader-print-wrap-{}.json", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reader-print-wrap-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&[verse]).unwrap()).unwrap();
+        let settings = Settings {
+            width: 200.,
+            height: 144.,
+            size: 8.,
+            top: 0.,
+            bottom: 0.,
+            inside: 0.,
+            outside: 0.,
+            columns: [true, true, false],
+            overrides: BTreeMap::from([(2, 12.)]),
+            transliteration_compression_limit: Some(0),
+            ..Default::default()
+        };
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            settings,
+            &root,
+            fonts(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(snapshot.pages > 2);
+        let rendered = (1..=snapshot.pages)
+            .flat_map(|number| read_page(&snapshot, number).unwrap().text)
+            .filter(|placed| {
+                !placed.shape.text.is_empty()
+                    && placed.shape.text.chars().all(|ch| ch.is_ascii_alphabetic())
+            })
+            .map(|placed| placed.shape.text)
+            .collect::<String>();
+        assert_eq!(rendered, latin);
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn independent_transliteration_honors_compression_and_long_word_policy() {
+        let latin = "abcdefghijklmnopqrst".repeat(24);
+        let verse = Verse {
+            library_source: true,
+            reference: "Test 1:1".into(),
+            plain: latin.clone(),
+            display: latin.clone(),
+            vowel_eligibility: Some('1'),
+            ..Verse::default()
+        };
+        let source = std::env::temp_dir().join(format!("reader-print-solo-{}.json", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reader-print-solo-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&[verse]).unwrap()).unwrap();
+        let render = |limit, suffix: &str| {
+            let settings = Settings {
+                width: 200.,
+                height: 144.,
+                size: 8.,
+                top: 0.,
+                bottom: 0.,
+                inside: 0.,
+                outside: 0.,
+                columns: [false, true, false],
+                transliteration_compression_limit: limit,
+                ..Default::default()
+            };
+            let snapshot = paginate(
+                std::slice::from_ref(&source),
+                settings,
+                &root.join(suffix),
+                fonts(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            (1..=snapshot.pages)
+                .flat_map(|number| read_page(&snapshot, number).unwrap().text)
+                .filter(|placed| {
+                    !placed.shape.text.is_empty()
+                        && placed.shape.text.chars().all(|ch| ch.is_ascii_alphabetic())
+                })
+                .collect::<Vec<_>>()
+        };
+        let natural = render(Some(0), "natural");
+        assert!(natural.iter().all(|placed| placed.scale_x == 1.));
+        assert_eq!(natural.iter().map(|placed| placed.shape.text.as_str()).collect::<String>(), latin);
+
+        let limited = render(Some(35), "limited");
+        assert!(limited.iter().all(|placed| placed.scale_x >= 0.65));
+        assert!(limited.iter().map(|placed| placed.shape.text.len()).max().unwrap()
+            > natural.iter().map(|placed| placed.shape.text.len()).max().unwrap());
+        assert_eq!(limited.iter().map(|placed| placed.shape.text.as_str()).collect::<String>(), latin);
+
+        let unlimited = render(None, "unlimited");
+        assert_eq!(unlimited.len(), 1, "an overwide solo word fits one line when unlimited");
+        assert!(unlimited[0].scale_x < 0.35);
+        assert_eq!(unlimited[0].shape.text, latin);
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exported_pages_contain_source_footnote_bodies() {
+        let (hebrew, bold, h_notes) = crate::footnotes::parse(
+            "בְּרֵאשִׁית<sup>HC01</sup><i class=\"footnote\">Source footnote body.</i>",
+        ).unwrap();
+        let (english, e_bold, e_notes) = crate::footnotes::parse(
+            "In the beginning<sup>EN02</sup><i class=\"footnote\">English footnote body.</i>",
+        ).unwrap();
+        let mut verse = Verse {
+            reference: "Genesis 1:1".into(),
+            hebrew,
+            english: Some(english),
+            vowel_eligibility: Some('0'),
+            bold: [bold, vec![], e_bold],
+            footnotes: [h_notes.clone(), vec![], e_notes],
+            ..Verse::default()
+        };
+        crate::transliteration::clear_if_uneligible(&mut verse);
+        let source = std::env::temp_dir().join(format!("reader-print-footnotes-{}.json", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reader-print-footnotes-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&[verse]).unwrap()).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            Settings { columns: [true, false, true], ..Default::default() },
+            &root.join("both"), fonts(), &cancel,
+        ).unwrap();
+        let page = read_page(&snapshot, 1).unwrap();
+        let body_text = page.text.iter().map(|placed| placed.shape.text.as_str())
+            .collect::<Vec<_>>().join(" ");
+        assert!(body_text.contains("[HC01]"));
+        assert!(body_text.contains("[EN02]"));
+        assert!(body_text.contains("HC01: Source footnote body."));
+        assert!(body_text.contains("EN02: English footnote body."));
+
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            Settings { columns: [false, true, false], ..Default::default() },
+            &root.join("source-fallback"), fonts(), &cancel,
+        ).unwrap();
+        let page = read_page(&snapshot, 1).unwrap();
+        let body_text = page.text.iter().map(|placed| placed.shape.text.as_str())
+            .collect::<Vec<_>>().join(" ");
+        assert!(body_text.contains("HC01: Source footnote body."));
+        assert!(!body_text.contains("EN02: English footnote body."));
+
+        let latin_only = Verse {
+            // Authored whole phrases are provided by a verified library shard.
+            library_source: true,
+            reference: "Genesis 1:1".into(),
+            hebrew: "בְּרֵאשִׁית[HC01]".into(),
+            plain: "Bereshit".into(),
+            display: "Bereshit".into(),
+            vowel_eligibility: Some('1'),
+            footnotes: [h_notes, vec![], vec![]],
+            ..Verse::default()
+        };
+        fs::write(&source, serde_json::to_vec(&[latin_only]).unwrap()).unwrap();
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            Settings { columns: [false, true, false], ..Default::default() },
+            &root.join("latin-source-note"), fonts(), &cancel,
+        ).unwrap();
+        let body_text = read_page(&snapshot, 1).unwrap().text.iter()
+            .map(|placed| placed.shape.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(body_text.contains("Bereshit"));
+        assert!(body_text.contains("HC01: Source footnote body."));
+
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn authored_latin_without_word_map_is_preserved_and_print_whitespace_collapses() {
+        let verse = Verse {
+            library_source: true,
+            reference: "Test 1:1".into(),
+            hebrew: "בְּרֵאשִׁית".into(),
+            plain: "Authored\nLatin".into(),
+            display: "Authored\r\nLatin".into(),
+            vowel_eligibility: Some('1'),
+            ..Verse::default()
+        };
+        assert!(verse.h_words.is_empty());
+        let source = std::env::temp_dir().join(format!("reader-print-author-{}.json", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reader-print-author-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&[verse]).unwrap()).unwrap();
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            Settings { columns: [true, true, false], ..Default::default() },
+            &root, fonts(), &AtomicBool::new(false),
+        ).unwrap();
+        let text = read_page(&snapshot, 1).unwrap().text.into_iter()
+            .map(|placed| placed.shape.text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Authored Latin"), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\r'));
+        let original: Vec<Verse> = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+        assert_eq!(original[0].plain, "Authored\nLatin");
+        assert_eq!(original[0].display, "Authored\r\nLatin");
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mixed_paragraph_without_transliteration_reclaims_print_width() {
+        let paired = Verse {
+            reference: "Test 1:1".into(),
+            hebrew: "בְּרֵאשִׁית".into(),
+            plain: "Bereshit".into(),
+            display: "Bereshit".into(),
+            h_words: vec!["בְּרֵאשִׁית".into()],
+            l_plain: vec!["Bereshit".into()],
+            l_display: vec!["Bereshit".into()],
+            vowel_eligibility: Some('1'),
+            ..Verse::default()
+        };
+        let unpaired = Verse {
+            reference: "Test 1:2".into(),
+            hebrew: "אֱמֶת ".repeat(24),
+            vowel_eligibility: Some('0'),
+            ..Verse::default()
+        };
+        let source = std::env::temp_dir().join(format!("reader-print-mixed-{}.json", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reader-print-mixed-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&[paired, unpaired]).unwrap()).unwrap();
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            Settings { columns: [true, true, false], ..Default::default() },
+            &root, fonts(), &AtomicBool::new(false),
+        ).unwrap();
+        let page = read_page(&snapshot, 1).unwrap();
+        assert!(page.text.iter().any(|placed| {
+            placed.shape.text.contains("אֱמֶת") && placed.shape.width() > 262.
+        }), "unpaired Hebrew should use the full page text width");
+        assert!(page.text.iter().all(|placed| !placed.shape.text.trim().is_empty()));
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
 }

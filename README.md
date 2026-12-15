@@ -1,34 +1,44 @@
 # Private Reader
 
-Android reader with Hebrew, transliteration, and English columns. Rust handles text layout, GPU rendering, and the Iroh transport. The Android UI handles pairing, reading controls, and the package installer.
+[Download the Android app](https://github.com/bayfitt/private-reader/releases/latest/download/Private-Reader.apk) · [Release notes and checksum](https://github.com/bayfitt/private-reader/releases/latest) · [Verification report](docs/verification.md)
 
-## Pair and read
+Private Reader displays Hebrew, English and optional transliteration side by side. It reads from a private library, renders text in Rust and can send pages to Android’s print dialog as a PDF. You need an invitation from the library owner to connect.
 
-Install the signed ARM64 APK from the release page. In **Pair with a server**, paste or scan the code your server operator provides. Network settings are at the bottom of Settings. Automatic discovery exchanges encrypted NIP-59 messages through Nostr. Manual endpoints accept a reachable IP and port or an Iroh relay URL.
+## Start reading
 
-The app checks its paired Iroh server for releases. Open **Settings → App updates** to download a release or opt into automatic updates. Automatic downloads use an unmetered connection. Android can ask you to allow installation and confirm an update.
+1. Install **Private-Reader.apk** on a 64-bit ARM Android device running Android 8.0 or newer. If you already have an enrolled Reader, update it in place. Uninstalling or clearing app data erases the device’s enrollment.
+2. Open the app. On **Connect to Private Reader**, choose **Paste invitation**, then **Connect**. Use the entire signed code you received privately. No QR scan, VPN app or server address entry is required.
+3. Leave the app open while the first connection completes. A fresh invitation can take over a minute to reach the Tor directory. Once enrolled, the invitation screen dismisses and the library opens. You can check the serial number and current transport under **Settings → Access**.
 
-## Build the APK
+**One download works for everyone using the same site.** Each invitation enrolls one installation. Treat an unused code like a password. A replacement phone, cleared app data or a second reader needs a new invitation. Never post a code or include one in a bug report.
 
-Install Android SDK platform and build-tools 36, NDK 27.1.12297006, JDK 17 or newer, Rust with the Android targets, and `cargo-ndk`. Point `GPU_READER_SDK` at the SDK and `GPU_READER_SIGNING_DIR` at your external signing directory. The directory contains `release.p12` and `release.password`; the signing alias is `sefaria-private-release`. Run `./build.sh`. For the software-GLES emulator build, set `GPU_READER_ABI=x86_64`.
+## How the connection works
 
-## UKI appliance
+- The APK contains two **public** trust keys for one site. A signed invitation supplies the restricted Tor service, discovery credentials, serial and one-use enrollment token.
+- The Android Rust client uses Arti for restricted Tor registration. It verifies a signed lease and provisions the WireGuard preshared key through the X-Wing exchange. The private device keys stay on the device.
+- The Reader tries an unexpired cached lease over direct WireGuard first. It can coordinate a fresh IPv4 or IPv6 route with the hub. If UDP is blocked, the Reader can carry WireGuard packets over the restricted Tor service. The app does not require a system VPN.
+- A cached direct route can keep working during broker downtime while the hub is available and the lease remains valid. First enrollment, lease refresh and Tor fallback still need the broker. A saved catalog alone cannot supply an uncached passage.
+- Catalogs and passages come from the read-only Hermit hub. The server can generate PDFs, with an on-device fallback. Android handles printing and saving.
 
-Run `nix build ./iroh-transport` on x86-64 Linux to build the UKI and static Reader server. Use `private-reader-iroh init-key /path/to/keys/server.key` to create your identity, and `private-reader-iroh pairing-code /path/to/keys/server.key` to print the code to share. Put an empty `allowed_clients` file in the key directory for manual approval, or set the contents of `device-approval` to `off` for read-only pairing without individual approvals.
+The protocol is specific to Private Reader. `headscale_mini` is the project’s Rust broker. The Android app uses BoringTun and has no dependency on the upstream Headscale daemon, a Tailscale account, Iroh, Mainline DHT or public DERP.
 
-Supply a SquashFS library disk with `reader.sqlite` at its root. The Reader loads schema version 1 from this disk. The snapshot builder in `iroh-transport/deploy` documents the catalog and source inputs. Create the optional release disk with:
+## For library owners
 
-```bash
-./iroh-transport/uki/pack-release.sh Private-Reader-0.6.5.apk "$ANDROID_SDK_ROOT/build-tools/36.0.0" release.sqfs
-./iroh-transport/uki/run-qemu.sh result/iroh-server.efi reader.sqfs /path/to/keys release.sqfs
-```
+Open your private invitations console, add an optional name, choose **Issue a pass**, then **Copy code**. Send the public APK link and the code separately. The console tracks serials, enrollment, renewals, last activity and revocation. The activity log records device events and omits passage titles and contents. Revocation cuts off server access after the hub applies it. It cannot erase files already saved on a phone.
 
-The update listener serves a release manifest and a resumable APK. It offers one transfer at a time in queue order and caps APK payload at 5 Mbps. Publish by replacing the release disk on the host and restarting the appliance. Use `--paused` when packing an image to pause that release. Keep data, release images, and keys in the operator's storage.
+Issuing or revoking an invitation uses a signed management exchange with the running broker. It does not require restarting the library. See [operating and testing the service](docs/operator.md).
 
-## License
+## Source and tests
 
-Private Reader’s original source is available under the [MIT License](LICENSE). Bundled libraries, fonts, and data retain their upstream licenses. The APK includes the [project notices](NOTICES.txt), [font licenses](FONT-LICENSES.txt), and [library licenses](THIRD-PARTY-LICENSES.txt).
+| Area | Code |
+| --- | --- |
+| Android, layout, GPU rendering and PDFs | [Android shell](android/), [Rust reader](src/), [APK builder](build.sh) |
+| Tor, leases, WireGuard and operator console | [Broker and transport](headscale_mini/), [operator](headscale_mini/operator/) |
+| Asterinas on Firecracker | [Kernel patches and build](reader-control-hardening/), [guest tests](headscale_mini/tests/asterinas/) |
+| Hermit and Uhyve | [Hub](reader-hermit-pilot/), [Hermit flake](flake.nix) |
+| Transliteration and fonts | [Transliterator](reader-sans-cantillation/transliteration/), [vowel index](headscale_mini/tools/reader-vowels/), [Latin marks](tools/mirror-trope/) |
+| Reproducible checks | [Build instructions](docs/build.md), [Android lab](tools/reader-lab/), [two-network lab](tools/reader-lab/isp/), [broker flake](headscale_mini/flake.nix) |
 
-The font files are ready to use. To rebuild the Noto faces with Ezra SIL cantillation, run `python3 scripts/build-trope-fonts.py` with FontTools 4.61.1.
+The public source includes metadata, digests, size tables, licensed fonts and small test fixtures. It excludes private text archives, editorial workbooks, personal notes, service disks, deployment details, signing keys, invitations and device records. Building your own installation requires your own site, keys, signing material and lawfully sourced library.
 
-The optional Linux UKI includes system components under their upstream licenses.
+Project code is covered by the [MIT license](LICENSE). Individual upstream files, patches, fonts, test data and third-party crates retain their own licenses. See [notices](NOTICES.txt), [font licenses](FONT-LICENSES.txt), [test fixture credits](tests/fixtures/README.md) and [dependency notices](THIRD-PARTY-LICENSES.txt).

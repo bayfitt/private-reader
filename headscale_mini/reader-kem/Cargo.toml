@@ -1,0 +1,24 @@
+[package]
+name = "reader-kem"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dependencies]
+control-proto = { path = "../control-proto" }
+x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+zeroize = "1"
+getrandom = "0.4"
+
+[dev-dependencies]
+hex = "0.4"
+ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat", "zeroize"] }
+serde_json = "1"
+x25519-v2 = { package = "x25519-dalek", version = "=2.0.1" }
+x25519-v3 = { package = "x25519-dalek", version = "=3.0.0" }

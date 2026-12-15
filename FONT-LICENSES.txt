@@ -1,10 +1,10 @@
 Font licenses for the files bundled with Private Reader
 
 The Noto faces and their derivatives are distributed under the SIL Open Font License 1.1.
-Reader Sans Hebrew and Reader Serif Hebrew retain Noto’s letterforms and mark placement.
-Both Hebrew faces and both transliteration faces contain cantillation outlines from
-Ezra SIL SR 2.51, with the attribution and license below. The Noto Hebrew sources
-for rebuilding those faces are in assets/font-sources/.
+The default Hebrew face for reading and printing is unmodified Ezra SIL SR.
+Regular Ezra SIL is an optional unmodified Hebrew reading face. Only the Latin
+transliteration faces contain mirrored cantillation. Their build-only outline
+donors are kept in assets/font-sources/.
 
 Noto source projects
 https://github.com/notofonts/hebrew
@@ -20,12 +20,12 @@ Noto Serif Hebrew
 Copyright 2016 Google Inc. All Rights Reserved.
 SIL Open Font License, Version 1.1
 
-assets/fonts/hebrew-serif.ttf
+assets/font-sources/hebrew-serif-donor.ttf
 Reader Serif Hebrew
 Copyright 2016 Google Inc. All Rights Reserved. Cantillation outlines copyright (c) 1997–2007, SIL International.
 SIL Open Font License, Version 1.1
 
-assets/fonts/hebrew.ttf
+assets/font-sources/hebrew-donor.ttf
 Reader Sans Hebrew
 Copyright 2019 Google Inc. All Rights Reserved. Cantillation outlines copyright (c) 1997–2007, SIL International.
 SIL Open Font License, Version 1.1
@@ -100,7 +100,9 @@ Reader Serif Cantillation
 Copyright 2015 Google LLC. All Rights Reserved. Cantillation outlines copyright (c) 1997–2007, SIL International.
 SIL Open Font License, Version 1.1
 
-Ezra SIL SR 2.51 — unmodified official SIL release
+Ezra SIL and Ezra SIL SR 2.51 — unmodified official SIL release
+assets/fonts/hebrew.ttf (SILEOT.ttf, also used by the legacy Hebrew serif slot)
+assets/fonts/ezra-sil-sr.ttf (SILEOTSR.ttf)
 Source: https://software.sil.org/downloads/r/ezra/EzraSIL-2.51.zip
 Hebrew layout intelligence copyright (c) 2003 & 2007 Ralph Hancock
 and John Hudson, and licensed under the MIT/X11 License (copied

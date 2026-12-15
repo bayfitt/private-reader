@@ -1,0 +1,17 @@
+{
+  "name": "invite",
+  "limits": {
+    "p95_slack_ms": 10,
+    "max_pss_kib": 262144,
+    "max_changed_ratio": 0.005,
+    "pixel_tolerance": 8,
+    "ignore_top": 0.04,
+    "ignore_bottom": 0.03
+  },
+  "steps": [
+    {"action": "wait_for", "selector": {"description": "Signed Reader invitation text"}, "timeout_ms": 10000},
+    {"action": "wait_for", "selector": {"text": "Paste invitation"}, "timeout_ms": 8000},
+    {"action": "screenshot", "name": "before"},
+    {"action": "wait", "ms": 500}
+  ]
+}

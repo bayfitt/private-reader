@@ -1,34 +1,34 @@
 package com.bayfitt.reader.gpu;
 
-import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
-import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ProtocolException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Adapts the Java catalog reader to the app-private socket of the Rust transport. */
+/** Adapts the native WireGuard HTTP response to the existing reader API. */
 class ReaderLocalConnection extends HttpURLConnection {
+    private static final int MAX_HEADER_BYTES = 64 * 1024;
+    private static final int MAX_HEADER_COUNT = 64;
+    private final WireReaderAccess access;
+    private final WireReaderAccess.Settings selected;
     private final String path;
-    private final File socket;
     private final Map<String, String> requestHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Map<String, String> responseHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private volatile boolean closed;
-    private volatile LocalSocket channel;
-    private BufferedInputStream input;
+    private InputStream input;
 
-    ReaderLocalConnection(URL url, File socket) {
+    ReaderLocalConnection(WireReaderAccess access, WireReaderAccess.Settings selected, URL url) {
         super(url);
+        this.access = access;
+        this.selected = selected;
         this.path = url.getFile();
-        this.socket = socket;
     }
 
     @Override public void setRequestProperty(String name, String value) {
@@ -41,63 +41,91 @@ class ReaderLocalConnection extends HttpURLConnection {
 
     @Override public void connect() throws IOException {
         if (connected) return;
-        LocalSocket pipe = new LocalSocket();
-        channel = pipe;
-        try {
-            if (closed) throw new IOException("Request canceled");
-            pipe.connect(new LocalSocketAddress(socket.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            pipe.setSoTimeout(getReadTimeout());
-            OutputStream output = pipe.getOutputStream();
-            StringBuilder headers = new StringBuilder(method).append(' ').append(path)
-                    .append(" HTTP/1.0\r\nHost: reader\r\nConnection: close\r\nContent-Length: 0\r\n");
-            for (Map.Entry<String, String> header : requestHeaders.entrySet()) {
-                headers.append(header.getKey()).append(": ").append(header.getValue()).append("\r\n");
-            }
-            headers.append("\r\n");
-            output.write(headers.toString().getBytes(StandardCharsets.US_ASCII));
-            output.flush();
-            input = new BufferedInputStream(pipe.getInputStream());
-            String status = line(input);
-            if (!status.matches("HTTP/1\\.[01] [0-9]{3} .*")) throw new IOException("Invalid reader response");
-            responseCode = Integer.parseInt(status.substring(9, 12));
-            for (int i = 0; i < 64; i++) {
-                String header = line(input);
-                if (header.isEmpty()) {
-                    connected = true;
-                    return;
-                }
-                int separator = header.indexOf(':');
-                if (separator <= 0) throw new IOException("Invalid reader response header");
-                responseHeaders.put(header.substring(0, separator), header.substring(separator + 1).trim());
-            }
-            throw new IOException("Reader response headers are too large");
-        } catch (IOException | RuntimeException e) {
-            disconnect();
-            throw e;
+        if (!"GET".equalsIgnoreCase(method)) throw new ProtocolException("Reader requests must use GET");
+        if (path.isEmpty() || path.charAt(0) != '/' || path.length() > 16_384
+                || path.indexOf('#') >= 0 || path.indexOf('\\') >= 0) {
+            throw new ProtocolException("Invalid reader request path");
         }
+        if (closed) throw new IOException("Request canceled");
+        byte[] response = access.request(selected, path, this);
+        if (closed) throw new IOException("Request canceled");
+        parseResponse(response);
+        connected = true;
     }
 
-    private static String line(InputStream input) throws IOException {
-        ByteArrayOutputStream line = new ByteArrayOutputStream();
-        for (int count = 0; count < 8192; count++) {
-            int next = input.read();
-            if (next < 0) throw new EOFException("Reader connection closed");
-            if (next == '\n') return new String(line.toByteArray(), StandardCharsets.ISO_8859_1);
-            if (next != '\r') line.write(next);
+    private void parseResponse(byte[] response) throws IOException {
+        int boundary = headerBoundary(response);
+        if (boundary < 0 || boundary > MAX_HEADER_BYTES) throw new IOException("Invalid reader response headers");
+        int lineEnd = indexOf(response, 0, boundary, (byte) '\r', (byte) '\n');
+        if (lineEnd < 0) throw new IOException("Invalid reader response status");
+        String statusLine = new String(response, 0, lineEnd, StandardCharsets.ISO_8859_1);
+        if (!statusLine.matches("HTTP/1\\.[01] [0-9]{3}( .*)?")) {
+            throw new IOException("Invalid reader response status");
         }
-        throw new IOException("Reader response header is too large");
+        responseCode = Integer.parseInt(statusLine.substring(9, 12));
+        responseMessage = statusLine.length() > 13 ? statusLine.substring(13) : "";
+
+        int start = lineEnd + 2;
+        int count = 0;
+        boolean contentLengthSeen = false;
+        while (start < boundary) {
+            if (++count > MAX_HEADER_COUNT) throw new IOException("Reader response headers are too large");
+            // The first CRLF of CRLFCRLF terminates the last header.
+            // indexOf uses an exclusive upper bound.
+            lineEnd = indexOf(response, start, boundary + 2, (byte) '\r', (byte) '\n');
+            if (lineEnd < 0) throw new IOException("Invalid reader response header");
+            String line = new String(response, start, lineEnd - start, StandardCharsets.ISO_8859_1);
+            int separator = line.indexOf(':');
+            if (separator <= 0 || !line.substring(0, separator).matches("[A-Za-z0-9-]+")) {
+                throw new IOException("Invalid reader response header");
+            }
+            String name = line.substring(0, separator);
+            String value = line.substring(separator + 1).trim();
+            if (name.equalsIgnoreCase("transfer-encoding")) {
+                throw new IOException("Unsupported reader response encoding");
+            }
+            if (name.equalsIgnoreCase("content-length")) {
+                if (contentLengthSeen) throw new IOException("Duplicate reader content length");
+                contentLengthSeen = true;
+            }
+            responseHeaders.put(name, value);
+            start = lineEnd + 2;
+        }
+        if (!contentLengthSeen) throw new IOException("Reader response length is missing");
+        final long length;
+        try {
+            String rawLength = responseHeaders.get("Content-Length");
+            if (!rawLength.matches("[0-9]+")) throw new IOException("Invalid reader response length");
+            length = Long.parseLong(rawLength);
+        } catch (NumberFormatException invalid) {
+            throw new IOException("Invalid reader response length", invalid);
+        }
+        int bodyStart = boundary + 4;
+        if (length < 0 || length != response.length - bodyStart) {
+            throw new EOFException("Reader response length differs from its body");
+        }
+        input = new ByteArrayInputStream(response, bodyStart, (int) length);
+    }
+
+    private static int headerBoundary(byte[] bytes) {
+        for (int i = 0; i + 3 < bytes.length && i < MAX_HEADER_BYTES; i++) {
+            if (bytes[i] == '\r' && bytes[i + 1] == '\n'
+                    && bytes[i + 2] == '\r' && bytes[i + 3] == '\n') return i;
+        }
+        return -1;
+    }
+
+    private static int indexOf(byte[] bytes, int start, int end, byte first, byte second) {
+        for (int i = start; i + 1 < end; i++) {
+            if (bytes[i] == first && bytes[i + 1] == second) return i;
+        }
+        return -1;
     }
 
     @Override public int getResponseCode() throws IOException { connect(); return responseCode; }
     @Override public InputStream getInputStream() throws IOException { connect(); return input; }
     @Override public String getHeaderField(String name) { return responseHeaders.get(name); }
+    boolean canceled() { return closed; }
+    @Override public void disconnect() { closed = true; input = null; }
     @Override public boolean usingProxy() { return false; }
-
-    @Override public void disconnect() {
-        closed = true;
-        LocalSocket pipe = channel;
-        if (pipe != null) {
-            try { pipe.close(); } catch (IOException ignored) {}
-        }
-    }
 }

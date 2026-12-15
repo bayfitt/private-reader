@@ -1,0 +1,23 @@
+[package]
+name = "reader-lab-fixture"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[workspace]
+exclude = ["reader-snapshot"]
+
+[[bin]]
+name = "reader-lab-fixture"
+path = "generate.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+sha2 = "0.10"
+reader-snapshot = { path = "../../../reader-hermit-pilot/reader-snapshot", features=["api"] }
+blake3 = { version = "1", features = ["pure"] }
+rkyv = { version = "=0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian", "pointer_width_64", "unaligned"] }
+
+[profile.dev]
+debug = 0

@@ -1,30 +1,34 @@
 [
   {
     "id": "trope-sans",
-    "sha256": "edee0bcbf83ee8c6864c81079e18e089c302b1792ecf12ba8d496222264fb83c",
-    "bytes": 386884,
+    "sha256": "15f39b370cb689f8cdcff7c4d2b2eeb2314c3a86275beced7efc47e316dcce0f",
+    "bytes": 383936,
     "sources": [
-      "fonts/regular.ttf",
-      "fonts/ezra-sil-sr.ttf"
+      "font-sources/trope-sans-original.ttf",
+      "font-sources/hebrew-donor.ttf",
+      "fonts/ezra-sil-sr.ttf",
+      "variants.json"
     ]
   },
   {
     "id": "trope-serif",
-    "sha256": "3ab7290f723a718ebea5ae6f8570b6f49b5682589dbd1d5fe2255eddbe565b63",
-    "bytes": 647612,
+    "sha256": "de97f5abb9a819ef1785dddc7274e1e4ba5ddd4e683d5cfb64f615686e2a83e2",
+    "bytes": 644404,
     "sources": [
-      "fonts/latin-serif.ttf",
-      "fonts/ezra-sil-sr.ttf"
+      "font-sources/trope-serif-original.ttf",
+      "font-sources/hebrew-serif-donor.ttf",
+      "fonts/ezra-sil-sr.ttf",
+      "variants.json"
     ]
   },
   {
     "id": "hebrew",
-    "sha256": "adf11ab094aefd84038ae7a0d9c0b03d00cc0646f990fd1a9e89351fb187deab",
-    "bytes": 25676,
-    "sources": [
-      "font-sources/NotoSansHebrew-Regular.ttf",
-      "fonts/ezra-sil-sr.ttf"
-    ]
+    "sha256": "53c98ab95d2b5bd615527cdd05da42d7dd77f2690b79c043e9f90753d4930dce",
+    "bytes": 155584,
+    "family": "Ezra SIL",
+    "source": "https://software.sil.org/downloads/r/ezra/EzraSIL-2.51.zip",
+    "member": "EzraSIL2.51/SILEOT.ttf",
+    "version": "2.51"
   },
   {
     "id": "regular",
@@ -39,18 +43,17 @@
   },
   {
     "id": "hebrew-serif",
-    "sha256": "50272f3bccdd06117997e8048429caf799c82fa1c58ec5d2186503b13ee0d056",
-    "bytes": 30052,
-    "sources": [
-      "font-sources/NotoSerifHebrew-Regular.ttf",
-      "fonts/ezra-sil-sr.ttf"
-    ]
+    "sha256": "53c98ab95d2b5bd615527cdd05da42d7dd77f2690b79c043e9f90753d4930dce",
+    "bytes": 155584,
+    "family": "Ezra SIL",
+    "alias_of": "hebrew"
   },
   {
     "id": "ezra-sil-sr",
     "sha256": "9794bf85dfe22ed7c87a3765b647987e1b87f11b6b082711d64567855ed61b35",
     "family": "Ezra SIL SR",
     "source": "https://software.sil.org/downloads/r/ezra/EzraSIL-2.51.zip",
+    "member": "EzraSIL2.51/SILEOTSR.ttf",
     "version": "2.51"
   },
   {

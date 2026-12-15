@@ -1,0 +1,3772 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5757933..9ac40b6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -183,6 +183,7 @@ dependencies = [
+  "ostd",
+  "ostd-pod",
+  "paste",
++ "puzzlefs-format",
+  "rand",
+  "ring-buffer",
+  "riscv",
+@@ -558,6 +559,15 @@ dependencies = [
+  "wyz",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "byteorder"
+ version = "1.5.0"
+@@ -687,6 +697,16 @@ version = "1.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1bfb12502f3fc46cca1bb51ac28df9d618d813cdc3d2f25b9fe775a34af26bb3"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "ctr"
+ version = "0.8.0"
+@@ -785,6 +805,16 @@ dependencies = [
+  "spin",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++]
++
+ [[package]]
+ name = "dma-pool"
+ version = "0.1.0"
+@@ -1579,6 +1609,13 @@ dependencies = [
+  "syn 2.0.118",
+ ]
+ 
++[[package]]
++name = "puzzlefs-format"
++version = "0.1.0"
++dependencies = [
++ "sha2",
++]
++
+ [[package]]
+ name = "qemu-exit"
+ version = "4.0.0"
+@@ -1773,6 +1810,17 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "2.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7f87d1d..ab13c11 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -61,6 +61,7 @@ members = [
+     "kernel/libs/jhash",
+     "kernel/libs/keyable-arc",
+     "kernel/libs/logo-ascii-art",
++    "kernel/libs/puzzlefs-format",
+     "kernel/libs/ring-buffer",
+     "kernel/libs/sparse-id-alloc",
+     "kernel/libs/short-vis-path",
+@@ -124,6 +125,7 @@ exclude = [
+     "kernel/libs/comp-sys/component-macro",
+     "kernel/libs/comp-sys/controlled",
+     "osdk",
++    "tools/puzzlefs-pack",
+     "tools/sctrace",
+ ]
+ 
+@@ -204,6 +206,7 @@ io-util = { path = "kernel/libs/io-util" }
+ jhash = { path = "kernel/libs/jhash" }
+ keyable-arc = { path = "kernel/libs/keyable-arc" }
+ logo-ascii-art = { path = "kernel/libs/logo-ascii-art" }
++puzzlefs-format = { path = "kernel/libs/puzzlefs-format" }
+ ring-buffer = { path = "kernel/libs/ring-buffer" }
+ short-vis-path = { path = "kernel/libs/short-vis-path" }
+ sparse-id-alloc = { path = "kernel/libs/sparse-id-alloc" }
+@@ -227,6 +230,7 @@ multiboot2 = "0.24.0"
+ num-traits = { version = "0.2", default-features = false }
+ sbi-rt = "0.0.3"
+ serde = { version = "1.0.192", default-features = false, features = ["alloc", "derive"] }
++sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
+ smallvec = "1.13.2"
+ uart_16550 = "0.10.0"
+ uefi = { version = "0.41.0", features = ["global_allocator", "panic_handler", "logger", "qemu"]}
+diff --git a/kernel/core/Cargo.toml b/kernel/core/Cargo.toml
+index ccda255..094e0e1 100644
+--- a/kernel/core/Cargo.toml
++++ b/kernel/core/Cargo.toml
+@@ -50,6 +50,7 @@ osdk-frame-allocator.workspace = true
+ osdk-heap-allocator.workspace = true
+ ostd.workspace = true
+ ostd-pod.workspace = true
++puzzlefs-format.workspace = true
+ paste.workspace = true
+ rand = { workspace = true, features = ["small_rng", "std_rng"] }
+ ring-buffer.workspace = true
+diff --git a/kernel/core/comps/virtio/src/device/block/device.rs b/kernel/core/comps/virtio/src/device/block/device.rs
+index 2565fe1..3d372b6 100644
+--- a/kernel/core/comps/virtio/src/device/block/device.rs
++++ b/kernel/core/comps/virtio/src/device/block/device.rs
+@@ -80,13 +80,18 @@ impl BlockDevice {
+         );
+         let name = Self::formatted_device_name(index);
+ 
++        // Firecracker accepts a single data descriptor. Never batch extra
++        // pages into a request without an advertised scatter/gather limit.
++        // The header and status consume two additional queue descriptors.
++        let max_segments = if device.features.contains(BlockFeatures::SEG_MAX) {
++            let limit = device.config_manager.read_config().seg_max as usize;
++            limit.clamp(1, (DeviceInner::QUEUE_SIZE - 2) as usize)
++        } else {
++            1
++        };
+         let block_device = Arc::new(BlockDevice {
+             device,
+-            // Each bio request includes an additional 1 request and 1 response descriptor,
+-            // therefore this upper bound is set to (QUEUE_SIZE - 2).
+-            queue: BioRequestSingleQueue::with_max_nr_segments_per_bio(
+-                (DeviceInner::QUEUE_SIZE - 2) as usize,
+-            ),
++            queue: BioRequestSingleQueue::with_max_nr_segments_per_bio(max_segments),
+             id,
+             name,
+             partition_manager: PartitionManager::new(),
+diff --git a/kernel/core/comps/virtio/src/device/block/mod.rs b/kernel/core/comps/virtio/src/device/block/mod.rs
+index 23b8790..f29b81a 100644
+--- a/kernel/core/comps/virtio/src/device/block/mod.rs
++++ b/kernel/core/comps/virtio/src/device/block/mod.rs
+@@ -32,7 +32,7 @@ bitflags! {
+         const DISCARD       = 1 << 13;
+         const WRITE_ZEROES  = 1 << 14;
+ 
+-        const ALL_SUPPORTED = Self::BLK_SIZE.bits() | Self::FLUSH.bits();
++        const ALL_SUPPORTED = Self::BLK_SIZE.bits() | Self::FLUSH.bits() | Self::SEG_MAX.bits();
+     }
+ }
+ 
+diff --git a/kernel/core/src/fs/fs_impls/mod.rs b/kernel/core/src/fs/fs_impls/mod.rs
+index a831272..adf7083 100644
+--- a/kernel/core/src/fs/fs_impls/mod.rs
++++ b/kernel/core/src/fs/fs_impls/mod.rs
+@@ -13,6 +13,7 @@ pub(crate) mod ext2;
+ pub(crate) mod overlayfs;
+ pub(crate) mod procfs;
+ pub(crate) mod pseudofs;
++pub(crate) mod puzzlefs;
+ pub(crate) mod ramfs;
+ pub(crate) mod sysfs;
+ pub(crate) mod tmpfs;
+@@ -30,6 +31,7 @@ pub(super) fn init() {
+     pseudofs::init();
+ 
+     ext2::init();
++    puzzlefs::init();
+     exfat::init();
+     overlayfs::init();
+     virtiofs::init();
+diff --git a/kernel/core/src/fs/fs_impls/puzzlefs/mod.rs b/kernel/core/src/fs/fs_impls/puzzlefs/mod.rs
+new file mode 100644
+index 0000000..719e7f1
+--- /dev/null
++++ b/kernel/core/src/fs/fs_impls/puzzlefs/mod.rs
+@@ -0,0 +1,749 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! Read-only VFS driver for the bounded PuzzleFS image format.
++
++use core::time::Duration;
++
++use aster_block::{BLOCK_SIZE, BlockDevice, SECTOR_SIZE};
++use aster_systree::SysNode;
++use device_id::DeviceId;
++use io_util::batch::IoBatch;
++use ostd::mm::VmIo;
++use puzzlefs_format::{ChunkExtent, InodeKind, InodeRecord, Manifest, PuzzleSuperblock, sha256};
++
++use crate::{
++    fs::{
++        file::{InodeMode, InodeType, StatusFlags, SyncMode},
++        utils::DirentVisitor,
++        vfs::{
++            file_system::{FileSystem, FsEventSubscriberStats, FsFlags, SuperBlock},
++            inode::{
++                Extension, FallocMode, FileOps, HardLinkability, Inode, Metadata, MknodType,
++                RenameMode, SymbolicLink,
++            },
++            path::Dentry,
++            registry::{FsCache, FsCreationCtx, FsProperties, FsType},
++            xattr::{XattrName, XattrSetFlags},
++        },
++    },
++    prelude::*,
++    process::{Gid, Uid},
++    vm::page_cache::{ErrorRecord, LockedCachePage, PageCache, PageCacheBackend, Vmo},
++};
++
++const PUZZLEFS_MAGIC: u64 = u64::from_le_bytes(*b"PZFS_BLK");
++const MAX_CACHED_CHUNKS: usize = 256;
++const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
++
++/// VFS-visible PuzzleFS type.
++pub(in crate::fs) struct PuzzleFsType {
++    cache: FsCache<DeviceId>,
++}
++
++/// Filesystem type descriptor registered with the VFS.
++pub(in crate::fs) static PUZZLEFS_TYPE: PuzzleFsType = PuzzleFsType {
++    cache: FsCache::new(),
++};
++
++impl FsType for PuzzleFsType {
++    type Key = DeviceId;
++
++    fn name(&self) -> &'static str {
++        "puzzlefs"
++    }
++
++    fn properties(&self) -> FsProperties {
++        FsProperties::NEED_DISK
++    }
++
++    fn create(&self, fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
++        let disk = fs_creation_ctx.resolve_block_device()?.clone();
++        PuzzleFs::open(disk, fs_creation_ctx.flags()).map(|fs| fs as Arc<dyn FileSystem>)
++    }
++
++    fn obtain_key_and_cache(
++        &self,
++        fs_creation_ctx: &mut FsCreationCtx,
++    ) -> Option<(DeviceId, &FsCache<DeviceId>)> {
++        let key = fs_creation_ctx
++            .resolve_block_device()
++            .ok()
++            .map(|disk| disk.id())?;
++        Some((key, &self.cache))
++    }
++
++    fn sysnode(&self) -> Option<Arc<dyn SysNode>> {
++        None
++    }
++}
++
++/// Registers PuzzleFS with the VFS mount registry.
++pub(super) fn init() {
++    crate::fs::vfs::registry::register(&PUZZLEFS_TYPE).unwrap();
++}
++
++struct PuzzleFs {
++    disk: Arc<dyn BlockDevice>,
++    manifest: Manifest,
++    parents: BTreeMap<u64, u64>,
++    link_counts: BTreeMap<u64, usize>,
++    self_ref: Weak<PuzzleFs>,
++    super_block: SuperBlock,
++    flags: FsFlags,
++    error_record: Arc<ErrorRecord>,
++    fs_event_subscriber_stats: FsEventSubscriberStats,
++    verified_chunks: Mutex<VerifiedChunkCache>,
++}
++
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
++struct ChunkKey {
++    disk_offset: u64,
++    len: u32,
++    digest: [u8; 32],
++}
++
++#[derive(Default)]
++struct VerifiedChunkCache {
++    chunks: BTreeMap<ChunkKey, Arc<[u8]>>,
++    fifo: VecDeque<ChunkKey>,
++    bytes: usize,
++}
++
++impl PuzzleFs {
++    fn open(disk: Arc<dyn BlockDevice>, requested_flags: FsFlags) -> Result<Arc<Self>> {
++        let disk_bytes = disk
++            .metadata()
++            .nr_sectors
++            .checked_mul(SECTOR_SIZE)
++            .and_then(|bytes| u64::try_from(bytes).ok())
++            .ok_or_else(|| errno!(EINVAL, "puzzlefs disk size overflow"))?;
++
++        let mut header = [0u8; puzzlefs_format::SUPERBLOCK_SIZE];
++        read_device_bytes(disk.as_ref(), 0, &mut header)?;
++        let sb = PuzzleSuperblock::decode(&header)
++            .map_err(|_| errno!(EINVAL, "invalid puzzlefs superblock"))?;
++        crate::fs::rootfs::verify_puzzle_digest(&sb.manifest_sha256)?;
++        sb.validate(disk_bytes)
++            .map_err(|_| errno!(EINVAL, "invalid puzzlefs superblock range"))?;
++
++        let manifest_len = usize::try_from(sb.manifest_len)
++            .map_err(|_| errno!(EINVAL, "puzzlefs manifest size overflow"))?;
++        let mut encoded_manifest = Vec::new();
++        encoded_manifest
++            .try_reserve_exact(manifest_len)
++            .map_err(|_| errno!(ENOMEM, "puzzlefs manifest allocation failed"))?;
++        encoded_manifest.resize(manifest_len, 0);
++        let manifest_offset = usize::try_from(sb.manifest_offset)
++            .map_err(|_| errno!(EINVAL, "puzzlefs manifest offset overflow"))?;
++        read_device_bytes(disk.as_ref(), manifest_offset, &mut encoded_manifest)?;
++
++        if sha256(&encoded_manifest) != sb.manifest_sha256 {
++            error!("puzzlefs manifest sha256 mismatch");
++            return Err(errno!(EIO, "puzzlefs manifest sha256 mismatch"));
++        }
++        let manifest = Manifest::decode(&encoded_manifest)
++            .map_err(|_| errno!(EINVAL, "invalid puzzlefs manifest"))?;
++        sb.validate_manifest(&manifest, disk_bytes)
++            .map_err(|_| errno!(EINVAL, "invalid puzzlefs manifest ranges"))?;
++
++        let mut parents = BTreeMap::new();
++        parents.insert(manifest.root_ino, manifest.root_ino);
++        let mut link_counts = BTreeMap::new();
++        for inode in manifest.inodes.values() {
++            let link_count = match inode.kind {
++                InodeKind::Dir => {
++                    for (_, child_ino) in &inode.children {
++                        parents.insert(*child_ino, inode.ino);
++                    }
++                    2 + inode
++                        .children
++                        .iter()
++                        .filter(|(_, child_ino)| {
++                            manifest
++                                .inodes
++                                .get(child_ino)
++                                .is_some_and(|child| child.kind == InodeKind::Dir)
++                        })
++                        .count()
++                }
++                InodeKind::File | InodeKind::SymLink => 1,
++            };
++            link_counts.insert(inode.ino, link_count);
++        }
++
++        let flags = FsFlags::from_bits_truncate(requested_flags.bits() | FsFlags::RDONLY.bits());
++        let mut super_block = SuperBlock::new(
++            PUZZLEFS_MAGIC,
++            BLOCK_SIZE,
++            puzzlefs_format::MAX_NAME_LEN,
++            disk.id(),
++        );
++        super_block.blocks = usize::try_from(disk_bytes / BLOCK_SIZE as u64).unwrap_or(usize::MAX);
++        super_block.files = manifest.inodes.len();
++        super_block.flags = u64::from(flags.bits());
++
++        Ok(Arc::new_cyclic(|self_ref| Self {
++            disk,
++            manifest,
++            parents,
++            link_counts,
++            self_ref: self_ref.clone(),
++            super_block,
++            flags,
++            error_record: Arc::new(ErrorRecord::default()),
++            fs_event_subscriber_stats: FsEventSubscriberStats::new(),
++            verified_chunks: Mutex::new(VerifiedChunkCache::default()),
++        }))
++    }
++
++    fn inode_record(&self, ino: u64) -> Result<&InodeRecord> {
++        self.manifest
++            .inodes
++            .get(&ino)
++            .ok_or_else(|| errno!(EIO, "puzzlefs inode is missing from manifest"))
++    }
++
++    fn make_inode(self: &Arc<Self>, ino: u64) -> Result<Arc<PuzzleInode>> {
++        let record = self.inode_record(ino)?;
++        let type_ = inode_type(record.kind);
++        let size = match record.kind {
++            InodeKind::File => usize::try_from(record.size)
++                .map_err(|_| errno!(EOVERFLOW, "puzzlefs file is too large"))?,
++            InodeKind::Dir => 0,
++            InodeKind::SymLink => record
++                .symlink_target
++                .as_ref()
++                .map_or(0, |target| target.len()),
++        };
++        let page_cache_size = if record.kind == InodeKind::File {
++            Some(
++                size.checked_add(PAGE_SIZE - 1)
++                    .map(|rounded| rounded & !(PAGE_SIZE - 1))
++                    .ok_or_else(|| errno!(EOVERFLOW, "puzzlefs page cache size overflow"))?,
++            )
++        } else {
++            None
++        };
++        let mode = InodeMode::from_bits_truncate(record.mode as u16);
++        let uid = Uid::new(record.uid);
++        let gid = Gid::new(record.gid);
++        let link_count = *self.link_counts.get(&ino).unwrap_or(&1);
++        let allocated_bytes = record.extents.iter().fold(0usize, |sum, extent| {
++            sum.saturating_add(extent.len as usize)
++        });
++        let nr_sectors_allocated = allocated_bytes.saturating_add(511) / 512;
++        let symlink_target = record.symlink_target.clone();
++        let mut page_cache_error = None;
++
++        let inode = Arc::new_cyclic(|weak_self| {
++            let page_cache =
++                page_cache_size.and_then(|cache_size| {
++                    match PageCache::new_with_backend(cache_size, weak_self.clone() as _) {
++                        Ok(page_cache) => Some(page_cache),
++                        Err(err) => {
++                            page_cache_error = Some(err);
++                            None
++                        }
++                    }
++                });
++            PuzzleInode {
++                fs: self.clone(),
++                ino,
++                type_,
++                size,
++                mode,
++                uid,
++                gid,
++                link_count,
++                nr_sectors_allocated,
++                symlink_target,
++                page_cache,
++                extension: Extension::new(),
++            }
++        });
++        if let Some(err) = page_cache_error {
++            return Err(err);
++        }
++        Ok(inode)
++    }
++
++    fn verified_chunk(&self, extent: &ChunkExtent) -> Result<Arc<[u8]>> {
++        let key = ChunkKey {
++            disk_offset: extent.disk_offset,
++            len: extent.len,
++            digest: extent.sha256,
++        };
++        if let Some(chunk) = self.verified_chunks.lock().chunks.get(&key).cloned() {
++            return Ok(chunk);
++        }
++
++        let len = extent.len as usize;
++        let mut bytes = Vec::new();
++        bytes
++            .try_reserve_exact(len)
++            .map_err(|_| errno!(ENOMEM, "puzzlefs chunk allocation failed"))?;
++        bytes.resize(len, 0);
++        let offset = usize::try_from(extent.disk_offset)
++            .map_err(|_| errno!(EIO, "puzzlefs chunk offset overflow"))?;
++        read_device_bytes(self.disk.as_ref(), offset, &mut bytes)?;
++        if sha256(&bytes) != extent.sha256 {
++            error!("puzzlefs chunk sha256 mismatch");
++            return Err(errno!(EIO, "puzzlefs chunk sha256 mismatch"));
++        }
++
++        let chunk: Arc<[u8]> = Arc::from(bytes);
++        let mut cache = self.verified_chunks.lock();
++        if let Some(existing) = cache.chunks.get(&key).cloned() {
++            return Ok(existing);
++        }
++        cache.bytes = cache.bytes.saturating_add(chunk.len());
++        cache.fifo.push_back(key);
++        cache.chunks.insert(key, chunk.clone());
++        while cache.chunks.len() > MAX_CACHED_CHUNKS || cache.bytes > MAX_CACHED_BYTES {
++            let Some(old_key) = cache.fifo.pop_front() else {
++                break;
++            };
++            if let Some(old_chunk) = cache.chunks.remove(&old_key) {
++                cache.bytes = cache.bytes.saturating_sub(old_chunk.len());
++            }
++        }
++        Ok(chunk)
++    }
++}
++
++impl FileSystem for PuzzleFs {
++    fn name(&self) -> &'static str {
++        "puzzlefs"
++    }
++
++    fn sync(&self) -> Result<()> {
++        Ok(())
++    }
++
++    fn error_record(&self) -> Option<&ErrorRecord> {
++        Some(self.error_record.as_ref())
++    }
++
++    fn root_inode(&self) -> Arc<dyn Inode> {
++        let fs = self
++            .self_ref
++            .upgrade()
++            .expect("PuzzleFS self reference expired");
++        fs.make_inode(fs.manifest.root_ino)
++            .expect("validated PuzzleFS root inode could not be created")
++    }
++
++    fn sb(&self) -> SuperBlock {
++        self.super_block.clone()
++    }
++
++    fn max_name_len(&self) -> usize {
++        puzzlefs_format::MAX_NAME_LEN
++    }
++
++    fn flags(&self) -> FsFlags {
++        self.flags
++    }
++
++    fn set_fs_flags(&self, flags: FsFlags, _data: Option<&str>, _ctx: &Context) -> Result<()> {
++        if flags.contains(FsFlags::RDONLY) {
++            Ok(())
++        } else {
++            Err(errno!(EROFS, "read-only filesystem"))
++        }
++    }
++
++    fn fs_event_subscriber_stats(&self) -> &FsEventSubscriberStats {
++        &self.fs_event_subscriber_stats
++    }
++}
++
++struct PuzzleInode {
++    fs: Arc<PuzzleFs>,
++    ino: u64,
++    type_: InodeType,
++    size: usize,
++    mode: InodeMode,
++    uid: Uid,
++    gid: Gid,
++    link_count: usize,
++    nr_sectors_allocated: usize,
++    symlink_target: Option<String>,
++    page_cache: Option<PageCache>,
++    extension: Extension,
++}
++
++impl PuzzleInode {
++    fn read_into_writer(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
++        if self.type_ == InodeType::Dir {
++            return Err(errno!(EISDIR, "cannot read a puzzlefs directory"));
++        }
++        if self.type_ != InodeType::File {
++            return Err(errno!(EINVAL, "puzzlefs inode is not a regular file"));
++        }
++        if offset >= self.size || writer.avail() == 0 {
++            return Ok(0);
++        }
++        let count = writer.avail().min(self.size - offset);
++        let record = self.fs.inode_record(self.ino)?;
++        let start = u64::try_from(offset).map_err(|_| errno!(EOVERFLOW))?;
++        let count_u64 = u64::try_from(count).map_err(|_| errno!(EOVERFLOW))?;
++        let extents = record
++            .extents_covering(start, count_u64)
++            .map_err(|_| errno!(EIO, "invalid puzzlefs extent index"))?;
++        let mut copied = 0usize;
++        for extent in extents {
++            let chunk = self.fs.verified_chunk(extent)?;
++            // The manifest validator guarantees contiguous file extents.
++            // Compute the window relative to this chunk, and never hand
++            // unverified disk bytes to either a caller or a faulted page.
++            let cursor = offset
++                .checked_add(copied)
++                .ok_or_else(|| errno!(EOVERFLOW))?;
++            let source_start = usize::try_from(extent.logical_offset)
++                .ok()
++                .and_then(|logical| cursor.checked_sub(logical))
++                .ok_or_else(|| errno!(EIO, "puzzlefs file extent gap"))?;
++            let available = chunk
++                .get(source_start..)
++                .ok_or_else(|| errno!(EIO, "puzzlefs extent offset out of range"))?;
++            let len = available.len().min(count - copied);
++            let mut reader = VmReader::from(&available[..len]).to_fallible();
++            match writer.write_fallible(&mut reader) {
++                Ok(written) => copied += written,
++                Err((err, written)) => {
++                    copied += written;
++                    return if copied == 0 {
++                        Err(err.into())
++                    } else {
++                        Ok(copied)
++                    };
++                }
++            }
++            if copied == count {
++                break;
++            }
++        }
++        if copied != count {
++            return Err(errno!(EIO, "puzzlefs file extent coverage mismatch"));
++        }
++        Ok(copied)
++    }
++
++    fn read_directory(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
++        if self.type_ != InodeType::Dir {
++            return Err(errno!(ENOTDIR, "puzzlefs inode is not a directory"));
++        }
++        let record = self.fs.inode_record(self.ino)?;
++        let total_entries = record.children.len().saturating_add(2);
++        if offset >= total_entries {
++            return Ok(0);
++        }
++        let parent_ino = self
++            .fs
++            .parents
++            .get(&self.ino)
++            .copied()
++            .unwrap_or(self.fs.manifest.root_ino);
++        let mut delivered = 0usize;
++        for pos in offset..total_entries {
++            let visit_result = match pos {
++                0 => visitor.visit(".", self.ino, InodeType::Dir, pos + 1),
++                1 => visitor.visit("..", parent_ino, InodeType::Dir, pos + 1),
++                child_pos => {
++                    let (name, child_ino) = &record.children[child_pos - 2];
++                    let child = self.fs.inode_record(*child_ino)?;
++                    visitor.visit(name, *child_ino, inode_type(child.kind), pos + 1)
++                }
++            };
++            match visit_result {
++                Ok(()) => delivered += 1,
++                Err(err) if delivered == 0 => return Err(err),
++                Err(_) => break,
++            }
++        }
++        Ok(delivered)
++    }
++}
++
++impl FileOps for PuzzleInode {
++    fn read_at(
++        &self,
++        offset: usize,
++        writer: &mut VmWriter,
++        _status_flags: StatusFlags,
++    ) -> Result<usize> {
++        self.read_into_writer(offset, writer)
++    }
++
++    fn write_at(
++        &self,
++        _offset: usize,
++        _reader: &mut VmReader,
++        _status_flags: StatusFlags,
++    ) -> Result<usize> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
++        self.read_directory(offset, visitor)
++    }
++}
++
++impl Inode for PuzzleInode {
++    fn size(&self) -> usize {
++        self.size
++    }
++
++    fn resize(&self, _self_dentry: &Dentry, _new_size: usize) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn metadata(&self) -> Result<Metadata> {
++        let now = Duration::ZERO;
++        Ok(Metadata {
++            ino: self.ino,
++            size: self.size,
++            optimal_block_size: BLOCK_SIZE,
++            nr_sectors_allocated: self.nr_sectors_allocated,
++            last_access_at: now,
++            last_modify_at: now,
++            last_meta_change_at: now,
++            type_: self.type_,
++            mode: self.mode,
++            nr_hard_links: self.link_count,
++            uid: self.uid,
++            gid: self.gid,
++            container_dev_id: self.fs.disk.id(),
++            self_dev_id: None,
++            birth_at: None,
++        })
++    }
++
++    fn ino(&self) -> u64 {
++        self.ino
++    }
++
++    fn type_(&self) -> InodeType {
++        self.type_
++    }
++
++    fn mode(&self) -> Result<InodeMode> {
++        Ok(self.mode)
++    }
++
++    fn set_mode(&self, _self_dentry: &Dentry, _mode: InodeMode) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn owner(&self) -> Result<Uid> {
++        Ok(self.uid)
++    }
++
++    fn set_owner(&self, _self_dentry: &Dentry, _uid: Uid) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn group(&self) -> Result<Gid> {
++        Ok(self.gid)
++    }
++
++    fn set_group(&self, _self_dentry: &Dentry, _gid: Gid) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn atime(&self) -> Duration {
++        Duration::ZERO
++    }
++
++    fn set_atime(&self, _self_dentry: &Dentry, _time: Duration) {}
++
++    fn mtime(&self) -> Duration {
++        Duration::ZERO
++    }
++
++    fn set_mtime(&self, _self_dentry: &Dentry, _time: Duration) {}
++
++    fn ctime(&self) -> Duration {
++        Duration::ZERO
++    }
++
++    fn set_ctime(&self, _self_dentry: &Dentry, _time: Duration) {}
++
++    fn page_cache(&self) -> Option<Arc<Vmo>> {
++        self.page_cache.as_ref().map(|cache| cache.as_vmo().clone())
++    }
++
++    fn create(
++        &self,
++        _self_dentry: &Dentry,
++        _name: &str,
++        _type_: InodeType,
++        _mode: InodeMode,
++    ) -> Result<Arc<dyn Inode>> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn create_symlink(
++        &self,
++        _self_dentry: &Dentry,
++        _name: &str,
++        _target: &str,
++        _mode: InodeMode,
++    ) -> Result<Arc<dyn Inode>> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn create_tmpfile(
++        &self,
++        _self_dentry: &Dentry,
++        _mode: InodeMode,
++        _hard_linkability: HardLinkability,
++    ) -> Result<Arc<dyn Inode>> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn mknod(
++        &self,
++        _self_dentry: &Dentry,
++        _name: &str,
++        _mode: InodeMode,
++        _type_: MknodType,
++    ) -> Result<Arc<dyn Inode>> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn link(&self, _self_dentry: &Dentry, _old_dentry: &Dentry, _name: &str) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn unlink(&self, _child_dentry: &Dentry) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn rmdir(&self, _child_dentry: &Dentry) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
++        if self.type_ != InodeType::Dir {
++            return Err(errno!(ENOTDIR, "puzzlefs inode is not a directory"));
++        }
++        let record = self.fs.inode_record(self.ino)?;
++        let child = record
++            .children
++            .binary_search_by(|(child_name, _)| child_name.as_str().cmp(name))
++            .ok()
++            .and_then(|index| record.children.get(index))
++            .map(|(_, child_ino)| *child_ino)
++            .ok_or_else(|| errno!(ENOENT, "puzzlefs child was not found"))?;
++        Ok(self.fs.make_inode(child)?)
++    }
++
++    fn rename(
++        &self,
++        _old_child_dentry: &Dentry,
++        _new_dir_dentry: &Dentry,
++        _new_name: &str,
++        _replaced_inode: Option<&Arc<dyn Inode>>,
++        _mode: RenameMode,
++    ) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn read_link(&self) -> Result<SymbolicLink> {
++        if self.type_ != InodeType::SymLink {
++            return Err(errno!(EINVAL, "puzzlefs inode is not a symbolic link"));
++        }
++        Ok(SymbolicLink::Plain(
++            self.symlink_target
++                .as_ref()
++                .ok_or_else(|| errno!(EIO, "puzzlefs symlink target is missing"))?
++                .clone(),
++        ))
++    }
++
++    fn sync(&self, _mode: SyncMode) -> Result<()> {
++        Ok(())
++    }
++
++    fn fallocate(&self, _mode: FallocMode, _offset: usize, _len: usize) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn fs(&self) -> Arc<dyn FileSystem> {
++        self.fs.clone()
++    }
++
++    fn extension(&self) -> &Extension {
++        &self.extension
++    }
++
++    fn set_xattr(
++        &self,
++        _self_dentry: &Dentry,
++        _name: XattrName,
++        _value_reader: &mut VmReader,
++        _flags: XattrSetFlags,
++    ) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++
++    fn remove_xattr(&self, _self_dentry: &Dentry, _name: XattrName) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++}
++
++impl PageCacheBackend for PuzzleInode {
++    fn fs_error_record(&self) -> &Arc<ErrorRecord> {
++        &self.fs.error_record
++    }
++
++    fn read_page_async(
++        &self,
++        idx: usize,
++        locked_page: LockedCachePage,
++        _io_batch: &mut IoBatch,
++    ) -> Result<()> {
++        let offset = idx
++            .checked_mul(PAGE_SIZE)
++            .ok_or_else(|| errno!(EOVERFLOW, "puzzlefs page offset overflow"))?;
++        if offset >= self.size {
++            return Err(errno!(EINVAL, "puzzlefs page is beyond end of file"));
++        }
++        let mut page = [0u8; PAGE_SIZE];
++        let count = (self.size - offset).min(PAGE_SIZE);
++        // Keep the tail after EOF zeroed for executable and private mappings.
++        let mut writer = VmWriter::from(&mut page[..count]).to_fallible();
++        if self.read_into_writer(offset, &mut writer)? != count {
++            return Err(errno!(EIO, "short puzzlefs page read"));
++        }
++        locked_page
++            .write_bytes(0, &page)
++            .map_err(|_| errno!(EIO, "puzzlefs page cache fill failed"))?;
++        locked_page.set_up_to_date();
++        Ok(())
++    }
++
++    fn write_page_async(
++        &self,
++        _idx: usize,
++        _locked_page: LockedCachePage,
++        _io_batch: &mut IoBatch,
++    ) -> Result<()> {
++        Err(errno!(EROFS, "read-only filesystem"))
++    }
++}
++
++fn inode_type(kind: InodeKind) -> InodeType {
++    match kind {
++        InodeKind::File => InodeType::File,
++        InodeKind::Dir => InodeType::Dir,
++        InodeKind::SymLink => InodeType::SymLink,
++    }
++}
++
++fn read_device_bytes(disk: &dyn BlockDevice, offset: usize, output: &mut [u8]) -> Result<()> {
++    disk.read_bytes(offset, output)
++        .map_err(|_| errno!(EIO, "puzzlefs block read failed"))
++}
+diff --git a/kernel/core/src/fs/mod.rs b/kernel/core/src/fs/mod.rs
+index cc47700..de8c7c3 100644
+--- a/kernel/core/src/fs/mod.rs
++++ b/kernel/core/src/fs/mod.rs
+@@ -11,7 +11,7 @@ pub mod vfs;
+ 
+ pub use fs_impls::devtmpfs;
+ pub(crate) use fs_impls::{
+-    cgroupfs, configfs, devpts, exfat, ext2, procfs, pseudofs, ramfs, sysfs, tmpfs,
++    cgroupfs, configfs, devpts, exfat, ext2, procfs, pseudofs, puzzlefs, ramfs, sysfs, tmpfs,
+ };
+ 
+ use crate::{
+diff --git a/kernel/core/src/fs/rootfs.rs b/kernel/core/src/fs/rootfs.rs
+index eb05b01..f288ffb 100644
+--- a/kernel/core/src/fs/rootfs.rs
++++ b/kernel/core/src/fs/rootfs.rs
+@@ -39,7 +39,7 @@ use aster_cmdline::parse::ParamStorage;
+ use spin::once::Once;
+ 
+ use super::{
+-    ext2,
++    ext2, puzzlefs,
+     vfs::{
+         file_system::FsFlags,
+         path::{FsPath, Mount, MountNamespace, Path, PathResolver, PerMountFlags},
+@@ -49,7 +49,8 @@ use super::{
+ use crate::prelude::*;
+ 
+ /// Filesystem types supported for the root filesystem.
+-pub(crate) static SUPPORTED_ROOTFS_TYPES: &[&dyn DynFsType] = &[&ext2::EXT2_TYPE];
++pub(crate) static SUPPORTED_ROOTFS_TYPES: &[&dyn DynFsType] =
++    &[&ext2::EXT2_TYPE, &puzzlefs::PUZZLEFS_TYPE];
+ 
+ /// Mounts and switches to the root filesystem configured by the kernel command line.
+ ///
+@@ -137,6 +138,32 @@ fn rootfs_types() -> &'static [&'static dyn DynFsType] {
+ static ROOT_PATH: Once<String> = Once::new();
+ aster_cmdline::define_kv_param!("root", ROOT_PATH);
+ 
++// Trust comes from the host boot configuration. The digest on the block
++// device alone only detects corruption, since a replacement can change both.
++static PUZZLE_DIGEST: Once<String> = Once::new();
++aster_cmdline::define_kv_param!("puzzlefs_sha256", PUZZLE_DIGEST);
++
++pub(in crate::fs) fn verify_puzzle_digest(digest: &[u8; 32]) -> Result<()> {
++    let Some(pin) = PUZZLE_DIGEST.get() else {
++        return Ok(());
++    };
++    let (hex, remainder) = pin.as_bytes().as_chunks::<2>();
++    if hex.len() != digest.len() || !remainder.is_empty() {
++        return Err(errno!(EIO, "invalid puzzlefs_sha256"));
++    }
++    for (pair, &byte) in hex.iter().zip(digest) {
++        let value = core::str::from_utf8(pair)
++            .ok()
++            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
++            .and_then(|s| u8::from_str_radix(s, 16).ok());
++        if value != Some(byte) {
++            error!("puzzlefs manifest pin mismatch");
++            return Err(errno!(EIO, "puzzlefs manifest pin mismatch"));
++        }
++    }
++    Ok(())
++}
++
+ static INIT_PATH: Once<String> = Once::new();
+ aster_cmdline::define_kv_param!("init", INIT_PATH);
+ 
+diff --git a/kernel/libs/puzzlefs-format/Cargo.toml b/kernel/libs/puzzlefs-format/Cargo.toml
+new file mode 100644
+index 0000000..c7fd342
+--- /dev/null
++++ b/kernel/libs/puzzlefs-format/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "puzzlefs-format"
++version = "0.1.0"
++edition.workspace = true
++# Compile tests/three.rs as a child module to exercise private extent checks.
++autotests = false
++
++[[test]]
++name = "layout"
++
++[features]
++kani-heap-manifest = []
++
++[dependencies]
++sha2.workspace = true
++
++[lints]
++workspace = true
+diff --git a/kernel/libs/puzzlefs-format/rerun.sh b/kernel/libs/puzzlefs-format/rerun.sh
+new file mode 100755
+index 0000000..619389b
+--- /dev/null
++++ b/kernel/libs/puzzlefs-format/rerun.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: MPL-2.0
++# The "all" mode includes the resource-intensive heap-backed manifest proof.
++set -euo pipefail
++cd -- "$(dirname -- "$0")/../../.."
++
++features=()
++case "${1-models}" in
++    models) ;;
++    all) features=(--features kani-heap-manifest) ;;
++    *) echo "Usage: $0 [models|all]" >&2; exit 2 ;;
++esac
++if (( $# > 1 )); then
++    echo "Usage: $0 [models|all]" >&2
++    exit 2
++fi
++
++# Optimize the exhaustive native comparison, keeping test-profile overflow
++# checks and debug assertions. Do not change the profile passed to Kani.
++CARGO_PROFILE_TEST_OPT_LEVEL=2 cargo test --locked -p puzzlefs-format "${features[@]}"
++args=(-j "${KANI_JOBS:-4}" -p puzzlefs-format --tests --output-format terse "${features[@]}")
++help=$(cargo kani --help)
++if [[ $help == *--locked* ]]; then
++    exec cargo kani --locked "${args[@]}"
++fi
++
++# Kani 0.68 lacks --locked. Fail if the lockfile changes during verification.
++before=$(cksum < Cargo.lock)
++status=0
++cargo kani "${args[@]}" || status=$?
++if [[ $(cksum < Cargo.lock) != "$before" ]]; then
++    echo "Cargo.lock changed during Kani verification" >&2
++    exit 1
++fi
++exit "$status"
+diff --git a/kernel/libs/puzzlefs-format/src/lib.rs b/kernel/libs/puzzlefs-format/src/lib.rs
+new file mode 100644
+index 0000000..da4753a
+--- /dev/null
++++ b/kernel/libs/puzzlefs-format/src/lib.rs
+@@ -0,0 +1,1103 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! Shared, bounded on-disk format for PuzzleFS.
++//!
++//! The codec is intentionally independent of serde so the exact byte
++//! representation stays stable for the kernel and host packer.
++#![no_std]
++#![deny(unsafe_code)]
++
++extern crate alloc;
++
++use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
++use alloc::string::String;
++use alloc::vec::Vec;
++use core::fmt;
++use sha2::{Digest, Sha256};
++
++/// Magic bytes at the start of every PuzzleFS image.
++pub const PUZZLEFS_MAGIC: [u8; 8] = *b"PZFS_BLK";
++/// Current on-disk format version.
++pub const PUZZLEFS_VERSION: u32 = 1;
++/// Encoded superblock size.
++pub const SUPERBLOCK_SIZE: usize = 64;
++/// Largest manifest accepted by the decoder and encoder.
++pub const MAX_MANIFEST_SIZE: usize = 16 * 1024 * 1024;
++/// Largest number of inode records accepted in one manifest.
++pub const MAX_INODES: usize = 65_536;
++/// Largest total number of data extents accepted in one manifest.
++pub const MAX_EXTENTS: usize = 262_144;
++/// Largest accepted data chunk (the packer profile uses 64 KiB maximum).
++pub const MAX_CHUNK_LEN: u32 = 64 * 1024;
++/// Largest component name in a directory.
++pub const MAX_NAME_LEN: usize = 255;
++/// Largest symbolic link target.
++pub const MAX_SYMLINK_LEN: usize = 4096;
++
++/// Errors returned by PuzzleFS parsing, encoding, and validation.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum FormatError {
++    /// The byte stream ended before a complete value was available.
++    UnexpectedEof,
++    /// An integer or range overflowed during checked arithmetic.
++    IntegerOverflow,
++    /// A field or collection exceeds the format's explicit bound.
++    TooLarge,
++    /// The superblock magic is not recognized.
++    InvalidMagic,
++    /// The superblock version is unsupported.
++    UnsupportedVersion,
++    /// Reserved superblock flags are nonzero.
++    InvalidFlags,
++    /// A range lies outside the disk or overlaps reserved metadata.
++    OutOfBounds,
++    /// The encoded stream is not canonical or has trailing bytes.
++    NonCanonical,
++    /// An enum tag or optional-field tag is unknown.
++    InvalidTag,
++    /// A string is not valid UTF-8 or violates its field constraints.
++    InvalidString,
++    /// Inode fields do not match the selected inode kind.
++    InvalidInode,
++    /// Extents do not provide valid complete file coverage.
++    InvalidExtent,
++    /// The directory graph is malformed or has unreachable nodes.
++    InvalidGraph,
++    /// A directory's child list is not strictly sorted and unique.
++    InvalidChildren,
++    /// An allocation needed for a bounded encoded collection failed.
++    AllocationFailed,
++}
++
++impl fmt::Display for FormatError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "PuzzleFS format error: {self:?}")
++    }
++}
++
++/// The fixed 64-byte image header.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[repr(C)]
++pub struct PuzzleSuperblock {
++    pub magic: [u8; 8],
++    pub version: u32,
++    pub flags: u32,
++    pub manifest_offset: u64,
++    pub manifest_len: u64,
++    pub manifest_sha256: [u8; 32],
++}
++
++const _: () = assert!(size_of::<PuzzleSuperblock>() == SUPERBLOCK_SIZE);
++
++impl PuzzleSuperblock {
++    /// Parse exactly one 64-byte superblock and reject unsupported values.
++    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
++        if bytes.len() != SUPERBLOCK_SIZE {
++            return Err(FormatError::NonCanonical);
++        }
++        let mut reader = Reader::new(bytes);
++        let value = Self {
++            magic: reader.array::<8>()?,
++            version: reader.u32()?,
++            flags: reader.u32()?,
++            manifest_offset: reader.u64()?,
++            manifest_len: reader.u64()?,
++            manifest_sha256: reader.array::<32>()?,
++        };
++        reader.finish()?;
++        value.validate(u64::MAX)?;
++        Ok(value)
++    }
++
++    /// Encode the superblock in canonical little-endian form.
++    pub fn encode(&self) -> [u8; SUPERBLOCK_SIZE] {
++        let mut bytes = [0u8; SUPERBLOCK_SIZE];
++        bytes[..8].copy_from_slice(&self.magic);
++        bytes[8..12].copy_from_slice(&self.version.to_le_bytes());
++        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
++        bytes[16..24].copy_from_slice(&self.manifest_offset.to_le_bytes());
++        bytes[24..32].copy_from_slice(&self.manifest_len.to_le_bytes());
++        bytes[32..64].copy_from_slice(&self.manifest_sha256);
++        bytes
++    }
++
++    /// Validate the header and manifest byte range against a disk size.
++    pub fn validate(&self, disk_size: u64) -> Result<(), FormatError> {
++        if self.magic != PUZZLEFS_MAGIC {
++            return Err(FormatError::InvalidMagic);
++        }
++        if self.version != PUZZLEFS_VERSION {
++            return Err(FormatError::UnsupportedVersion);
++        }
++        if self.flags != 0 {
++            return Err(FormatError::InvalidFlags);
++        }
++        if disk_size < SUPERBLOCK_SIZE as u64 || self.manifest_offset < SUPERBLOCK_SIZE as u64 {
++            return Err(FormatError::OutOfBounds);
++        }
++        if self.manifest_len == 0 || self.manifest_len > MAX_MANIFEST_SIZE as u64 {
++            return Err(FormatError::TooLarge);
++        }
++        let end = self
++            .manifest_offset
++            .checked_add(self.manifest_len)
++            .ok_or(FormatError::IntegerOverflow)?;
++        if end > disk_size {
++            return Err(FormatError::OutOfBounds);
++        }
++        Ok(())
++    }
++
++    /// Validate a manifest and ensure its data never aliases either header or
++    /// manifest bytes. `Manifest::validate` alone cannot know these metadata
++    /// offsets, so mount and packer callers should use this method as well.
++    pub fn validate_manifest(
++        &self,
++        manifest: &Manifest,
++        disk_size: u64,
++    ) -> Result<(), FormatError> {
++        self.validate(disk_size)?;
++        manifest.validate_inner(disk_size, Some((self.manifest_offset, self.manifest_len)))
++    }
++}
++
++/// A manifest describing the root inode and all inodes in the image.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct Manifest {
++    pub root_ino: u64,
++    pub inodes: BTreeMap<u64, InodeRecord>,
++}
++
++impl Manifest {
++    /// Decode the bounded canonical little-endian manifest representation.
++    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
++        if bytes.is_empty() || bytes.len() > MAX_MANIFEST_SIZE {
++            return Err(FormatError::TooLarge);
++        }
++        let mut reader = Reader::new(bytes);
++        let root_ino = reader.u64()?;
++        let inode_count = reader.u32()? as usize;
++        if inode_count == 0 || inode_count > MAX_INODES {
++            return Err(FormatError::TooLarge);
++        }
++        if inode_count > reader.remaining() / 38 {
++            return Err(FormatError::UnexpectedEof);
++        }
++        let mut inodes = BTreeMap::new();
++        let mut previous_ino = None;
++        for _ in 0..inode_count {
++            let inode = decode_inode(&mut reader)?;
++            if previous_ino.is_some_and(|previous| inode.ino <= previous) {
++                return Err(FormatError::NonCanonical);
++            }
++            previous_ino = Some(inode.ino);
++            if inodes.insert(inode.ino, inode).is_some() {
++                return Err(FormatError::NonCanonical);
++            }
++        }
++        reader.finish()?;
++        let value = Self { root_ino, inodes };
++        value.validate(u64::MAX)?;
++        Ok(value)
++    }
++
++    /// Encode a validated manifest using a deterministic fixed-width codec.
++    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
++        self.validate(u64::MAX)?;
++        let encoded_len = self.encoded_len()?;
++        if encoded_len == 0 || encoded_len > MAX_MANIFEST_SIZE {
++            return Err(FormatError::TooLarge);
++        }
++        let mut bytes = Vec::new();
++        bytes
++            .try_reserve_exact(encoded_len)
++            .map_err(|_| FormatError::AllocationFailed)?;
++        put_u64(&mut bytes, self.root_ino);
++        put_u32(&mut bytes, self.inodes.len() as u32);
++        for inode in self.inodes.values() {
++            encode_inode(&mut bytes, inode);
++        }
++        if bytes.len() != encoded_len {
++            return Err(FormatError::NonCanonical);
++        }
++        Ok(bytes)
++    }
++
++    /// Validate inode structure, file coverage, disk ranges, dedup aliases,
++    /// child ordering, and that every inode is reachable from the root.
++    pub fn validate(&self, disk_size: u64) -> Result<(), FormatError> {
++        self.validate_inner(disk_size, None)
++    }
++
++    fn validate_inner(
++        &self,
++        disk_size: u64,
++        reserved: Option<(u64, u64)>,
++    ) -> Result<(), FormatError> {
++        if disk_size < SUPERBLOCK_SIZE as u64 {
++            return Err(FormatError::OutOfBounds);
++        }
++        if self.inodes.is_empty() || self.inodes.len() > MAX_INODES || self.root_ino == 0 {
++            return Err(FormatError::TooLarge);
++        }
++        let root = self
++            .inodes
++            .get(&self.root_ino)
++            .ok_or(FormatError::InvalidGraph)?;
++        if root.kind != InodeKind::Dir {
++            return Err(FormatError::InvalidGraph);
++        }
++
++        let mut extent_count = 0usize;
++        let mut child_count = 0usize;
++        let mut physical = Vec::new();
++        for (key, inode) in &self.inodes {
++            if *key == 0 || *key != inode.ino || inode.mode & !0o7777 != 0 {
++                return Err(FormatError::InvalidInode);
++            }
++            match inode.kind {
++                InodeKind::File => {
++                    if !inode.children.is_empty() || inode.symlink_target.is_some() {
++                        return Err(FormatError::InvalidInode);
++                    }
++                    if inode.extents.len() > MAX_EXTENTS {
++                        return Err(FormatError::TooLarge);
++                    }
++                    extent_count = extent_count
++                        .checked_add(inode.extents.len())
++                        .ok_or(FormatError::IntegerOverflow)?;
++                    if extent_count > MAX_EXTENTS {
++                        return Err(FormatError::TooLarge);
++                    }
++                    let mut logical_end = 0u64;
++                    for extent in &inode.extents {
++                        let (next_logical_end, disk_end) =
++                            validate_extent(extent, logical_end, disk_size, reserved)?;
++                        logical_end = next_logical_end;
++                        physical.push(PhysicalExtent {
++                            start: extent.disk_offset,
++                            end: disk_end,
++                            digest: extent.sha256,
++                        });
++                    }
++                    if logical_end != inode.size {
++                        return Err(FormatError::InvalidExtent);
++                    }
++                }
++                InodeKind::Dir => {
++                    if inode.size != 0
++                        || !inode.extents.is_empty()
++                        || inode.symlink_target.is_some()
++                    {
++                        return Err(FormatError::InvalidInode);
++                    }
++                    child_count = child_count
++                        .checked_add(inode.children.len())
++                        .ok_or(FormatError::IntegerOverflow)?;
++                    if child_count >= MAX_INODES {
++                        return Err(FormatError::TooLarge);
++                    }
++                    for (index, (name, child_ino)) in inode.children.iter().enumerate() {
++                        if name.is_empty()
++                            || name.len() > MAX_NAME_LEN
++                            || name == "."
++                            || name == ".."
++                            || name.as_bytes().contains(&0)
++                            || name.as_bytes().contains(&b'/')
++                            || *child_ino == 0
++                        {
++                            return Err(FormatError::InvalidString);
++                        }
++                        if index > 0 && inode.children[index - 1].0 >= *name {
++                            return Err(FormatError::InvalidChildren);
++                        }
++                    }
++                }
++                InodeKind::SymLink => {
++                    if !inode.extents.is_empty() || !inode.children.is_empty() {
++                        return Err(FormatError::InvalidInode);
++                    }
++                    let target = inode
++                        .symlink_target
++                        .as_ref()
++                        .ok_or(FormatError::InvalidInode)?;
++                    if target.is_empty()
++                        || target.len() > MAX_SYMLINK_LEN
++                        || target.as_bytes().contains(&0)
++                    {
++                        return Err(FormatError::InvalidString);
++                    }
++                    if inode.size != target.len() as u64 {
++                        return Err(FormatError::InvalidInode);
++                    }
++                }
++            }
++        }
++
++        physical.sort_unstable_by(|left, right| {
++            left.start
++                .cmp(&right.start)
++                .then_with(|| left.end.cmp(&right.end))
++        });
++        for pair in physical.windows(2) {
++            let previous = pair[0];
++            let current = pair[1];
++            if current.start < previous.end
++                && !(current.start == previous.start
++                    && current.end == previous.end
++                    && current.digest == previous.digest)
++            {
++                return Err(FormatError::InvalidExtent);
++            }
++        }
++
++        let mut parented = BTreeSet::new();
++        for inode in self
++            .inodes
++            .values()
++            .filter(|inode| inode.kind == InodeKind::Dir)
++        {
++            for (_, child_ino) in &inode.children {
++                if *child_ino == self.root_ino || !self.inodes.contains_key(child_ino) {
++                    return Err(FormatError::InvalidGraph);
++                }
++                if !parented.insert(*child_ino) {
++                    return Err(FormatError::InvalidGraph);
++                }
++            }
++        }
++        if parented.len() + 1 != self.inodes.len() {
++            return Err(FormatError::InvalidGraph);
++        }
++        let mut reached = BTreeSet::new();
++        let mut pending = VecDeque::new();
++        reached.insert(self.root_ino);
++        pending.push_back(self.root_ino);
++        while let Some(ino) = pending.pop_front() {
++            let inode = self.inodes.get(&ino).ok_or(FormatError::InvalidGraph)?;
++            if inode.kind == InodeKind::Dir {
++                for (_, child_ino) in &inode.children {
++                    if !reached.insert(*child_ino) {
++                        return Err(FormatError::InvalidGraph);
++                    }
++                    pending.push_back(*child_ino);
++                }
++            }
++        }
++        if reached.len() != self.inodes.len() {
++            return Err(FormatError::InvalidGraph);
++        }
++        Ok(())
++    }
++
++    fn encoded_len(&self) -> Result<usize, FormatError> {
++        let mut len = 12usize;
++        for inode in self.inodes.values() {
++            len = len.checked_add(29).ok_or(FormatError::IntegerOverflow)?;
++            let extents_len = inode
++                .extents
++                .len()
++                .checked_mul(52)
++                .ok_or(FormatError::IntegerOverflow)?;
++            len = len
++                .checked_add(4)
++                .and_then(|current| current.checked_add(extents_len))
++                .and_then(|current| current.checked_add(4))
++                .ok_or(FormatError::IntegerOverflow)?;
++            for (name, _) in &inode.children {
++                len = len
++                    .checked_add(2 + 8)
++                    .and_then(|current| current.checked_add(name.len()))
++                    .ok_or(FormatError::IntegerOverflow)?;
++            }
++            len = len.checked_add(1).ok_or(FormatError::IntegerOverflow)?;
++            if let Some(target) = &inode.symlink_target {
++                len = len
++                    .checked_add(2)
++                    .and_then(|current| current.checked_add(target.len()))
++                    .ok_or(FormatError::IntegerOverflow)?;
++            }
++        }
++        Ok(len)
++    }
++}
++
++/// An inode kind encoded using a stable one-byte tag.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[repr(u8)]
++pub enum InodeKind {
++    File = 0,
++    Dir = 1,
++    SymLink = 2,
++}
++
++/// A regular file, directory, or symbolic link in a manifest.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct InodeRecord {
++    pub ino: u64,
++    pub kind: InodeKind,
++    pub mode: u32,
++    pub uid: u32,
++    pub gid: u32,
++    pub size: u64,
++    pub extents: Vec<ChunkExtent>,
++    pub children: Vec<(String, u64)>,
++    pub symlink_target: Option<String>,
++}
++
++impl InodeRecord {
++    /// Return extents intersecting the requested logical range.
++    ///
++    /// The method is safe for unvalidated records: arithmetic is checked and
++    /// any computed slice uses `get`, so malformed extent offsets cannot panic.
++    pub fn extents_covering(&self, offset: u64, len: u64) -> Result<&[ChunkExtent], FormatError> {
++        if len == 0 {
++            return self.extents.get(0..0).ok_or(FormatError::InvalidExtent);
++        }
++        let end = offset
++            .checked_add(len)
++            .ok_or(FormatError::IntegerOverflow)?;
++        let first = self.extents.partition_point(|extent| {
++            extent
++                .logical_offset
++                .checked_add(u64::from(extent.len))
++                .is_some_and(|extent_end| extent_end <= offset)
++        });
++        let last = self
++            .extents
++            .partition_point(|extent| extent.logical_offset < end);
++        if first >= last {
++            return self.extents.get(0..0).ok_or(FormatError::InvalidExtent);
++        }
++        self.extents
++            .get(first..last)
++            .ok_or(FormatError::InvalidExtent)
++    }
++}
++
++/// A contiguous logical file range stored at a physical disk range.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct ChunkExtent {
++    pub logical_offset: u64,
++    pub disk_offset: u64,
++    pub len: u32,
++    pub sha256: [u8; 32],
++}
++
++/// Compute the SHA-256 digest used by both the packer and the kernel.
++pub fn sha256(bytes: &[u8]) -> [u8; 32] {
++    let digest = Sha256::digest(bytes);
++    let mut output = [0u8; 32];
++    output.copy_from_slice(&digest);
++    output
++}
++
++#[derive(Clone, Copy)]
++struct PhysicalExtent {
++    start: u64,
++    end: u64,
++    digest: [u8; 32],
++}
++
++fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
++    a_start < b_end && b_start < a_end
++}
++
++fn validate_extent(
++    extent: &ChunkExtent,
++    expected_logical_offset: u64,
++    disk_size: u64,
++    reserved: Option<(u64, u64)>,
++) -> Result<(u64, u64), FormatError> {
++    if extent.len == 0 || extent.len > MAX_CHUNK_LEN {
++        return Err(FormatError::InvalidExtent);
++    }
++    if extent.logical_offset != expected_logical_offset {
++        return Err(FormatError::InvalidExtent);
++    }
++    let length = u64::from(extent.len);
++    let logical_end = extent
++        .logical_offset
++        .checked_add(length)
++        .ok_or(FormatError::IntegerOverflow)?;
++    let disk_end = extent
++        .disk_offset
++        .checked_add(length)
++        .ok_or(FormatError::IntegerOverflow)?;
++    if extent.disk_offset < SUPERBLOCK_SIZE as u64 || disk_end > disk_size {
++        return Err(FormatError::OutOfBounds);
++    }
++    if let Some((reserved_start, reserved_len)) = reserved {
++        let reserved_end = reserved_start
++            .checked_add(reserved_len)
++            .ok_or(FormatError::IntegerOverflow)?;
++        if ranges_overlap(extent.disk_offset, disk_end, reserved_start, reserved_end) {
++            return Err(FormatError::OutOfBounds);
++        }
++    }
++    Ok((logical_end, disk_end))
++}
++
++fn decode_inode(reader: &mut Reader<'_>) -> Result<InodeRecord, FormatError> {
++    let ino = reader.u64()?;
++    let kind = match reader.u8()? {
++        0 => InodeKind::File,
++        1 => InodeKind::Dir,
++        2 => InodeKind::SymLink,
++        _ => return Err(FormatError::InvalidTag),
++    };
++    let mode = reader.u32()?;
++    let uid = reader.u32()?;
++    let gid = reader.u32()?;
++    let size = reader.u64()?;
++    let extent_count = reader.u32()? as usize;
++    if extent_count > MAX_EXTENTS || extent_count > reader.remaining() / 52 {
++        return Err(FormatError::TooLarge);
++    }
++    let mut extents = Vec::new();
++    extents
++        .try_reserve_exact(extent_count)
++        .map_err(|_| FormatError::AllocationFailed)?;
++    for _ in 0..extent_count {
++        extents.push(ChunkExtent {
++            logical_offset: reader.u64()?,
++            disk_offset: reader.u64()?,
++            len: reader.u32()?,
++            sha256: reader.array::<32>()?,
++        });
++    }
++    let child_count = reader.u32()? as usize;
++    if child_count > MAX_INODES || child_count > reader.remaining() / 11 {
++        return Err(FormatError::TooLarge);
++    }
++    let mut children = Vec::new();
++    children
++        .try_reserve_exact(child_count)
++        .map_err(|_| FormatError::AllocationFailed)?;
++    for _ in 0..child_count {
++        let name_len = reader.u16()? as usize;
++        if name_len == 0 || name_len > MAX_NAME_LEN {
++            return Err(FormatError::InvalidString);
++        }
++        let name = reader.string(name_len)?;
++        let child_ino = reader.u64()?;
++        children.push((name, child_ino));
++    }
++    let symlink_target = match reader.u8()? {
++        0 => None,
++        1 => {
++            let target_len = reader.u16()? as usize;
++            if target_len == 0 || target_len > MAX_SYMLINK_LEN {
++                return Err(FormatError::InvalidString);
++            }
++            Some(reader.string(target_len)?)
++        }
++        _ => return Err(FormatError::InvalidTag),
++    };
++    Ok(InodeRecord {
++        ino,
++        kind,
++        mode,
++        uid,
++        gid,
++        size,
++        extents,
++        children,
++        symlink_target,
++    })
++}
++
++fn encode_inode(bytes: &mut Vec<u8>, inode: &InodeRecord) {
++    put_u64(bytes, inode.ino);
++    bytes.push(inode.kind as u8);
++    put_u32(bytes, inode.mode);
++    put_u32(bytes, inode.uid);
++    put_u32(bytes, inode.gid);
++    put_u64(bytes, inode.size);
++    put_u32(bytes, inode.extents.len() as u32);
++    for extent in &inode.extents {
++        put_u64(bytes, extent.logical_offset);
++        put_u64(bytes, extent.disk_offset);
++        put_u32(bytes, extent.len);
++        bytes.extend_from_slice(&extent.sha256);
++    }
++    put_u32(bytes, inode.children.len() as u32);
++    for (name, child_ino) in &inode.children {
++        put_u16(bytes, name.len() as u16);
++        bytes.extend_from_slice(name.as_bytes());
++        put_u64(bytes, *child_ino);
++    }
++    match &inode.symlink_target {
++        Some(target) => {
++            bytes.push(1);
++            put_u16(bytes, target.len() as u16);
++            bytes.extend_from_slice(target.as_bytes());
++        }
++        None => bytes.push(0),
++    }
++}
++
++fn put_u16(bytes: &mut Vec<u8>, value: u16) {
++    bytes.extend_from_slice(&value.to_le_bytes());
++}
++
++fn put_u32(bytes: &mut Vec<u8>, value: u32) {
++    bytes.extend_from_slice(&value.to_le_bytes());
++}
++
++fn put_u64(bytes: &mut Vec<u8>, value: u64) {
++    bytes.extend_from_slice(&value.to_le_bytes());
++}
++
++struct Reader<'a> {
++    bytes: &'a [u8],
++    offset: usize,
++}
++
++impl<'a> Reader<'a> {
++    fn new(bytes: &'a [u8]) -> Self {
++        Self { bytes, offset: 0 }
++    }
++
++    fn take(&mut self, len: usize) -> Result<&'a [u8], FormatError> {
++        let end = self
++            .offset
++            .checked_add(len)
++            .ok_or(FormatError::IntegerOverflow)?;
++        let value = self
++            .bytes
++            .get(self.offset..end)
++            .ok_or(FormatError::UnexpectedEof)?;
++        self.offset = end;
++        Ok(value)
++    }
++
++    fn array<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
++        let mut value = [0u8; N];
++        value.copy_from_slice(self.take(N)?);
++        Ok(value)
++    }
++
++    fn u8(&mut self) -> Result<u8, FormatError> {
++        Ok(self.array::<1>()?[0])
++    }
++
++    fn u16(&mut self) -> Result<u16, FormatError> {
++        Ok(u16::from_le_bytes(self.array::<2>()?))
++    }
++
++    fn u32(&mut self) -> Result<u32, FormatError> {
++        Ok(u32::from_le_bytes(self.array::<4>()?))
++    }
++
++    fn u64(&mut self) -> Result<u64, FormatError> {
++        Ok(u64::from_le_bytes(self.array::<8>()?))
++    }
++
++    fn string(&mut self, len: usize) -> Result<String, FormatError> {
++        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| FormatError::InvalidString)
++    }
++
++    fn finish(self) -> Result<(), FormatError> {
++        if self.offset == self.bytes.len() {
++            Ok(())
++        } else {
++            Err(FormatError::NonCanonical)
++        }
++    }
++
++    fn remaining(&self) -> usize {
++        self.bytes.len() - self.offset
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use alloc::vec;
++
++    fn file(ino: u64, size: u64, extents: Vec<ChunkExtent>) -> InodeRecord {
++        InodeRecord {
++            ino,
++            kind: InodeKind::File,
++            mode: 0o644,
++            uid: 0,
++            gid: 0,
++            size,
++            extents,
++            children: Vec::new(),
++            symlink_target: None,
++        }
++    }
++
++    fn root(children: Vec<(String, u64)>) -> InodeRecord {
++        InodeRecord {
++            ino: 1,
++            kind: InodeKind::Dir,
++            mode: 0o755,
++            uid: 0,
++            gid: 0,
++            size: 0,
++            extents: Vec::new(),
++            children,
++            symlink_target: None,
++        }
++    }
++
++    fn sb(offset: u64, len: u64) -> PuzzleSuperblock {
++        PuzzleSuperblock {
++            magic: PUZZLEFS_MAGIC,
++            version: PUZZLEFS_VERSION,
++            flags: 0,
++            manifest_offset: offset,
++            manifest_len: len,
++            manifest_sha256: [0; 32],
++        }
++    }
++
++    fn valid_manifest() -> Manifest {
++        let mut inodes = BTreeMap::new();
++        inodes.insert(1, root(vec![(String::from("data"), 2)]));
++        inodes.insert(
++            2,
++            file(
++                2,
++                4,
++                vec![ChunkExtent {
++                    logical_offset: 0,
++                    disk_offset: 4096,
++                    len: 4,
++                    sha256: [7; 32],
++                }],
++            ),
++        );
++        Manifest {
++            root_ino: 1,
++            inodes,
++        }
++    }
++
++    #[test]
++    fn sha256_matches_known_vector() {
++        assert_eq!(
++            sha256(b"abc"),
++            [
++                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
++                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
++                0xf2, 0x00, 0x15, 0xad,
++            ]
++        );
++    }
++
++    #[test]
++    fn superblock_is_exactly_64_bytes_and_round_trips() {
++        assert_eq!(size_of::<PuzzleSuperblock>(), 64);
++        let value = sb(64, 128);
++        assert_eq!(PuzzleSuperblock::decode(&value.encode()), Ok(value));
++        assert_eq!(value.validate(192), Ok(()));
++        assert_eq!(value.validate(191), Err(FormatError::OutOfBounds));
++        assert_eq!(value.validate(u64::MAX), Ok(()));
++        assert_eq!(
++            sb(u64::MAX, 2).validate(u64::MAX),
++            Err(FormatError::IntegerOverflow)
++        );
++        assert_eq!(
++            PuzzleSuperblock::decode(&[0; 63]),
++            Err(FormatError::NonCanonical)
++        );
++    }
++
++    #[test]
++    fn manifest_round_trip_and_tree_validation() {
++        let manifest = valid_manifest();
++        let bytes = manifest.encode().unwrap();
++        assert_eq!(Manifest::decode(&bytes), Ok(manifest.clone()));
++        assert_eq!(manifest.validate(8192), Ok(()));
++        let superblock = sb(64, bytes.len() as u64);
++        assert_eq!(superblock.validate_manifest(&manifest, 8192), Ok(()));
++    }
++
++    #[test]
++    fn file_extents_must_cover_size_without_gaps() {
++        let mut manifest = valid_manifest();
++        manifest.inodes.get_mut(&2).unwrap().size = 5;
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidExtent));
++        manifest.inodes.get_mut(&2).unwrap().size = 4;
++        manifest.inodes.get_mut(&2).unwrap().extents[0].logical_offset = 1;
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidExtent));
++    }
++
++    #[test]
++    fn metadata_overlap_and_chunk_overlap_are_rejected() {
++        let manifest = valid_manifest();
++        let bytes = manifest.encode().unwrap();
++        let superblock = sb(4096, bytes.len() as u64);
++        assert_eq!(
++            superblock.validate_manifest(&manifest, 8192),
++            Err(FormatError::OutOfBounds)
++        );
++        let mut overlapping = manifest.clone();
++        overlapping.inodes.insert(
++            3,
++            file(
++                3,
++                4,
++                vec![ChunkExtent {
++                    logical_offset: 0,
++                    disk_offset: 4098,
++                    len: 4,
++                    sha256: [8; 32],
++                }],
++            ),
++        );
++        overlapping
++            .inodes
++            .get_mut(&1)
++            .unwrap()
++            .children
++            .push((String::from("other"), 3));
++        assert_eq!(overlapping.validate(8192), Err(FormatError::InvalidExtent));
++    }
++
++    #[test]
++    fn exact_chunk_alias_is_valid_but_digest_mismatch_is_not() {
++        let mut manifest = valid_manifest();
++        manifest.inodes.insert(
++            3,
++            file(
++                3,
++                4,
++                vec![ChunkExtent {
++                    logical_offset: 0,
++                    disk_offset: 4096,
++                    len: 4,
++                    sha256: [7; 32],
++                }],
++            ),
++        );
++        manifest
++            .inodes
++            .get_mut(&1)
++            .unwrap()
++            .children
++            .push((String::from("dup"), 3));
++        assert_eq!(manifest.validate(8192), Ok(()));
++        manifest.inodes.get_mut(&3).unwrap().extents[0].sha256 = [9; 32];
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidExtent));
++    }
++
++    #[test]
++    fn malformed_graphs_and_names_are_rejected() {
++        let mut manifest = valid_manifest();
++        manifest
++            .inodes
++            .get_mut(&1)
++            .unwrap()
++            .children
++            .push((String::from("data"), 2));
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidChildren));
++        let mut manifest = valid_manifest();
++        manifest.inodes.get_mut(&1).unwrap().children[0].0 = String::from("../escape");
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidString));
++        let mut manifest = valid_manifest();
++        manifest.inodes.get_mut(&1).unwrap().children[0].1 = 99;
++        assert_eq!(manifest.validate(8192), Err(FormatError::InvalidGraph));
++    }
++
++    #[test]
++    fn symlink_size_is_target_byte_length() {
++        let mut inodes = BTreeMap::new();
++        inodes.insert(1, root(vec![(String::from("link"), 2)]));
++        inodes.insert(
++            2,
++            InodeRecord {
++                ino: 2,
++                kind: InodeKind::SymLink,
++                mode: 0o777,
++                uid: 0,
++                gid: 0,
++                size: 6,
++                extents: Vec::new(),
++                children: Vec::new(),
++                symlink_target: Some(String::from("target")),
++            },
++        );
++        let manifest = Manifest {
++            root_ino: 1,
++            inodes,
++        };
++        let bytes = manifest.encode().unwrap();
++        assert_eq!(Manifest::decode(&bytes), Ok(manifest.clone()));
++        let mut invalid = manifest;
++        invalid.inodes.get_mut(&2).unwrap().size = 0;
++        assert_eq!(invalid.validate(8192), Err(FormatError::InvalidInode));
++    }
++
++    #[test]
++    fn decoder_rejects_truncation_and_trailing_bytes() {
++        let bytes = valid_manifest().encode().unwrap();
++        assert_eq!(
++            Manifest::decode(&bytes[..bytes.len() - 1]),
++            Err(FormatError::UnexpectedEof)
++        );
++        let mut with_trailing = bytes;
++        with_trailing.push(0);
++        assert_eq!(
++            Manifest::decode(&with_trailing),
++            Err(FormatError::NonCanonical)
++        );
++    }
++
++    #[test]
++    fn extents_covering_is_checked_for_empty_and_overflow_ranges() {
++        let record = file(
++            2,
++            8,
++            vec![
++                ChunkExtent {
++                    logical_offset: 0,
++                    disk_offset: 4096,
++                    len: 4,
++                    sha256: [1; 32],
++                },
++                ChunkExtent {
++                    logical_offset: 4,
++                    disk_offset: 4100,
++                    len: 4,
++                    sha256: [2; 32],
++                },
++            ],
++        );
++        assert_eq!(record.extents_covering(3, 2).unwrap().len(), 2);
++        assert!(record.extents_covering(0, 0).unwrap().is_empty());
++        assert_eq!(
++            record.extents_covering(u64::MAX, 1),
++            Err(FormatError::IntegerOverflow)
++        );
++    }
++}
++
++#[cfg(any(test, kani))]
++#[path = "../tests/three.rs"]
++mod three;
++
++#[cfg(kani)]
++mod verification {
++    use super::*;
++
++    #[kani::proof]
++    fn arbitrary_superblock_fields_do_not_panic_or_wrap() {
++        let superblock = PuzzleSuperblock {
++            magic: kani::any(),
++            version: kani::any(),
++            flags: kani::any(),
++            manifest_offset: kani::any(),
++            manifest_len: kani::any(),
++            manifest_sha256: kani::any(),
++        };
++        let disk_size = kani::any();
++        let result = superblock.validate(disk_size);
++        if result.is_ok() {
++            assert!(
++                superblock
++                    .manifest_offset
++                    .checked_add(superblock.manifest_len)
++                    .is_some()
++            );
++            assert!(superblock.manifest_offset + superblock.manifest_len <= disk_size);
++        }
++    }
++
++    #[cfg(feature = "kani-heap-manifest")]
++    #[kani::proof]
++    #[kani::unwind(4)]
++    fn bounded_manifest_validation_does_not_panic_or_wrap() {
++        let root = InodeRecord {
++            ino: 1,
++            kind: InodeKind::Dir,
++            mode: 0o755,
++            uid: 0,
++            gid: 0,
++            size: 0,
++            extents: Vec::new(),
++            children: Vec::new(),
++            symlink_target: None,
++        };
++        let manifest = Manifest {
++            root_ino: 1,
++            inodes: BTreeMap::from([(1, root)]),
++        };
++        let disk_size = kani::any();
++        let result = manifest.validate(disk_size);
++        if result.is_ok() {
++            assert!(disk_size >= SUPERBLOCK_SIZE as u64);
++        }
++    }
++
++    #[kani::proof]
++    fn arbitrary_extent_fields_do_not_panic_or_wrap() {
++        let extent = ChunkExtent {
++            logical_offset: kani::any(),
++            disk_offset: kani::any(),
++            len: kani::any(),
++            sha256: [0; 32],
++        };
++        let expected_logical_offset = kani::any();
++        let disk_size = kani::any();
++        let reserved = Some((kani::any(), kani::any()));
++        if let Ok((logical_end, disk_end)) =
++            validate_extent(&extent, expected_logical_offset, disk_size, reserved)
++        {
++            assert_eq!(extent.logical_offset, expected_logical_offset);
++            assert!(extent.len > 0 && extent.len <= MAX_CHUNK_LEN);
++            assert_eq!(
++                extent.logical_offset.checked_add(u64::from(extent.len)),
++                Some(logical_end)
++            );
++            assert_eq!(
++                extent.disk_offset.checked_add(u64::from(extent.len)),
++                Some(disk_end)
++            );
++            assert!(extent.disk_offset >= SUPERBLOCK_SIZE as u64);
++            assert!(disk_end <= disk_size);
++        }
++    }
++
++    #[kani::proof]
++    #[kani::unwind(4)]
++    fn extents_covering_never_returns_an_invalid_slice() {
++        let first_offset: u64 = kani::any();
++        let first_len: u32 = kani::any();
++        let second_offset: u64 = kani::any();
++        let second_len: u32 = kani::any();
++        let offset: u64 = kani::any();
++        let len: u64 = kani::any();
++        let record = InodeRecord {
++            ino: 1,
++            kind: InodeKind::File,
++            mode: 0,
++            uid: 0,
++            gid: 0,
++            size: 0,
++            extents: alloc::vec![
++                ChunkExtent {
++                    logical_offset: first_offset,
++                    disk_offset: 64,
++                    len: first_len,
++                    sha256: [0; 32]
++                },
++                ChunkExtent {
++                    logical_offset: second_offset,
++                    disk_offset: 128,
++                    len: second_len,
++                    sha256: [0; 32]
++                },
++            ],
++            children: Vec::new(),
++            symlink_target: None,
++        };
++        if let Ok(selected) = record.extents_covering(offset, len) {
++            assert!(selected.len() <= record.extents.len());
++        }
++    }
++}
+diff --git a/kernel/libs/puzzlefs-format/tests/layout.rs b/kernel/libs/puzzlefs-format/tests/layout.rs
+new file mode 100644
+index 0000000..1dc4366
+--- /dev/null
++++ b/kernel/libs/puzzlefs-format/tests/layout.rs
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! Compare the complete, populated manifest validator to independent wide arithmetic.
++use std::collections::BTreeMap;
++
++use puzzlefs_format::{ChunkExtent, InodeKind, InodeRecord, Manifest};
++
++#[test]
++fn populated_manifest_boundary_matrix() {
++    let root = InodeRecord {
++        ino: 1,
++        kind: InodeKind::Dir,
++        mode: 0o755,
++        uid: 0,
++        gid: 0,
++        size: 0,
++        extents: vec![],
++        children: vec![("file".into(), 2)],
++        symlink_target: None,
++    };
++    let file = InodeRecord {
++        ino: 2,
++        kind: InodeKind::File,
++        mode: 0o644,
++        uid: 0,
++        gid: 0,
++        size: 0,
++        extents: vec![ChunkExtent {
++            logical_offset: 0,
++            disk_offset: 0,
++            len: 1,
++            sha256: [1; 32],
++        }],
++        children: vec![],
++        symlink_target: None,
++    };
++    let mut manifest = Manifest {
++        root_ino: 1,
++        inodes: BTreeMap::from([(1, root), (2, file)]),
++    };
++    let bounds = [
++        0,
++        1,
++        63,
++        64,
++        65,
++        512,
++        4095,
++        4096,
++        65535,
++        65536,
++        65537,
++        1 << 32,
++        1 << 63,
++        u64::MAX - 65536,
++        u64::MAX - 1,
++        u64::MAX,
++    ];
++    let mut accepted = 0;
++    let mut total = 0;
++    for logical in bounds {
++        for physical in bounds {
++            for len in [
++                0,
++                1,
++                2,
++                63,
++                64,
++                511,
++                512,
++                4096,
++                65535,
++                65536,
++                65537,
++                u32::MAX,
++            ] {
++                for size in [u64::from(len), u64::from(len) + 1, u64::MAX] {
++                    let file = manifest.inodes.get_mut(&2).unwrap();
++                    file.size = size;
++                    file.extents[0] = ChunkExtent {
++                        logical_offset: logical,
++                        disk_offset: physical,
++                        len,
++                        sha256: [1; 32],
++                    };
++                    for disk in bounds {
++                        let valid = logical == 0
++                            && size == u64::from(len)
++                            && (1..=65536).contains(&len)
++                            && physical >= 64
++                            && u128::from(physical) + u128::from(len) <= u128::from(disk);
++                        assert_eq!(
++                            manifest.validate(disk).is_ok(),
++                            valid,
++                            "logical={logical} physical={physical} len={len} size={size} disk={disk}"
++                        );
++                        accepted += usize::from(valid);
++                        total += 1;
++                    }
++                }
++            }
++        }
++    }
++    assert!(accepted > 0 && accepted < total);
++    assert_eq!(total, 147_456);
++}
+diff --git a/kernel/libs/puzzlefs-format/tests/three.rs b/kernel/libs/puzzlefs-format/tests/three.rs
+new file mode 100644
+index 0000000..8218235
+--- /dev/null
++++ b/kernel/libs/puzzlefs-format/tests/three.rs
+@@ -0,0 +1,415 @@
++// SPDX-License-Identifier: MPL-2.0
++#![deny(unsafe_code)]
++//! The fixed-array model calls the production extent code. Native tests
++//! compare it with Manifest::validate over every graph in the bounded domain
++//! and a matrix of layout boundaries.
++use super::*;
++
++const FILE: u8 = InodeKind::File as u8;
++const DIR: u8 = InodeKind::Dir as u8;
++const LINK: u8 = InodeKind::SymLink as u8;
++
++#[derive(Clone, Copy)]
++struct Node {
++    kind: u8,
++    children: [u8; 3], // nonzero prefix: 1..3 valid IDs, 4 dangling
++}
++
++#[derive(Clone, Copy)]
++struct Record {
++    size: u64,
++    logical: u64,
++    physical: u64,
++    len: u32,
++    present: bool,
++}
++
++// Check incoming edges and walk from root. The production map keys are
++// represented by the fixed indices 0..=2 plus one.
++fn tree(nodes: &[Node; 3]) -> bool {
++    if nodes[0].kind != DIR {
++        return false;
++    }
++    // One bit per inode. Scan each edge exactly once, rejecting parents
++    // of the root, duplicate parents and unknown targets before traversal.
++    let mut parented = 0u8;
++    let mut edges = [0u8; 3];
++    for i in 0..3 {
++        for id in nodes[i].children {
++            let bit = match id {
++                0 => break,
++                2 => 0b010,
++                3 => 0b100,
++                _ => return false,
++            };
++            if nodes[i].kind != DIR || parented & bit != 0 {
++                return false;
++            }
++            parented |= bit;
++            edges[i] |= bit;
++        }
++    }
++    // Breadth-first reachability from inode 1. With three nodes every
++    // reachable node has a simple path of at most two edges. A disconnected
++    // cycle cannot contribute any bits to the second frontier.
++    let first = edges[0];
++    let second = (if first & 0b010 != 0 { edges[1] } else { 0 })
++        | (if first & 0b100 != 0 { edges[2] } else { 0 });
++    (first | second) == 0b110
++}
++
++// Independent accepted shapes are the fork in both name orders and two chains.
++fn expected_tree(n: &[Node; 3]) -> bool {
++    let [a, b, c] = *n;
++    let empty = [0, 0, 0];
++    a.kind == DIR
++        && (((a.children == [2, 3, 0] || a.children == [3, 2, 0])
++            && b.children == empty
++            && c.children == empty)
++            || (a.children == [2, 0, 0]
++                && b.kind == DIR
++                && b.children == [3, 0, 0]
++                && c.children == empty)
++            || (a.children == [3, 0, 0]
++                && c.kind == DIR
++                && c.children == [2, 0, 0]
++                && b.children == empty))
++}
++
++fn extent(r: Record, tag: u8) -> ChunkExtent {
++    ChunkExtent {
++        logical_offset: r.logical,
++        disk_offset: r.physical,
++        len: r.len,
++        sha256: [tag; 32],
++    }
++}
++
++// Directly invoke the unmodified production arithmetic. The alias predicate
++// depends only on digest equality, represented by one symbolic bit.
++fn layout(kinds: [u8; 3], sizes: [Record; 3], disk: u64, equal_digest: bool) -> bool {
++    if disk < SUPERBLOCK_SIZE as u64 || kinds[0] != DIR {
++        return false;
++    }
++    let mut previous: Option<(u64, u64)> = None;
++    for i in 0..3 {
++        let r = sizes[i];
++        match kinds[i] {
++            DIR => {
++                if r.present || r.size != 0 {
++                    return false;
++                }
++            }
++            LINK => {
++                if r.present || r.size != 1 {
++                    return false;
++                }
++            } // target "s"
++            FILE if !r.present => {
++                if r.size != 0 {
++                    return false;
++                }
++            }
++            FILE => {
++                let Ok((size, end)) = validate_extent(&extent(r, 0), 0, disk, None) else {
++                    return false;
++                };
++                if size != r.size {
++                    return false;
++                }
++                if let Some((lo, hi)) = previous
++                    && ranges_overlap(lo, hi, r.physical, end)
++                    && !(lo == r.physical && hi == end && equal_digest)
++                {
++                    return false;
++                }
++                previous = Some((r.physical, end));
++            }
++            _ => return false,
++        }
++    }
++    true
++}
++
++fn expected_layout(kinds: [u8; 3], records: [Record; 3], disk: u64, same: bool) -> bool {
++    if disk < 64 || kinds[0] != DIR {
++        return false;
++    }
++    for i in 0..3 {
++        let r = records[i];
++        if r.present {
++            if kinds[i] != FILE
++                || r.logical != 0
++                || r.physical < 64
++                || r.len == 0
++                || r.len > 65536
++                || u64::from(r.len) != r.size
++                || u128::from(r.physical) + u128::from(r.len) > u128::from(disk)
++            {
++                return false;
++            }
++        } else if r.size != u64::from(kinds[i] == LINK) {
++            return false;
++        }
++    }
++    let a = records[1];
++    let b = records[2];
++    !a.present
++        || !b.present
++        || (a.physical == b.physical && a.len == b.len && same)
++        || (u128::from(a.physical) + u128::from(a.len) <= u128::from(b.physical))
++        || (u128::from(b.physical) + u128::from(b.len) <= u128::from(a.physical))
++}
++
++#[cfg(kani)]
++fn symbolic_node() -> Node {
++    let kind = kani::any::<u8>();
++    kani::assume(kind <= LINK);
++    let children: [u8; 3] = kani::any();
++    for i in 0..3 {
++        kani::assume(children[i] <= 4);
++        if i > 0 && children[i - 1] == 0 {
++            kani::assume(children[i] == 0);
++        }
++    }
++    Node { kind, children }
++}
++
++#[cfg(kani)]
++fn symbolic_record() -> Record {
++    let len = kani::any::<u32>();
++    kani::assume(len <= 65537);
++    Record {
++        size: kani::any(),
++        logical: kani::any(),
++        physical: kani::any(),
++        len,
++        present: kani::any(),
++    }
++}
++
++#[cfg(kani)]
++#[kani::proof]
++#[kani::unwind(5)]
++fn three_inode_topology() {
++    let nodes = [symbolic_node(), symbolic_node(), symbolic_node()];
++    assert_eq!(tree(&nodes), expected_tree(&nodes));
++}
++
++#[cfg(kani)]
++#[kani::proof]
++#[kani::unwind(5)]
++fn three_inode_layout() {
++    let kinds: [u8; 3] = kani::any();
++    for k in kinds {
++        kani::assume(k <= LINK);
++    }
++    let records = [symbolic_record(), symbolic_record(), symbolic_record()];
++    let disk = kani::any();
++    let same = kani::any();
++    assert_eq!(
++        layout(kinds, records, disk, same),
++        expected_layout(kinds, records, disk, same)
++    );
++}
++
++#[cfg(test)]
++mod compare {
++    use alloc::vec;
++
++    use super::*;
++    fn options() -> Vec<Node> {
++        let mut result = Vec::new();
++        for k in [FILE, DIR, LINK] {
++            for a in 0..=4 {
++                for b in 0..=4 {
++                    for c in 0..=4 {
++                        if (a == 0 && b != 0) || (b == 0 && c != 0) {
++                            continue;
++                        }
++                        result.push(Node {
++                            kind: k,
++                            children: [a, b, c],
++                        });
++                    }
++                }
++            }
++        }
++        assert_eq!(result.len(), 255);
++        result
++    }
++
++    fn set(m: &mut Manifest, ino: u64, n: Node) {
++        let r = m.inodes.get_mut(&ino).unwrap();
++        r.kind = match n.kind {
++            FILE => InodeKind::File,
++            DIR => InodeKind::Dir,
++            LINK => InodeKind::SymLink,
++            _ => unreachable!(),
++        };
++        r.size = u64::from(n.kind == LINK);
++        r.symlink_target = (n.kind == LINK).then(|| String::from("s"));
++        r.children.clear();
++        for (i, &c) in n.children.iter().enumerate() {
++            if c == 0 {
++                break;
++            }
++            r.children
++                .push((String::from(["a", "b", "c"][i]), u64::from(c)));
++        }
++    }
++
++    fn manifest() -> Manifest {
++        Manifest {
++            root_ino: 1,
++            inodes: (1..=3)
++                .map(|ino| {
++                    (
++                        ino,
++                        InodeRecord {
++                            ino,
++                            kind: InodeKind::Dir,
++                            mode: 0o755,
++                            uid: 0,
++                            gid: 0,
++                            size: 0,
++                            extents: vec![],
++                            children: vec![],
++                            symlink_target: None,
++                        },
++                    )
++                })
++                .collect(),
++        }
++    }
++
++    #[test]
++    fn three_inode_all_topologies_against_manifest() {
++        let mut m = manifest();
++        let opts = options();
++        let mut checked = 0usize;
++        let mut accepted = 0usize;
++        for &a in &opts {
++            set(&mut m, 1, a);
++            for &b in &opts {
++                set(&mut m, 2, b);
++                for &c in &opts {
++                    set(&mut m, 3, c);
++                    let nodes = [a, b, c];
++                    let answer = m.validate(64).is_ok();
++                    assert_eq!(answer, tree(&nodes));
++                    assert_eq!(answer, expected_tree(&nodes));
++                    checked += 1;
++                    accepted += usize::from(answer);
++                }
++            }
++        }
++        assert_eq!((checked, accepted), (16_581_375, 24));
++        std::println!("checked {checked} graph/kind combinations, {accepted} accepted");
++    }
++
++    #[test]
++    fn three_inode_disk_boundaries_against_manifest() {
++        let mut m = manifest();
++        set(
++            &mut m,
++            1,
++            Node {
++                kind: DIR,
++                children: [2, 3, 0],
++            },
++        );
++        for ino in 2..=3 {
++            set(
++                &mut m,
++                ino,
++                Node {
++                    kind: FILE,
++                    children: [0; 3],
++                },
++            );
++        }
++        let root = Record {
++            size: 0,
++            logical: 0,
++            physical: 0,
++            len: 0,
++            present: false,
++        };
++        let mut checked = 0usize;
++        for a in [63, 64, 65, 4096, 65536, u64::MAX - 65536, u64::MAX] {
++            for b in [63, 64, 65, 4096, 65536, u64::MAX - 65536, u64::MAX] {
++                for la in [0, 1, 2, 4096, 65536, 65537] {
++                    for lb in [0, 1, 2, 4096, 65536, 65537] {
++                        for same in [true, false] {
++                            let file = |physical, len| Record {
++                                size: u64::from(len),
++                                logical: 0,
++                                physical,
++                                len,
++                                present: true,
++                            };
++                            let r = [root, file(a, la), file(b, lb)];
++                            for i in [1, 2] {
++                                let dst = m.inodes.get_mut(&((i + 1) as u64)).unwrap();
++                                dst.size = r[i].size;
++                                dst.extents = vec![extent(r[i], u8::from(i == 2 && !same))];
++                            }
++                            for disk in [0, 63, 64, 65, 128, 4096, 65537, u64::MAX] {
++                                let valid = m.validate(disk).is_ok();
++                                assert_eq!(valid, layout([DIR, FILE, FILE], r, disk, same));
++                                assert_eq!(
++                                    valid,
++                                    expected_layout([DIR, FILE, FILE], r, disk, same)
++                                );
++                                checked += 1;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        assert_eq!(checked, 28224);
++        std::println!("checked {checked} two-file layouts");
++    }
++    extern crate std;
++}
++
++// Compose the two properties with the same symbolic kind for every node.
++// Keeping the disk-size check separate from the edges mirrors validation.
++#[cfg(kani)]
++#[kani::proof]
++#[kani::unwind(5)]
++fn three_inode_joint() {
++    let nodes = [symbolic_node(), symbolic_node(), symbolic_node()];
++    let kinds = [nodes[0].kind, nodes[1].kind, nodes[2].kind];
++    let records = [symbolic_record(), symbolic_record(), symbolic_record()];
++    let disk = kani::any();
++    let same = kani::any();
++    let actual_tree = tree(&nodes);
++    let actual_layout = layout(kinds, records, disk, same);
++    let expected_topology = expected_tree(&nodes);
++    let expected_layout = expected_layout(kinds, records, disk, same);
++    assert_eq!(actual_tree, expected_topology);
++    assert_eq!(actual_layout, expected_layout);
++    let actual = actual_tree && actual_layout;
++    let expected = expected_topology && expected_layout;
++    assert_eq!(actual, expected);
++    kani::cover!(
++        actual
++            && records[1].present
++            && records[2].present
++            && records[1].physical == records[2].physical,
++        "valid deduplicated files"
++    );
++    kani::cover!(actual && nodes[1].children[0] == 3, "valid chain");
++    kani::cover!(
++        !actual
++            && expected_topology
++            && records[1].present
++            && records[2].present
++            && records[1].physical == records[2].physical
++            && !same,
++        "denied conflicting file layout"
++    );
++}
+diff --git a/tools/puzzlefs-pack/Cargo.lock b/tools/puzzlefs-pack/Cargo.lock
+new file mode 100644
+index 0000000..050eae5
+--- /dev/null
++++ b/tools/puzzlefs-pack/Cargo.lock
+@@ -0,0 +1,107 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
++[[package]]
++name = "cfg-if"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
++
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++]
++
++[[package]]
++name = "fastcdc"
++version = "5.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0431c3132902a1bed6fe77dcfa5d03844e083f263b81288246a2d43dd7d4b2ad"
++
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
++[[package]]
++name = "libc"
++version = "0.2.191"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
++
++[[package]]
++name = "puzzlefs-format"
++version = "0.1.0"
++dependencies = [
++ "sha2",
++]
++
++[[package]]
++name = "puzzlefs-pack"
++version = "0.1.0"
++dependencies = [
++ "fastcdc",
++ "puzzlefs-format",
++]
++
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
++[[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
++[[package]]
++name = "version_check"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+diff --git a/tools/puzzlefs-pack/Cargo.toml b/tools/puzzlefs-pack/Cargo.toml
+new file mode 100644
+index 0000000..9495740
+--- /dev/null
++++ b/tools/puzzlefs-pack/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "puzzlefs-pack"
++version = "0.1.0"
++edition = "2024"
++license = "MPL-2.0"
++publish = false
++
++[workspace]
++resolver = "3"
++
++[dependencies]
++fastcdc = "=5.0.0"
++puzzlefs-format = { path = "../../kernel/libs/puzzlefs-format" }
+diff --git a/tools/puzzlefs-pack/src/lib.rs b/tools/puzzlefs-pack/src/lib.rs
+new file mode 100644
+index 0000000..4430071
+--- /dev/null
++++ b/tools/puzzlefs-pack/src/lib.rs
+@@ -0,0 +1,830 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! Deterministic host-side builder and tamper helper for PuzzleFS images.
++
++use std::collections::BTreeMap;
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::path::{Path, PathBuf};
++
++use fastcdc::v2020::StreamCDC;
++use puzzlefs_format::{
++    ChunkExtent, FormatError, InodeKind, InodeRecord, Manifest, PUZZLEFS_MAGIC, PUZZLEFS_VERSION,
++    PuzzleSuperblock, SUPERBLOCK_SIZE, sha256,
++};
++
++const MIN_CHUNK_SIZE: usize = 16 * 1024;
++const AVG_CHUNK_SIZE: usize = 32 * 1024;
++const MAX_CHUNK_SIZE: usize = 64 * 1024;
++const SECTOR_SIZE: u64 = 4096;
++const MANIFEST_OFFSET: u64 = SUPERBLOCK_SIZE as u64;
++// Used only to serialize a valid provisional manifest before its actual offset
++// is known. The format uses fixed-width integers, so the encoded length is
++// independent of these placeholder physical offsets.
++const PROVISIONAL_DATA_OFFSET: u64 = 4096;
++
++type Digest = [u8; 32];
++type ChunkLocations = BTreeMap<Digest, (u64, u32)>;
++
++struct ChunkLayout {
++    locations: ChunkLocations,
++    data_end: u64,
++}
++
++#[derive(Clone, Debug)]
++struct InputEntry {
++    relative: PathBuf,
++    relative_text: String,
++    kind: InputKind,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum InputKind {
++    File,
++    Dir,
++    SymLink,
++}
++
++#[derive(Clone, Debug)]
++struct ChunkSource {
++    relative_path: PathBuf,
++    file_offset: u64,
++    len: u32,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct PackSummary {
++    pub disk_size: u64,
++    pub inode_count: usize,
++    pub unique_chunks: usize,
++}
++
++/// Pack a directory tree into a deterministic, sector-aligned PuzzleFS image.
++pub fn pack(input_root: impl AsRef<Path>, output: impl AsRef<Path>) -> io::Result<PackSummary> {
++    let input_root = input_root.as_ref();
++    let root_metadata = fs::symlink_metadata(input_root)?;
++    if !root_metadata.file_type().is_dir() {
++        return Err(invalid(
++            "input root must be a real directory, not a symlink",
++        ));
++    }
++    let root = fs::canonicalize(input_root)?;
++    let output = resolve_output_path(output.as_ref())?;
++    if output.starts_with(&root) {
++        return Err(invalid("output image must be outside the input tree"));
++    }
++
++    let mut entries = Vec::new();
++    collect_entries(&root, &root, &mut entries)?;
++    entries.sort_unstable_by(|left, right| left.relative_text.cmp(&right.relative_text));
++
++    let (mut manifest, sources) = build_manifest(&root, &entries)?;
++
++    // The codec is fixed width. A valid provisional layout gives the exact
++    // manifest size; the final aligned layout then has the same encoded size.
++    let _provisional_layout =
++        assign_chunk_offsets(&mut manifest, &sources, PROVISIONAL_DATA_OFFSET)?;
++    let provisional_manifest = manifest.encode().map_err(format_error)?;
++    let manifest_end = MANIFEST_OFFSET
++        .checked_add(provisional_manifest.len() as u64)
++        .ok_or_else(|| invalid("manifest range overflows u64"))?;
++    let data_start = align_up(manifest_end, SECTOR_SIZE)?;
++    let layout = assign_chunk_offsets(&mut manifest, &sources, data_start)?;
++    let manifest_bytes = manifest.encode().map_err(format_error)?;
++    if manifest_bytes.len() != provisional_manifest.len() {
++        return Err(invalid(
++            "manifest size changed when assigning final offsets",
++        ));
++    }
++
++    let disk_size = align_up(layout.data_end, SECTOR_SIZE)?;
++    let superblock = PuzzleSuperblock {
++        magic: PUZZLEFS_MAGIC,
++        version: PUZZLEFS_VERSION,
++        flags: 0,
++        manifest_offset: MANIFEST_OFFSET,
++        manifest_len: manifest_bytes.len() as u64,
++        manifest_sha256: sha256(&manifest_bytes),
++    };
++    superblock
++        .validate_manifest(&manifest, disk_size)
++        .map_err(format_error)?;
++
++    write_image(
++        &root,
++        &output,
++        &superblock,
++        &manifest_bytes,
++        &sources,
++        &layout.locations,
++        disk_size,
++    )?;
++
++    Ok(PackSummary {
++        disk_size,
++        inode_count: manifest.inodes.len(),
++        unique_chunks: sources.len(),
++    })
++}
++
++/// Copy an image and flip one bit in the first data extent of `path`.
++///
++/// A leading slash is accepted and interpreted as a path relative to the
++/// image root, e.g. `/bin/headscale_mini`. The manifest and superblock remain
++/// byte-for-byte intact, making this suitable for exercising kernel hash
++/// verification.
++pub fn tamper_image(
++    source: impl AsRef<Path>,
++    destination: impl AsRef<Path>,
++    path: &str,
++) -> io::Result<u64> {
++    let source = fs::canonicalize(source.as_ref())?;
++    let destination = resolve_output_path(destination.as_ref())?;
++    if source == destination {
++        return Err(invalid("tamper destination must differ from source"));
++    }
++
++    let (_, manifest, manifest_bytes) = read_image_manifest(&source)?;
++    let record = lookup_path(&manifest, path)?;
++    if record.kind != InodeKind::File {
++        return Err(invalid("tamper path does not name a regular file"));
++    }
++    let extent = record
++        .extents
++        .first()
++        .ok_or_else(|| invalid("tamper path has no data extent"))?;
++    let offset = extent.disk_offset;
++
++    let mut source_file = File::open(&source)?;
++    let expected_size = source_file.metadata()?.len();
++    let mut image = create_new_output_file(&destination)?;
++    let result = (|| {
++        let copied = io::copy(&mut source_file, &mut image)?;
++        if copied != expected_size {
++            return Err(invalid("source image changed while being copied"));
++        }
++        let (_, _, copied_manifest) = read_image_manifest(&destination)?;
++        if copied_manifest != manifest_bytes {
++            return Err(invalid("source manifest changed while being copied"));
++        }
++        image.seek(SeekFrom::Start(offset))?;
++        let mut byte = [0u8; 1];
++        image.read_exact(&mut byte)?;
++        byte[0] ^= 1;
++        image.seek(SeekFrom::Start(offset))?;
++        image.write_all(&byte)?;
++        image.sync_all()
++    })();
++    if result.is_err() {
++        drop(image);
++        let _ = fs::remove_file(&destination);
++    }
++    result?;
++    Ok(offset)
++}
++
++fn build_manifest(
++    root: &Path,
++    entries: &[InputEntry],
++) -> io::Result<(Manifest, BTreeMap<Digest, ChunkSource>)> {
++    let inode_count = entries
++        .len()
++        .checked_add(1)
++        .ok_or_else(|| invalid("inode count overflows usize"))?;
++    if inode_count > puzzlefs_format::MAX_INODES {
++        return Err(invalid("input tree exceeds the PuzzleFS inode limit"));
++    }
++
++    let mut path_to_ino = BTreeMap::new();
++    path_to_ino.insert(String::new(), 1u64);
++    let mut next_ino = 2u64;
++    for entry in entries {
++        path_to_ino.insert(entry.relative_text.clone(), next_ino);
++        next_ino = next_ino
++            .checked_add(1)
++            .ok_or_else(|| invalid("inode number overflows u64"))?;
++    }
++
++    let mut inodes = BTreeMap::new();
++    inodes.insert(
++        1,
++        InodeRecord {
++            ino: 1,
++            kind: InodeKind::Dir,
++            mode: 0o755,
++            uid: 0,
++            gid: 0,
++            size: 0,
++            extents: Vec::new(),
++            children: Vec::new(),
++            symlink_target: None,
++        },
++    );
++    let mut sources = BTreeMap::new();
++
++    for entry in entries {
++        let ino = *path_to_ino
++            .get(&entry.relative_text)
++            .ok_or_else(|| invalid("missing inode assignment"))?;
++        let absolute = root.join(&entry.relative);
++        let metadata = fs::symlink_metadata(&absolute)?;
++        let kind = input_kind(&metadata.file_type())
++            .ok_or_else(|| invalid(format!("unsupported file type: {}", entry.relative_text)))?;
++        if kind != entry.kind {
++            return Err(invalid(format!(
++                "input changed type while being packed: {}",
++                entry.relative_text
++            )));
++        }
++
++        let (inode_kind, mode, size, extents, symlink_target) = match kind {
++            InputKind::File => {
++                let executable = permissions_mode(&metadata) & 0o111 != 0;
++                let (size, extents) = chunk_file(root, entry, &absolute, &mut sources)?;
++                (
++                    InodeKind::File,
++                    if executable { 0o755 } else { 0o644 },
++                    size,
++                    extents,
++                    None,
++                )
++            }
++            InputKind::Dir => (InodeKind::Dir, 0o755, 0, Vec::new(), None),
++            InputKind::SymLink => {
++                let target = fs::read_link(&absolute)?;
++                let target = target
++                    .to_str()
++                    .ok_or_else(|| invalid("symlink targets must be valid UTF-8"))?
++                    .to_owned();
++                let size = target.len() as u64;
++                (InodeKind::SymLink, 0o777, size, Vec::new(), Some(target))
++            }
++        };
++
++        inodes.insert(
++            ino,
++            InodeRecord {
++                ino,
++                kind: inode_kind,
++                mode,
++                uid: 0,
++                gid: 0,
++                size,
++                extents,
++                children: Vec::new(),
++                symlink_target,
++            },
++        );
++    }
++
++    for entry in entries {
++        let (parent_path, name) = match entry.relative_text.rsplit_once('/') {
++            Some((parent, name)) => (parent, name),
++            None => ("", entry.relative_text.as_str()),
++        };
++        let parent_ino = *path_to_ino
++            .get(parent_path)
++            .ok_or_else(|| invalid("input tree has a missing parent directory"))?;
++        let child_ino = *path_to_ino
++            .get(&entry.relative_text)
++            .ok_or_else(|| invalid("missing child inode assignment"))?;
++        let parent = inodes
++            .get_mut(&parent_ino)
++            .ok_or_else(|| invalid("parent inode was not created"))?;
++        if parent.kind != InodeKind::Dir {
++            return Err(invalid("input tree has a non-directory parent"));
++        }
++        parent.children.push((name.to_owned(), child_ino));
++    }
++    for inode in inodes.values_mut() {
++        inode
++            .children
++            .sort_unstable_by(|left, right| left.0.cmp(&right.0));
++    }
++
++    Ok((
++        Manifest {
++            root_ino: 1,
++            inodes,
++        },
++        sources,
++    ))
++}
++
++fn chunk_file(
++    _root: &Path,
++    entry: &InputEntry,
++    absolute: &Path,
++    sources: &mut BTreeMap<Digest, ChunkSource>,
++) -> io::Result<(u64, Vec<ChunkExtent>)> {
++    let file = File::open(absolute)?;
++    if !file.metadata()?.is_file() {
++        return Err(invalid(format!(
++            "input changed while being packed: {}",
++            entry.relative_text
++        )));
++    }
++    let expected_size = file.metadata()?.len();
++    let chunker = StreamCDC::new(file, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE);
++
++    let mut extents = Vec::new();
++    let mut logical_offset = 0u64;
++    for result in chunker {
++        let chunk = result.map_err(|error| {
++            io::Error::other(format!(
++                "FastCDC read failed for {}: {error:?}",
++                entry.relative_text
++            ))
++        })?;
++        if chunk.offset != logical_offset || chunk.data.len() != chunk.length {
++            return Err(invalid(format!(
++                "FastCDC returned an inconsistent chunk for {}",
++                entry.relative_text
++            )));
++        }
++        let len = u32::try_from(chunk.length)
++            .map_err(|_| invalid("FastCDC chunk length does not fit u32"))?;
++        if len == 0 || len as usize > MAX_CHUNK_SIZE {
++            return Err(invalid(
++                "FastCDC returned a chunk outside configured bounds",
++            ));
++        }
++        let digest = sha256(&chunk.data);
++        if let Some(previous) = sources.get(&digest) {
++            if previous.len != len {
++                return Err(invalid(
++                    "SHA-256 collision between chunks of different sizes",
++                ));
++            }
++        } else {
++            sources.insert(
++                digest,
++                ChunkSource {
++                    relative_path: entry.relative.clone(),
++                    file_offset: chunk.offset,
++                    len,
++                },
++            );
++        }
++        extents.push(ChunkExtent {
++            logical_offset: chunk.offset,
++            disk_offset: PROVISIONAL_DATA_OFFSET,
++            len,
++            sha256: digest,
++        });
++        logical_offset = logical_offset
++            .checked_add(u64::from(len))
++            .ok_or_else(|| invalid("logical file range overflows u64"))?;
++    }
++    if logical_offset != expected_size {
++        return Err(invalid(format!(
++            "input changed while chunking {}: expected {expected_size} bytes, read {logical_offset}",
++            entry.relative_text
++        )));
++    }
++    Ok((expected_size, extents))
++}
++
++fn assign_chunk_offsets(
++    manifest: &mut Manifest,
++    sources: &BTreeMap<Digest, ChunkSource>,
++    data_start: u64,
++) -> io::Result<ChunkLayout> {
++    let mut locations = BTreeMap::new();
++    let mut cursor = data_start;
++    for (digest, source) in sources {
++        locations.insert(*digest, (cursor, source.len));
++        cursor = cursor
++            .checked_add(u64::from(source.len))
++            .ok_or_else(|| invalid("image data range overflows u64"))?;
++    }
++
++    for inode in manifest.inodes.values_mut() {
++        for extent in &mut inode.extents {
++            let (disk_offset, len) = locations
++                .get(&extent.sha256)
++                .copied()
++                .ok_or_else(|| invalid("extent references a missing deduplicated chunk"))?;
++            if len != extent.len {
++                return Err(invalid("deduplicated chunk length does not match extent"));
++            }
++            extent.disk_offset = disk_offset;
++        }
++    }
++    Ok(ChunkLayout {
++        locations,
++        data_end: cursor,
++    })
++}
++
++fn write_image(
++    root: &Path,
++    output: &Path,
++    superblock: &PuzzleSuperblock,
++    manifest_bytes: &[u8],
++    sources: &BTreeMap<Digest, ChunkSource>,
++    locations: &BTreeMap<Digest, (u64, u32)>,
++    disk_size: u64,
++) -> io::Result<()> {
++    let mut image = create_new_output_file(output)?;
++    let result = (|| {
++        image.set_len(disk_size)?;
++        image.seek(SeekFrom::Start(0))?;
++        image.write_all(&superblock.encode())?;
++        image.seek(SeekFrom::Start(superblock.manifest_offset))?;
++        image.write_all(manifest_bytes)?;
++
++        for (digest, source) in sources {
++            let (disk_offset, len) = locations
++                .get(digest)
++                .copied()
++                .ok_or_else(|| invalid("missing physical location for chunk"))?;
++            if len != source.len {
++                return Err(invalid("physical chunk length changed"));
++            }
++            let source_path = root.join(&source.relative_path);
++            let source_metadata = fs::symlink_metadata(&source_path)?;
++            if !source_metadata.file_type().is_file() {
++                return Err(invalid(format!(
++                    "input changed before image write: {}",
++                    source.relative_path.display()
++                )));
++            }
++            let mut source_file = File::open(source_path)?;
++            source_file.seek(SeekFrom::Start(source.file_offset))?;
++            let mut data = vec![0u8; len as usize];
++            source_file.read_exact(&mut data)?;
++            if sha256(&data) != *digest {
++                return Err(invalid(format!(
++                    "input changed while writing chunk at {}",
++                    source.relative_path.display()
++                )));
++            }
++            image.seek(SeekFrom::Start(disk_offset))?;
++            image.write_all(&data)?;
++        }
++        image.sync_all()
++    })();
++    if result.is_err() {
++        drop(image);
++        let _ = fs::remove_file(output);
++    }
++    result
++}
++
++fn create_new_output_file(path: &Path) -> io::Result<File> {
++    let mut options = OpenOptions::new();
++    options.create_new(true).read(true).write(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o644);
++    }
++    let file = options.open(path)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        file.set_permissions(fs::Permissions::from_mode(0o644))?;
++    }
++    Ok(file)
++}
++
++fn collect_entries(root: &Path, directory: &Path, entries: &mut Vec<InputEntry>) -> io::Result<()> {
++    for item in fs::read_dir(directory)? {
++        let item = item?;
++        let path = item.path();
++        let metadata = fs::symlink_metadata(&path)?;
++        let kind = input_kind(&metadata.file_type()).ok_or_else(|| {
++            invalid(format!(
++                "unsupported file type in input tree: {}",
++                path.display()
++            ))
++        })?;
++        let relative = path
++            .strip_prefix(root)
++            .map_err(|_| invalid("walked path escaped input root"))?
++            .to_path_buf();
++        let relative_text = relative
++            .to_str()
++            .ok_or_else(|| invalid("file names must be valid UTF-8"))?
++            .replace(std::path::MAIN_SEPARATOR, "/");
++        if relative_text.is_empty() {
++            return Err(invalid("input entry has an empty relative path"));
++        }
++        entries.push(InputEntry {
++            relative,
++            relative_text,
++            kind,
++        });
++        if kind == InputKind::Dir {
++            collect_entries(root, &path, entries)?;
++        }
++    }
++    Ok(())
++}
++
++fn input_kind(file_type: &fs::FileType) -> Option<InputKind> {
++    if file_type.is_file() {
++        Some(InputKind::File)
++    } else if file_type.is_dir() {
++        Some(InputKind::Dir)
++    } else if file_type.is_symlink() {
++        Some(InputKind::SymLink)
++    } else {
++        None
++    }
++}
++
++#[cfg(unix)]
++fn permissions_mode(metadata: &fs::Metadata) -> u32 {
++    use std::os::unix::fs::PermissionsExt;
++    metadata.permissions().mode()
++}
++
++#[cfg(not(unix))]
++fn permissions_mode(_metadata: &fs::Metadata) -> u32 {
++    0
++}
++
++fn resolve_output_path(path: &Path) -> io::Result<PathBuf> {
++    let file_name = path
++        .file_name()
++        .ok_or_else(|| invalid("output path must name a file"))?;
++    let parent = path
++        .parent()
++        .filter(|parent| !parent.as_os_str().is_empty())
++        .unwrap_or(Path::new("."));
++    let parent = fs::canonicalize(parent)?;
++    let output = parent.join(file_name);
++    match fs::symlink_metadata(&output) {
++        Ok(metadata) => {
++            if metadata.file_type().is_symlink() || !metadata.is_file() {
++                return Err(invalid("output path must not be a symlink or directory"));
++            }
++            fs::canonicalize(output)
++        }
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(output),
++        Err(error) => Err(error),
++    }
++}
++
++fn align_up(value: u64, alignment: u64) -> io::Result<u64> {
++    let remainder = value % alignment;
++    if remainder == 0 {
++        Ok(value)
++    } else {
++        value
++            .checked_add(alignment - remainder)
++            .ok_or_else(|| invalid("aligned image offset overflows u64"))
++    }
++}
++
++fn read_image_manifest(path: &Path) -> io::Result<(PuzzleSuperblock, Manifest, Vec<u8>)> {
++    let mut image = File::open(path)?;
++    let disk_size = image.metadata()?.len();
++    let mut header = [0u8; SUPERBLOCK_SIZE];
++    image.read_exact(&mut header)?;
++    let superblock = PuzzleSuperblock::decode(&header).map_err(format_error)?;
++    superblock.validate(disk_size).map_err(format_error)?;
++    let manifest_len = usize::try_from(superblock.manifest_len)
++        .map_err(|_| invalid("manifest length does not fit usize"))?;
++    let mut bytes = vec![0u8; manifest_len];
++    image.seek(SeekFrom::Start(superblock.manifest_offset))?;
++    image.read_exact(&mut bytes)?;
++    if sha256(&bytes) != superblock.manifest_sha256 {
++        return Err(invalid("manifest SHA-256 mismatch"));
++    }
++    let manifest = Manifest::decode(&bytes).map_err(format_error)?;
++    superblock
++        .validate_manifest(&manifest, disk_size)
++        .map_err(format_error)?;
++    Ok((superblock, manifest, bytes))
++}
++
++fn lookup_path<'a>(manifest: &'a Manifest, path: &str) -> io::Result<&'a InodeRecord> {
++    let relative = path.strip_prefix('/').unwrap_or(path);
++    if relative.is_empty() {
++        return Err(invalid("tamper path must name a file"));
++    }
++    let mut current_ino = manifest.root_ino;
++    for component in relative.split('/') {
++        if component.is_empty() || component == "." || component == ".." {
++            return Err(invalid("tamper path contains an invalid component"));
++        }
++        let directory = manifest
++            .inodes
++            .get(&current_ino)
++            .ok_or_else(|| invalid("tamper path has a missing parent inode"))?;
++        if directory.kind != InodeKind::Dir {
++            return Err(invalid("tamper path traverses a non-directory inode"));
++        }
++        current_ino = directory
++            .children
++            .binary_search_by(|(name, _)| name.as_str().cmp(component))
++            .ok()
++            .map(|index| directory.children[index].1)
++            .ok_or_else(|| invalid(format!("path not found in image: {path}")))?;
++    }
++    manifest
++        .inodes
++        .get(&current_ino)
++        .ok_or_else(|| invalid("tamper path resolves to a missing inode"))
++}
++
++fn format_error(error: FormatError) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
++}
++
++fn invalid(message: impl Into<String>) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, message.into())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::BTreeSet;
++    use std::os::unix::fs::{PermissionsExt, symlink};
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
++
++    struct TempTree(PathBuf);
++
++    impl TempTree {
++        fn new() -> Self {
++            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
++            let path =
++                std::env::temp_dir().join(format!("puzzlefs-pack-{}-{id}", std::process::id()));
++            fs::create_dir(&path).expect("create test directory");
++            Self(path)
++        }
++
++        fn path(&self) -> &Path {
++            &self.0
++        }
++    }
++
++    impl Drop for TempTree {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
++
++    fn set_mode(path: &Path, mode: u32) {
++        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set test mode");
++    }
++
++    fn load(path: &Path) -> (PuzzleSuperblock, Manifest, Vec<u8>) {
++        read_image_manifest(path).expect("read packed image")
++    }
++
++    fn inode_at<'a>(manifest: &'a Manifest, path: &str) -> &'a InodeRecord {
++        lookup_path(manifest, path).expect("find test inode")
++    }
++
++    #[test]
++    fn output_is_deterministic_and_normalizes_metadata() {
++        let temp = TempTree::new();
++        let root = temp.path().join("rootfs");
++        fs::create_dir(&root).expect("create rootfs");
++        set_mode(&root, 0o700);
++
++        fs::create_dir(root.join("dir")).expect("create dir");
++        set_mode(&root.join("dir"), 0o700);
++        fs::write(root.join("plain"), b"plain contents").expect("write plain file");
++        set_mode(&root.join("plain"), 0o640);
++        fs::write(root.join("run"), b"executable contents").expect("write executable");
++        set_mode(&root.join("run"), 0o711);
++        fs::write(root.join("dir/inner"), b"nested").expect("write nested file");
++        set_mode(&root.join("dir/inner"), 0o600);
++        symlink("plain", root.join("alias")).expect("create symlink");
++
++        let first = temp.path().join("first.pzfs");
++        let second = temp.path().join("second.pzfs");
++        pack(&root, &first).expect("pack first image");
++        pack(&root, &second).expect("pack second image");
++
++        let first_bytes = fs::read(&first).expect("read first image");
++        let second_bytes = fs::read(&second).expect("read second image");
++        assert_eq!(first_bytes, second_bytes);
++        assert_eq!(first_bytes.len() as u64 % SECTOR_SIZE, 0);
++        assert!(
++            pack(&root, &first).is_err(),
++            "existing output must not be truncated"
++        );
++        assert_eq!(fs::read(&first).expect("re-read first image"), first_bytes);
++
++        let (header, manifest, manifest_bytes) = load(&first);
++        assert_eq!(sha256(&manifest_bytes), header.manifest_sha256);
++        header
++            .validate_manifest(&manifest, first_bytes.len() as u64)
++            .expect("image validates");
++        assert_eq!(inode_at(&manifest, "/plain").mode, 0o644);
++        assert_eq!(inode_at(&manifest, "/run").mode, 0o755);
++        assert_eq!(inode_at(&manifest, "/dir").mode, 0o755);
++        assert_eq!(inode_at(&manifest, "/alias").mode, 0o777);
++        for inode in manifest.inodes.values() {
++            assert_eq!(inode.uid, 0);
++            assert_eq!(inode.gid, 0);
++        }
++        let alias = inode_at(&manifest, "/alias");
++        assert_eq!(alias.kind, InodeKind::SymLink);
++        assert_eq!(alias.size, "plain".len() as u64);
++        assert_eq!(alias.symlink_target.as_deref(), Some("plain"));
++        let root_inode = manifest.inodes.get(&manifest.root_ino).unwrap();
++        let child_names: Vec<_> = root_inode
++            .children
++            .iter()
++            .map(|(name, _)| name.as_str())
++            .collect();
++        assert_eq!(child_names, ["alias", "dir", "plain", "run"]);
++    }
++
++    #[test]
++    fn identical_files_share_fastcdc_extents() {
++        let temp = TempTree::new();
++        let root = temp.path().join("rootfs");
++        fs::create_dir(&root).expect("create rootfs");
++        let mut state = 0x1234_5678u32;
++        let content: Vec<u8> = (0..400_000)
++            .map(|_| {
++                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                (state >> 24) as u8
++            })
++            .collect();
++        fs::write(root.join("a"), &content).expect("write file a");
++        fs::write(root.join("b"), &content).expect("write file b");
++        let image = temp.path().join("dedup.pzfs");
++
++        let summary = pack(&root, &image).expect("pack dedup image");
++        let (_, manifest, _) = load(&image);
++        let a = inode_at(&manifest, "/a");
++        let b = inode_at(&manifest, "/b");
++        assert!(a.extents.len() > 1);
++        assert_eq!(a.extents, b.extents);
++        assert_eq!(summary.unique_chunks, a.extents.len());
++        for extent in &a.extents {
++            assert!((1..=MAX_CHUNK_SIZE as u32).contains(&extent.len));
++        }
++        assert_eq!(a.size, content.len() as u64);
++        let unique_locations: BTreeSet<_> = manifest
++            .inodes
++            .values()
++            .flat_map(|inode| {
++                inode
++                    .extents
++                    .iter()
++                    .map(|extent| (extent.disk_offset, extent.len))
++            })
++            .collect();
++        assert_eq!(unique_locations.len(), summary.unique_chunks);
++    }
++
++    #[test]
++    fn empty_files_and_tampering_preserve_manifest() {
++        let temp = TempTree::new();
++        let root = temp.path().join("rootfs");
++        fs::create_dir(&root).expect("create rootfs");
++        fs::write(root.join("empty"), []).expect("write empty file");
++        let payload = vec![0x5a; 80_000];
++        fs::write(root.join("binary"), payload).expect("write binary file");
++        let source = temp.path().join("source.pzfs");
++        let tampered = temp.path().join("tampered.pzfs");
++        pack(&root, &source).expect("pack source image");
++        set_mode(&source, 0o444);
++        let (header, manifest, manifest_bytes) = load(&source);
++        assert_eq!(inode_at(&manifest, "/empty").size, 0);
++        assert!(inode_at(&manifest, "/empty").extents.is_empty());
++        let first_extent_offset = inode_at(&manifest, "/binary").extents[0].disk_offset;
++
++        let reported_offset = tamper_image(&source, &tampered, "/binary").expect("tamper image");
++        assert_eq!(reported_offset, first_extent_offset);
++        assert_ne!(
++            fs::metadata(&tampered)
++                .expect("stat tampered image")
++                .permissions()
++                .mode()
++                & 0o200,
++            0,
++            "tampered output must be writable even when the source is read-only"
++        );
++        let (_, _, tampered_manifest_bytes) = load(&tampered);
++        assert_eq!(manifest_bytes, tampered_manifest_bytes);
++        let original = fs::read(&source).expect("read original image");
++        let damaged = fs::read(&tampered).expect("read tampered image");
++        assert_eq!(original.len(), damaged.len());
++        assert_eq!(
++            original
++                .iter()
++                .zip(&damaged)
++                .filter(|(left, right)| left != right)
++                .count(),
++            1
++        );
++        assert_ne!(
++            original[reported_offset as usize],
++            damaged[reported_offset as usize]
++        );
++        assert_eq!(header.manifest_sha256, sha256(&manifest_bytes));
++    }
++}
+diff --git a/tools/puzzlefs-pack/src/main.rs b/tools/puzzlefs-pack/src/main.rs
+new file mode 100644
+index 0000000..369e6a2
+--- /dev/null
++++ b/tools/puzzlefs-pack/src/main.rs
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: MPL-2.0
++
++use std::env;
++use std::process::ExitCode;
++
++use puzzlefs_pack::{pack, tamper_image};
++
++fn usage() -> &'static str {
++    "usage:\n  puzzlefs-pack <input_rootfs_dir> <output_image.pzfs>\n  puzzlefs-pack --tamper <src_image.pzfs> <dest_image.pzfs> <path_in_image>"
++}
++
++fn run() -> Result<(), String> {
++    let mut args = env::args_os();
++    let _program = args.next();
++    let Some(first) = args.next() else {
++        return Err(usage().to_owned());
++    };
++
++    if first == "--tamper" {
++        let Some(source) = args.next() else {
++            return Err(usage().to_owned());
++        };
++        let Some(destination) = args.next() else {
++            return Err(usage().to_owned());
++        };
++        let Some(path) = args.next() else {
++            return Err(usage().to_owned());
++        };
++        if args.next().is_some() {
++            return Err(usage().to_owned());
++        }
++        let path = path
++            .to_str()
++            .ok_or_else(|| "tamper path must be valid UTF-8".to_owned())?;
++        let offset =
++            tamper_image(&source, &destination, path).map_err(|error| error.to_string())?;
++        println!("offset={offset}");
++        return Ok(());
++    }
++
++    let Some(destination) = args.next() else {
++        return Err(usage().to_owned());
++    };
++    if args.next().is_some() {
++        return Err(usage().to_owned());
++    }
++
++    let summary = pack(&first, &destination).map_err(|error| error.to_string())?;
++    println!(
++        "wrote {} bytes: {} inodes, {} unique chunks",
++        summary.disk_size, summary.inode_count, summary.unique_chunks
++    );
++    Ok(())
++}
++
++fn main() -> ExitCode {
++    match run() {
++        Ok(()) => ExitCode::SUCCESS,
++        Err(error) => {
++            eprintln!("puzzlefs-pack: {error}");
++            ExitCode::FAILURE
++        }
++    }
++}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Private Reader broker, library and PDF renderer
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+KillMode=control-group
+TimeoutStopSec=25s
+# When the library is on a separate disk, configure ExecStartPre in a local drop-in.
+# ExecStartPre=/usr/bin/findmnt -n --mountpoint /srv/reader -S /dev/mapper/reader
+ExecStart=%h/.local/share/private-reader-service/bin/reader-runtime run %h/.local/share/private-reader-service
+Restart=on-failure
+RestartSec=8s
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

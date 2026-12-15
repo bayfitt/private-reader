@@ -1,0 +1,14 @@
+{
+  "name":"print-form", "resume":true,
+  "steps":[
+    {"action":"reader_menu"},
+    {"action":"tap","selector":{"text":"PRINT / SAVE PDF"}},
+    {"action":"wait","ms":650},
+    {"action":"swipe","from":[0.085,0.84],"to":[0.085,0.24],"ms":580},
+    {"action":"wait","ms":450},
+    {"action":"swipe","from":[0.085,0.84],"to":[0.085,0.24],"ms":580},
+    {"action":"wait","ms":450},
+    {"action":"swipe","from":[0.085,0.84],"to":[0.085,0.24],"ms":580},
+    {"action":"wait","ms":500}
+  ]
+}

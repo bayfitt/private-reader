@@ -1,0 +1,7 @@
+{
+  "name":"preview", "resume":true,
+  "steps":[
+    {"action":"tap","selector":{"text":"BUILD PDF PREVIEW"}},
+    {"action":"wait","ms":3500}
+  ]
+}

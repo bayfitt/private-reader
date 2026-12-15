@@ -1,0 +1,19 @@
+[package]
+name = "reader-isp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+futures-util = "0.3"
+libc = "0.2"
+rtnetlink = "0.23"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+
+[profile.dev]
+debug = 0
+incremental = false

@@ -6,7 +6,6 @@ use jni::{
 };
 use serde_json::{json, Value};
 use std::{
-    ffi::c_void,
     ptr,
     sync::{
         mpsc::{self, Sender, SyncSender},
@@ -15,6 +14,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+#[cfg(target_os = "android")]
 #[link(name = "android")]
 unsafe extern "C" {
     fn ANativeWindow_fromSurface(
@@ -36,9 +38,11 @@ fn now_ms() -> f64 {
     unsafe { clock_gettime(7, &mut t) };
     t.sec as f64 * 1000. + t.nsec as f64 / 1_000_000.
 }
+#[cfg_attr(test, allow(dead_code))]
 struct Window(usize);
 impl Drop for Window {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
         unsafe { ANativeWindow_release(self.0 as _) }
     }
 }
@@ -49,9 +53,12 @@ struct Surface {
 }
 impl Surface {
     fn new(window: Window, w: i32, h: i32) -> Result<Self> {
+        #[cfg(target_os = "android")]
         let egl = unsafe { gpu::Egl::create(Some(window.0 as _), w, h) }?;
+        #[cfg(not(target_os = "android"))]
+        let egl = unsafe { gpu::Egl::create(None, w, h) }?;
         let gpu = gpu::Gpu::new()?;
-        #[cfg(not(all(feature = "emulator-gles", target_arch = "x86_64")))]
+        #[cfg(all(target_os = "android", not(all(feature = "emulator-gles", target_arch = "x86_64"))))]
         {
             let renderer = gpu.renderer.to_lowercase();
             if ["llvmpipe", "softpipe", "swiftshader", "software"]
@@ -71,8 +78,24 @@ impl Surface {
 #[derive(Default)]
 struct Shared {
     info: Value,
-    copy: [String; 3],
+    render: render_log::Telemetry,
     visible: Vec<VisibleVerse>,
+}
+impl Shared {
+    fn publish_visible(&mut self, rows:&[VisibleVerse], same_mesh:bool) {
+        // Update accessibility bounds on every presentation. A retained page
+        // has immutable text until the visible rows or their content change.
+        if same_mesh && self.visible.len()==rows.len() &&
+            self.visible.iter().zip(rows).all(|(a,b)|a.index==b.index && a.reference==b.reference && a.paired==b.paired) {
+            for (current,row) in self.visible.iter_mut().zip(rows) {
+                current.top=row.top;
+                current.bottom=row.bottom;
+            }
+        } else {
+            self.visible.clear();
+            self.visible.extend_from_slice(rows);
+        }
+    }
 }
 struct Runtime {
     tx: Sender<Cmd>,
@@ -86,6 +109,7 @@ enum Cmd {
     Adjacent(u32, Chapter, u32, bool),
     Close(u32),
     ResizeType(f32,f32),
+    PreviewType(f32,f32),
     Style(usize, bool, f32),
     Configure(usize, usize, [bool; 3], u8, usize, bool, f32, f32),
     Reading(reading::Options),
@@ -106,38 +130,155 @@ enum Cmd {
     Copy(Option<usize>, u32, SyncSender<String>),
     Error(u32, String),
 }
+// A stateless Runnable notifies the current foreground Activity. Neither the
+// VM nor the render worker holds a global reference to an Activity or View.
+static WATCH: OnceLock<(jni::JavaVM, jni::objects::GlobalRef)> = OnceLock::new();
+
+fn notify_reader() {
+    let Some((vm, callback)) = WATCH.get() else { return };
+    if let Ok(mut env) = vm.attach_current_thread_as_daemon() {
+        if env.call_method(callback.as_obj(), "run", "()V", &[]).is_err() {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+struct Batch<'a> {
+    state: &'a Mutex<Shared>,
+    notify: bool,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        // Finish every path including detach, failed loads and swap errors.
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).render.idle();
+        if self.notify { notify_reader(); }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn reader_worker_swaps_on_change_and_stays_idle_without_exposing_text() {
+    if std::env::var_os("EGL_PLATFORM").is_none() { return; }
+    let _lock=retained::EGL_TEST.lock().unwrap();
+    fn barrier() -> String {
+        // This command returns after all previously queued commands have
+        // been consumed. The second one ensures the last swap has finished.
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            send(Cmd::CopySelection(tx));
+            rx.recv_timeout(Duration::from_secs(40)).expect("reader worker stalled");
+        }
+        let state = runtime().shared.lock().unwrap();
+        assert_eq!(state.info["state"], "ready", "{}",state.render.report());
+        state.render.report()
+    }
+    fn frames(report: &str) -> usize {
+        report.split_once("Frames swapped=").unwrap().1.split_whitespace().next()
+            .unwrap().parse().unwrap()
+    }
+    let chapter = parse_chapter(include_bytes!("../tests/fixtures/proverbs-21.json"),
+        entry("Proverbs",21).unwrap()).unwrap();
+    send(Cmd::Attach(Window(0),412,780,1.,18.));
+    send(Cmd::Begin(101));
+    send(Cmd::Load(101,chapter,17,now_ms(),4.,20.));
+    let ready = barrier();
+    assert!(frames(&ready) > 0);
+    assert!(ready.contains("412x780"));
+    assert!(!ready.contains("Proverbs"));
+    assert!(!ready.contains("body_sha256"));
+    assert!(ready.contains("errors=0"));
+    for _ in 0..30 {
+        send(Cmd::Resize(412,780));
+        send(Cmd::Viewport(0.,false));
+        send(Cmd::Reading(reading::Options::default()));
+    }
+    assert_eq!(frames(&ready),frames(&barrier()));
+    send(Cmd::Scroll(156.));
+    let scrolled = barrier();
+    assert!(frames(&scrolled)>frames(&ready));
+    send(Cmd::PreviewType(21.,320.));
+    let preview=barrier();
+    assert!(preview.contains("text size commits=0"));
+    assert!(!preview.contains("Glyph mesh reuses=0 "));
+    send(Cmd::ResizeType(21.,320.));
+    let settled=barrier();
+    assert!(settled.contains("text size commits=1"));
+    thread::sleep(Duration::from_millis(450));
+    let idle=runtime().shared.lock().unwrap().render.report();
+    assert_eq!(frames(&settled), frames(&idle));
+    eprintln!("{idle}");
+    let (tx,rx)=mpsc::sync_channel(1);
+    send(Cmd::Detach(tx));
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(runtime().shared.lock().unwrap().render.report().contains("attached=false"));
+}
+
+impl Cmd {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Attach(..) | Self::Detach(..) => "surface",
+            Self::Load(..) | Self::Begin(..) | Self::Close(..) => "passage",
+            Self::Adjacent(..) => "adjacent",
+            Self::Commentary(..) | Self::EmbeddedNotes(..) => "commentary",
+            Self::Resize(..) | Self::Viewport(..) => "viewport",
+            Self::Reading(..) | Self::Configure(..) | Self::Style(..) | Self::ResizeType(..) => "style",
+            Self::PreviewType(..) => "pinch",
+            Self::Scroll(..) | Self::Seek(..) => "scroll",
+            Self::Error(..) => "load failure",
+            _ => "interaction",
+        }
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(||{let(tx,rx)=mpsc::channel();let shared=Arc::new(Mutex::new(Shared{info:json!({"state":"initializing","backend":"Rust EGL / OpenGL ES 3","presented_frame_measured":false}),..Default::default()}));let state=shared.clone();thread::Builder::new().name("rust-gpu-reader".into()).spawn(move||{
  let fonts_start=Instant::now();
+ state.lock().unwrap().render.phase("initializing fonts");
  let fonts=match Fonts::load(){
   Ok(f)=>f,
-  Err(e)=>{state.lock().unwrap().info=json!({"state":"error","error":e});return}
+  Err(e)=>{let mut st=state.lock().unwrap();st.render.fail("font setup failed");st.info=json!({"state":"error","error":e});drop(st);notify_reader();return}
  };
  let font_init_ms=fonts_start.elapsed().as_secs_f64()*1000.;
+ state.lock().unwrap().render.fonts(font_init_ms);
  let mut surface:Option<Surface>=None;let mut reader:Option<Reader>=None;let mut pending:Option<(Chapter,u32)>=None;
- let(mut w,mut h,mut density,mut size)=(0,0,1.,18.);let(mut face,mut trope)=(0,true);let(mut hebrew_font,mut english_font,mut columns,mut theme)=(0,1,[true;3],0);let mut epoch=0;let mut body_ms=0.;let mut first=false;let(mut inset_top,mut immersive)=(0.,false);
- let mut reading_options=reading::Options::default();let mut embedded_notes=true;
+ let(mut w,mut h,mut density,mut size)=(0,0,1.,18.);let(mut face,mut trope)=(0,true);let(mut hebrew_font,mut english_font,mut columns,mut theme)=(DEFAULT_HEBREW_FONT,1,[true;3],0);let mut epoch=0;let mut body_ms=0.;let mut first=false;let(mut inset_top,mut immersive)=(0.,false);
+ let mut options_dirty=false;let mut reading_options=reading::Options::default();let mut embedded_notes=true;
  let mut parse_ms=0.;let mut request_ms=0.;
+ let mut page=retained::Retained::default();
  while let Ok(first_cmd)=rx.recv(){let mut commands=vec![first_cmd];while let Ok(c)=rx.try_recv(){commands.push(c);if commands.len()>128{break}}
   let mut redraw=false;
+  let count=commands.len();
   let mut compact:Vec<Cmd>=Vec::new();
   for cmd in commands {match (&cmd,compact.last_mut()) {
     (Cmd::Configure(..),Some(last @ Cmd::Configure(..)))=>*last=cmd,
     (Cmd::ResizeType(..),Some(last @ Cmd::ResizeType(..)))=>*last=cmd,
+    (Cmd::PreviewType(..),Some(last @ Cmd::PreviewType(..)))=>*last=cmd,
+    (Cmd::ResizeType(..),Some(last @ Cmd::PreviewType(..)))=>*last=cmd,
     (Cmd::Scroll(d),Some(Cmd::Scroll(previous)))=>*previous+=d,
     (Cmd::Seek(..),Some(last @ Cmd::Seek(..)))=>*last=cmd,
     (Cmd::Selection(handle,..),Some(last @ Cmd::Selection(1..=2,..))) if matches!(handle,1..=2)=>*last=cmd,
     _=>compact.push(cmd),
   }}
-  for command in compact{match command{
+  let reason=compact.last().map(Cmd::reason).unwrap_or("other");
+  state.lock().unwrap().render.batch(count,compact.len(),reason);
+  let mut batch=Batch{state:&state,notify:false};
+  for command in compact{
+   if !matches!(&command, Cmd::Scroll(..)|Cmd::Seek(..)|Cmd::PreviewType(..)|Cmd::CopySelection(..)) {
+    page.invalidate();
+   }
+   if matches!(&command, Cmd::Attach(..)|Cmd::Detach(..)|Cmd::Begin(..)|Cmd::Load(..)|Cmd::Close(..)|Cmd::Configure(..)|Cmd::Style(..)|Cmd::ResizeType(..)) {
+    redraw |= page.settle();
+   }
+   match command{
    Cmd::Attach(window,width,height,d,px)=>{surface=None;w=width;h=height;density=d;size=px;
-    match Surface::new(window,w,h){Ok(s)=>{let mut st=state.lock().unwrap();st.info["renderer"]=json!(s.gpu.renderer);st.info["gl_version"]=json!(s.gpu.version);surface=Some(s);redraw=true},Err(e)=>{let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(e);}}
+    match Surface::new(window,w,h){Ok(s)=>{let mut st=state.lock().unwrap();st.render.attach(&s.gpu.renderer,&s.gpu.version,s.gpu.timer_supported());st.info["renderer"]=json!(s.gpu.renderer);st.info["gl_version"]=json!(s.gpu.version);surface=Some(s);redraw=true},Err(e)=>{let mut st=state.lock().unwrap();st.render.detach();st.render.fail("EGL or GPU setup failed");batch.notify=true;st.info["state"]=json!("error");st.info["error"]=json!(e);}}
     if let Some(r)=reader.as_mut(){let c=Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme};if let Err(e)=r.reflow(c,&fonts){state.lock().unwrap().info["error"]=json!(e)}}
    },
-   Cmd::Detach(ack)=>{surface=None;let _=ack.send(());},
-   Cmd::Begin(id)=>{epoch=id;reader=None;pending=None;first=false;body_ms=0.;let mut st=state.lock().unwrap();let renderer=st.info["renderer"].clone();let version=st.info["gl_version"].clone();st.info=json!({"state":"requesting","generation":id,"renderer":renderer,"gl_version":version,"font_init_ms":font_init_ms,"presented_frame_measured":false});st.copy=Default::default();st.visible.clear();redraw=true},
-   Cmd::Load(id,chapter,verse,body,parse,request)=>{if id==epoch{body_ms=body;parse_ms=parse;request_ms=request;let mut st=state.lock().unwrap();st.info["timing_origin"]=json!(if chapter.entry.file.is_empty(){"verified library packet"}else{"HTTP chapter body"});st.info["body_sha256"]=json!(chapter.body_sha256);st.info["book"]=json!(chapter.entry.book);st.info["chapter"]=json!(chapter.entry.chapter);st.info["edition"]=json!(chapter.entry.edition);st.info["verses"]=json!(chapter.verses.len());st.info["state"]=json!("planning");pending=Some((chapter,verse));first=false;redraw=true;}},
+   Cmd::Detach(ack)=>{surface=None;state.lock().unwrap().render.detach();let _=ack.send(());},
+   Cmd::Begin(id)=>{epoch=id;reader=None;pending=None;first=false;body_ms=0.;let mut st=state.lock().unwrap();let renderer=st.info["renderer"].clone();let version=st.info["gl_version"].clone();st.info=json!({"state":"requesting","generation":id,"renderer":renderer,"gl_version":version,"font_init_ms":font_init_ms,"presented_frame_measured":false});st.render.phase("requesting");st.visible.clear();redraw=true},
+   Cmd::Load(id,chapter,verse,body,parse,request)=>{if id==epoch{body_ms=body;parse_ms=parse;request_ms=request;let mut st=state.lock().unwrap();st.info["timing_origin"]=json!(if chapter.entry.file.is_empty(){"verified library packet"}else{"HTTP chapter body"});st.info["body_sha256"]=json!(chapter.body_sha256);st.info["book"]=json!(chapter.entry.book);st.info["chapter"]=json!(chapter.entry.chapter);st.info["edition"]=json!(chapter.entry.edition);st.info["verses"]=json!(chapter.verses.len());st.render.loading(request_ms,parse_ms);st.info["state"]=json!("planning");pending=Some((chapter,verse));first=false;redraw=true;}},
    Cmd::Adjacent(generation,chapter,section,prepend)=>{
     if generation==epoch {
      if let Some(r)=reader.as_mut() {
@@ -153,9 +294,13 @@ fn runtime() -> &'static Runtime {
     if let Some(s)=surface.as_mut(){s.gpu.clear_atlas();}
     let mut st=state.lock().unwrap();
     st.info=json!({"state":"closed","generation":generation});
-    st.copy=Default::default();st.visible.clear();redraw=true;
+    st.render.phase("closed");st.visible.clear();redraw=true;
+   },
+   Cmd::PreviewType(px,anchor)=>{
+    if reader.is_some(){page.preview(px,anchor);redraw=true;}
    },
    Cmd::ResizeType(px,anchor)=>{
+    state.lock().unwrap().render.type_commit();
     size=px.clamp(8.,180.);
     if let Some(r)=reader.as_mut(){
      let mut layout=r.layout;layout.size=size;
@@ -164,11 +309,11 @@ fn runtime() -> &'static Runtime {
     }
    },
    Cmd::Style(f,t,px)=>{face=f.min(1);trope=t;size=px.clamp(8.,180.);if let Some(s)=surface.as_mut(){s.gpu.clear_atlas()}if let Some(r)=reader.as_mut(){if let Err(e)=r.reflow(Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme},&fonts){state.lock().unwrap().info["error"]=json!(e)}}redraw=true},
-   Cmd::Resize(width,height)=>{let width_changed=w!=width;w=width;h=height;if let Some(r)=reader.as_mut(){if width_changed {let mut c=r.layout;c.width=w as f32;c.height=h as f32;let _=r.reflow(c,&fonts);}else{r.layout.height=h as f32;}}redraw=true},
-   Cmd::Viewport(top,hidden)=>{inset_top=top;immersive=hidden;if let Some(r)=reader.as_mut(){r.viewport(top,hidden);}redraw=true},
+   Cmd::Resize(width,height)=>{if w==width && h==height {continue}let width_changed=w!=width;w=width;h=height;if let Some(r)=reader.as_mut(){if width_changed {let mut c=r.layout;c.width=w as f32;c.height=h as f32;let _=r.reflow(c,&fonts);}else{r.layout.height=h as f32;}}redraw=true},
+   Cmd::Viewport(top,hidden)=>{if inset_top==top && immersive==hidden {continue}inset_top=top;immersive=hidden;if let Some(r)=reader.as_mut(){r.viewport(top,hidden);}redraw=true},
    Cmd::Commentary(id,bytes)=>{if id==epoch {if let Some(r)=reader.as_mut(){match library::commentary(&r.chapter,&bytes){Ok(v)=>{let _=r.set_commentary(v,&fonts);redraw=true;},Err(e)=>{state.lock().unwrap().info["commentary_error"]=json!(e);}}}}},
-   Cmd::EmbeddedNotes(show)=>{embedded_notes=show;if let Some(r)=reader.as_mut(){let _=r.embedded_notes(show,&fonts);redraw=true;}},
-   Cmd::Reading(options)=>{reading_options=options;if let Some(r)=reader.as_mut(){r.reading_options=Some(reading_options.clone());redraw=true;}},
+   Cmd::EmbeddedNotes(show)=>{if show==embedded_notes{continue}embedded_notes=show;if let Some(r)=reader.as_mut(){let _=r.embedded_notes(show,&fonts);redraw=true;}},
+   Cmd::Reading(options)=>{if options==reading_options{continue}options_dirty=true;reading_options=options;if let Some(r)=reader.as_mut(){r.reading_options=Some(reading_options.clone());redraw=true;}},
    Cmd::Magnify(f,x,y)=>{if let Some(r)=reader.as_mut(){if f==0.{r.magnification.reset()}else{r.magnify(f,x,y);}redraw=true}},
    Cmd::Pan(x,y)=>{if let Some(r)=reader.as_mut(){r.pan(x,y);redraw=true}},
    Cmd::TapAt(x,y)=>{if let Some(r)=reader.as_mut(){
@@ -177,18 +322,21 @@ fn runtime() -> &'static Runtime {
    }},
    Cmd::DismissFootnote=>{if let Some(r)=reader.as_mut(){redraw|=r.dismiss_footnote();}},
    Cmd::Configure(hf,ef,cols,th,f,t,px,anchor)=>{
-    hebrew_font=if hf==6{6}else if hf==4{4}else{0};
+    hebrew_font=match hf { 0 | 4 => hf, _ => DEFAULT_HEBREW_FONT };
     english_font=if ef==5{5}else{1};
     columns=cols;theme=th.min(2);face=f.min(1);trope=t;size=px.clamp(8.,180.);
     if let Some(r)=reader.as_mut(){
-     if let Err(e)=r.reflow_at(Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme},&fonts,anchor){
+     let layout=Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme};
+     if !options_dirty && r.layout==layout {continue}
+     options_dirty=false;
+     if let Err(e)=r.reflow_at(layout,&fonts,anchor){
       state.lock().unwrap().info["error"]=json!(e);
      }
     }
     redraw=true
    },
-   Cmd::Scroll(dy)=>{if let Some(r)=reader.as_mut(){r.move_scroll(dy);redraw=true}},
-   Cmd::Seek(at)=>{if let Some(r)=reader.as_mut(){r.seek_scroll(at);redraw=true}},
+   Cmd::Scroll(dy)=>{if let Some(r)=reader.as_mut(){let before=r.scroll;r.move_scroll(dy);redraw|=before!=r.scroll}},
+   Cmd::Seek(at)=>{if let Some(r)=reader.as_mut(){let before=r.scroll;r.seek_scroll(at);redraw|=before!=r.scroll}},
    Cmd::Selection(handle,x,y)=>{if let Some(r)=reader.as_mut(){
     match handle {
      0=>{r.select_verse_at(x,y);},
@@ -201,18 +349,43 @@ fn runtime() -> &'static Runtime {
    Cmd::Tap(y)=>{if let Some(r)=reader.as_mut(){r.tap(y);redraw=true}},
    Cmd::Select(index)=>{if let Some(r)=reader.as_mut(){if index<r.chapter.verses.len(){r.selected=index;redraw=true}}},
    Cmd::Copy(index,track,reply)=>{let value=if let Some(r)=reader.as_mut(){if let Some(i)=index{if i<r.chapter.verses.len(){r.selected=i;redraw=true}}r.copy(track)}else{String::new()};let _=reply.send(value);},
-   Cmd::Error(id,error)=>{if id==epoch{reader=None;pending=None;let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(error);st.copy=Default::default();st.visible.clear();redraw=true}}
+   Cmd::Error(id,error)=>{if id==epoch{reader=None;pending=None;let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(error);st.render.fail("passage unavailable");st.visible.clear();redraw=true}}
   }}
+  batch.notify|=redraw;
   if !redraw||surface.is_none()||w<1||h<1{continue}
   let plan_start=Instant::now();
-  if let Some((chapter,verse))=pending.take(){match Reader::new_reading(chapter,verse,Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme},reading_options.clone(),&fonts){Ok(mut r)=>{r.inset_top=inset_top;r.immersive=immersive;r.layout.columns=columns;let _=r.embedded_notes(embedded_notes,&fonts);reader=Some(r)},Err(e)=>{let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(e);}}}
-  let scene=match reader.as_mut().map(|r|r.scene(&fonts)).transpose(){Ok(s)=>s.unwrap_or_default(),Err(e)=>{let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(e);continue}};
+  if let Some((chapter,verse))=pending.take(){options_dirty=false;match Reader::new_reading(chapter,verse,Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme},reading_options.clone(),&fonts){Ok(mut r)=>{r.inset_top=inset_top;r.immersive=immersive;r.layout.columns=columns;let _=r.embedded_notes(embedded_notes,&fonts);reader=Some(r)},Err(e)=>{let mut st=state.lock().unwrap();st.render.fail("layout failed");st.info["state"]=json!("error");st.info["error"]=json!(e);}}}
+  let scene=match reader.as_mut().map(|r|page.frame(r,&fonts)).transpose(){Ok(s)=>s.unwrap_or_else(||retained::Frame::Normal(Scene::default())),Err(e)=>{page.invalidate();let mut st=state.lock().unwrap();st.render.fail("scene failed");st.info["state"]=json!("error");st.info["error"]=json!(e);continue}};
   let plan_ms=plan_start.elapsed().as_secs_f64()*1000.;let draw_start=Instant::now();let s=surface.as_mut().unwrap();
-  match s.gpu.draw(&scene,&fonts,w,h){Ok(vertices)=>{
+  let mut reuse=false;
+  let mut upload_mesh=false;
+  let result=match &scene{
+   retained::Frame::Normal(scene)=>s.gpu.draw(scene,&fonts,w,h),
+   retained::Frame::Body{upload,motion}=>{
+    match s.gpu.draw_page(upload.as_ref(),&fonts,w,h,*motion){
+     Err(e) if e.starts_with("GPU atlas capacity reached")=>{
+      // On small devices a complete band may not fit. Retry just the screen.
+      page.invalidate();
+      reader.as_mut().ok_or(e).and_then(|r|r.scene(&fonts)).and_then(|v|s.gpu.draw(&v,&fonts,w,h))
+     }
+     result=>{reuse=upload.is_none();upload_mesh=!reuse;result}
+    }
+   }
+  };
+  match result{Ok(vertices)=>{
    let submit_ms=now_ms();let cpu_draw_ms=draw_start.elapsed().as_secs_f64()*1000.;
-   if let Err(e)=s.egl.swap(){let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(e);continue}
-   let swap_ms=now_ms();let mut st=state.lock().unwrap();
+   if let Err(e)=s.egl.swap(){page.invalidate();let mut st=state.lock().unwrap();st.render.fail("swap failed");st.info["state"]=json!("error");st.info["error"]=json!(e);continue}
+   let swap_ms=now_ms();
+   let sample=render_log::Frame {
+       width:w,height:h,plan_ms,draw_ms:cpu_draw_ms,swap_ms:(swap_ms-submit_ms).max(0.),
+       gpu_ns:s.gpu.take_gpu_ns(),vertices,entries:s.gpu.atlas.entries.len(),
+       uploaded:s.gpu.upload_bytes(),resets:s.gpu.atlas_resets()
+   };
+   let mut st=state.lock().unwrap();
+   st.render.frame(sample);
+   st.render.mesh(reuse,upload_mesh);
    if let Some(r)=reader.as_ref(){
+    st.render.phase(if r.visible_errors()>0{"partial"}else{"ready"});
     st.info["reading_options"]=json!(r.reading_options);st.info["magnification"]=json!(r.magnification.scale);if let Some(d)=&r.document {st.info["chapter_widths"]=json!(d.widths);st.info["shared_baseline"]=json!(d.baseline);}
     st.info["scroll"]=json!(r.scroll);st.info["window"]=json!(r.window_status());st.info["layout_notices"]=json!(r.visible_notices());
     st.info["scroll_progress"]=json!(r.scroll_progress());
@@ -221,9 +394,9 @@ fn runtime() -> &'static Runtime {
     st.info["footnote"]=json!(r.footnote().map(|n|(&n.number,&n.text)));
     st.info["state"]=json!(if r.visible_errors()>0{"partial"}else{"ready"});st.info["selected"]=json!(r.current_reference());st.info["english_edition"]=json!(r.chapter.verses[r.selected].english_edition);st.info.as_object_mut().unwrap().remove("error");st.info["visible"]=json!(r.visible.iter().map(|v|&v.reference).collect::<Vec<_>>());st.info["unpaired_visible"]=json!(r.visible_errors());st.info["mode"]=json!(if trope{if face==0{"trope-sans"}else{"trope-serif"}}else{"regular"});st.info["parse_ms"]=json!(parse_ms);st.info["plan_ms"]=json!(plan_ms);st.info["atlas_and_draw_cpu_ms"]=json!(cpu_draw_ms);st.info["glyph_vertices"]=json!(vertices);st.info["atlas_entries"]=json!(s.gpu.atlas.entries.len());st.info["font_digests"]=json!(fonts.0.iter().map(|f|(&f.id,&f.hash)).collect::<HashMap<_,_>>());st.info["request_to_body_ms"]=json!(request_ms);
     if !first&&body_ms>0.&&r.selected_fully_visible(){st.info["first_plan_ms"]=json!(plan_ms);st.info["first_atlas_and_draw_cpu_ms"]=json!(cpu_draw_ms);st.info["first_gl_submit_after_body_ms"]=json!(submit_ms-body_ms);st.info["first_swap_return_after_body_ms"]=json!(swap_ms-body_ms);first=true;}
-    st.copy=[r.copy(0),r.copy(1),r.copy(2)];st.visible=r.visible.clone();
+    st.publish_visible(&r.visible,reuse);
    }
-  },Err(e)=>{let mut st=state.lock().unwrap();st.info["state"]=json!("error");st.info["error"]=json!(e);}}
+  },Err(e)=>{page.invalidate();let mut st=state.lock().unwrap();st.render.fail("draw failed");st.info["state"]=json!("error");st.info["error"]=json!(e);}}
  }
  }).expect("render thread");Runtime{tx,shared}})
 }
@@ -232,7 +405,10 @@ fn send(cmd: Cmd) {
     if r.tx.send(cmd).is_err() {
         let mut s = r.shared.lock().unwrap();
         s.info["state"] = json!("error");
-        s.info["error"] = json!("Rust render worker stopped")
+        s.info["error"] = json!("Rust render worker stopped");
+        s.render.fail("worker stopped");
+        drop(s);
+        notify_reader();
     }
 }
 fn string(env: &JNIEnv, text: String) -> jstring {
@@ -276,6 +452,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeBegin(
 ) {
     send(Cmd::Begin(id as u32))
 }
+#[cfg(target_os="android")]
 #[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeAttach(
     env: JNIEnv,
@@ -414,6 +591,14 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeClose(
     send(Cmd::Close(generation as u32));
 }
 #[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePreviewType(
+    _: JNIEnv, _: JClass, size: jfloat, anchor: jfloat,
+) {
+    if size.is_finite() && anchor.is_finite() {
+        send(Cmd::PreviewType(size,anchor));
+    }
+}
+#[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeResizeType(
     _: JNIEnv, _: JClass, size: jfloat, anchor: jfloat,
 ) {
@@ -518,6 +703,26 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeCopyAt(
     )
 }
 #[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeWatch(
+    env: JNIEnv, _: JClass, callback: JObject,
+) {
+    if let (Ok(vm), Ok(reference)) = (env.get_java_vm(), env.new_global_ref(callback)) {
+        let _ = WATCH.set((vm,reference));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeRenderLog(
+    env: JNIEnv, _: JClass,
+) -> jstring {
+    let text = match RUNTIME.get() {
+        Some(r) => r.shared.lock().unwrap_or_else(|p| p.into_inner()).render.report(),
+        None => "GPU / native reader\n  Worker not started\n".to_owned(),
+    };
+    string(&env, text)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeStats(
     env: JNIEnv,
     _: JClass,
@@ -599,7 +804,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePreview(
         let layout = Layout {
             width: width.clamp(40, 1440) as f32, height: 540., size: density.clamp(1., 3.) * 15.,
             density: density.clamp(1., 3.), face: usize::from(latin == 1), trope: trope != 0,
-            hebrew_font: if hebrew == 1 { 4 } else { 0 },
+            hebrew_font: if hebrew == 1 { 0 } else { DEFAULT_HEBREW_FONT },
             english_font: if english == 1 { 5 } else { 1 },
             columns: std::array::from_fn(|i| mask & (1 << i) != 0), theme: 0,
         };

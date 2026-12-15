@@ -1,0 +1,23 @@
+[package]
+name = "reader-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+reader-kem = { path = "../reader-kem" }
+anyhow = "1"
+control-proto = { path = "../control-proto" }
+wg-link = { path = "../wg-link" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+safelog = "0.10.2"
+hex = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","time","net","io-util"] }
+arti-client = { version = "=0.49.0", default-features = false, features = ["tokio","rustls","onion-service-client","vanguards","keymgr","experimental-api"] }
+rustls = { version = "0.23", default-features = false, features = ["ring","tls12","std"] }
+tor-hscrypto = "=0.49.0"
+
+tor-llcrypto = "=0.49.0"

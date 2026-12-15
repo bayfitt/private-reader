@@ -13,8 +13,9 @@ import java.util.Comparator;
 final class TextCache {
     static final int DEFAULT_MIB = 256;
     static final int MAX_MIB = 16384;
-    private static final int MAX_RECORD = 24_000_000;
+    static final int MAX_RECORD = 24_000_000;
     private final File directory;
+    private final Codec codec;
     private long limit;
     private long revision;
 
@@ -26,8 +27,18 @@ final class TextCache {
         void check(byte[] data) throws Exception;
     }
 
+    interface Codec {
+        byte[] encode(byte[] data) throws Exception;
+        byte[] decode(byte[] record) throws Exception;
+    }
+
     TextCache(File directory, int mib) {
+        this(directory, mib, null);
+    }
+
+    TextCache(File directory, int mib, Codec codec) {
         this.directory = directory;
+        this.codec = codec;
         setLimit(mib);
     }
 
@@ -111,7 +122,18 @@ final class TextCache {
         long length = file.length();
         if (limit == 0 || length <= 0 || length > MAX_RECORD || length > limit) return null;
         try {
-            byte[] data = Files.readAllBytes(file.toPath());
+            byte[] stored = Files.readAllBytes(file.toPath());
+            byte[] data;
+            try {
+                data = codec == null ? stored : codec.decode(stored);
+            } catch (Exception invalidRecord) {
+                file.delete();
+                return null;
+            }
+            if (data == null || data.length == 0 || data.length > MAX_RECORD) {
+                file.delete();
+                return null;
+            }
             file.setLastModified(System.currentTimeMillis());
             return data;
         } catch (IOException error) {
@@ -121,11 +143,20 @@ final class TextCache {
 
     private void write(File file, byte[] data) {
         if (data.length == 0 || data.length > limit || data.length > MAX_RECORD) return;
+        byte[] stored = data;
+        if (codec != null) {
+            try {
+                stored = codec.encode(data);
+            } catch (Exception unavailable) {
+                return;
+            }
+        }
+        if (stored == null || stored.length == 0 || stored.length > limit || stored.length > MAX_RECORD) return;
         if (!directory.isDirectory() && !directory.mkdirs()) return;
         File temp = null;
         try {
             temp = File.createTempFile("text-", ".part", directory);
-            Files.write(temp.toPath(), data);
+            Files.write(temp.toPath(), stored);
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             prune();
         } catch (IOException ignored) {

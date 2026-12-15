@@ -4,11 +4,37 @@ import java.net.HttpURLConnection;
 
 /** Generation and origin travel together. A late open/response cannot own a newer request. */
 public final class RequestScope {
+    static final class Progress {
+        final String unit;
+        final int done,total;
+        final long bytes, expected, network;
+        Progress(String unit,int done,int total,long bytes){
+            this(unit,done,total,bytes,-1,-1);
+        }
+        Progress(String unit,int done,int total,long bytes,long expected,long network){
+            this.unit=unit;this.done=done;this.total=total;this.bytes=bytes;
+            this.expected=expected;this.network=network;
+        }
+        int percent(long received,long length){
+            if(expected>0)return ProgressUnits.percent(bytes+received,expected);
+            if(length>0&&total<=1)return ProgressUnits.percent(received,length);
+            return ProgressUnits.percent(done,total);
+        }
+    }
     public final class Ticket implements OwnerFetch.Control {
         public final int generation;
         public final ServerOrigin origin;
+        final long startedNanos=System.nanoTime();
         private volatile boolean canceled;
-        private HttpURLConnection connection;
+        private volatile HttpURLConnection connection;
+        volatile Progress progress=new Progress("requests",0,1,0);
+        public void measured(String unit,int done,int total,long bytes){
+            if(!canceled)progress=new Progress(unit,done,total,bytes);
+        }
+        public void measured(String unit,int done,int total,long bytes,long expected,long network){
+            if(!canceled)progress=new Progress(unit,done,total,bytes,expected,network);
+        }
+        boolean owns(HttpURLConnection request){return !canceled&&request!=null&&connection==request;}
         private Ticket(int generation,ServerOrigin origin){this.generation=generation;this.origin=origin;}
         public boolean canceled(){return canceled;}
         public void opened(HttpURLConnection c){synchronized(RequestScope.this){if(canceled||current!=this)c.disconnect();else connection=c;}}

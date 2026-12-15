@@ -8,12 +8,18 @@ final class LibraryRepository {
  interface Assets {byte[] read(String key)throws Exception;}
  final Assets assets;final JSONObject pins;private final TextCache cache;
  volatile Map<String,JSONObject> works=Collections.emptyMap();
- private final HashMap<String,JSONObject> legacyWorks=new HashMap<>();
+ private final LinkedHashMap<String,JSONObject> legacyWorks=new LinkedHashMap<>();
  private final PublicLibrary publicLibrary;
+ final TextSizes sizes;
+ // Only keep small, verified link replies for this catalog. Never retain failures
+ // or mix hubs, and recheck the signed-in app's link pins on every use.
+ private final LinkedHashMap<String,byte[]> recentLinks=new LinkedHashMap<>(32,.75f,true);
+ private JSONObject linksCatalog;
  LibraryRepository(TextCache cache)throws Exception{this(null,cache);}
  LibraryRepository(Assets assets)throws Exception{this(assets,null);}
- LibraryRepository(Assets assets,TextCache cache)throws Exception{
-  this.assets=assets;this.cache=cache;publicLibrary=new PublicLibrary(cache);pins=checked(LibraryBridge.pins());
+ LibraryRepository(Assets assets,TextCache cache)throws Exception{this(assets,cache,new TextSizes(null));}
+ LibraryRepository(Assets assets,TextCache cache,TextSizes sizes)throws Exception{
+  this.assets=assets;this.cache=cache;this.sizes=sizes;publicLibrary=new PublicLibrary(cache,sizes);pins=checked(LibraryBridge.pins());
   JSONArray source=pins.getJSONArray("works");
   for(int i=0;i<source.length();i++){
    JSONObject work=source.getJSONObject(i);
@@ -22,12 +28,15 @@ final class LibraryRepository {
   useCatalog(null);
  }
  void useCatalog(JSONObject data)throws JSONException{
+  synchronized(recentLinks){
+   if(linksCatalog!=data){recentLinks.clear();linksCatalog=data;}
+  }
   JSONArray chosen=data==null?null:data.optJSONArray("publicWorks");
   if(chosen==null){
    works=assets==null?Collections.emptyMap():Collections.unmodifiableMap(legacyWorks);
    return;
   }
-  Map<String,JSONObject> next=new HashMap<>();
+  Map<String,JSONObject> next=new LinkedHashMap<>();
   for(int i=0;i<chosen.length();i++){
    JSONObject work=chosen.getJSONObject(i);
    next.put(work.getString("title"),work);
@@ -48,9 +57,10 @@ final class LibraryRepository {
   return checked(LibraryBridge.catalog(bytes));
  }
  boolean hasLegacyWork(String title){return legacyWorks.containsKey(title);}
+ long sectionBytes(JSONObject meta,int index){return sizes.sectionBytes(meta,index);}
  JSONObject metadata(String title)throws Exception{JSONObject work=legacyWorks.get(title);if(work==null)throw new IOException("Work is outside this server's verified catalog");return checked(LibraryBridge.metadata(assets.read(work.optString("default_edition_key",work.getString("key")))));}
  JSONObject publicMetadata(ServerOrigin origin,JSONObject work,OwnerFetch.Control control)throws Exception{
-  return publicLibrary.metadata(origin,work,control).put("origin",origin.address);
+  return publicLibrary.metadata(origin,work,control).put("origin",origin.cacheKey());
  }
  JSONObject metadata(ServerOrigin origin,String title,OwnerFetch.Control control)throws Exception{
   if(assets!=null)return metadata(title);
@@ -59,7 +69,25 @@ final class LibraryRepository {
   return publicMetadata(origin,work,control);
  }
  JSONObject edition(String title,int index)throws Exception {JSONObject w=legacyWorks.get(title);JSONObject e=w.getJSONArray("editions").getJSONObject(index);return checked(LibraryBridge.metadata(assets.read(e.getString("key"))));}
- JSONObject links(ServerOrigin origin,String ref,OwnerFetch.Control control)throws Exception{return checked(LibraryBridge.links(ref,OwnerFetch.related(origin,ref,control)));}
+ JSONObject links(ServerOrigin origin,String ref,OwnerFetch.Control control)throws Exception{
+  if(control.canceled())throw new IOException("Commentary canceled");
+  String key=origin.cacheKey()+"\n"+ref;
+  byte[] body;
+  JSONObject catalog;
+  synchronized(recentLinks){catalog=linksCatalog;body=recentLinks.get(key);}
+  boolean fresh=body==null;
+  if(fresh)body=OwnerFetch.related(origin,ref,control);
+  JSONObject verified=checked(LibraryBridge.links(ref,body));
+  if(control.canceled())throw new IOException("Commentary canceled");
+  if(fresh&&body.length<=32768)synchronized(recentLinks){
+   if(catalog==linksCatalog){
+    recentLinks.put(key,body);
+    if(recentLinks.size()>32)recentLinks.remove(recentLinks.keySet().iterator().next());
+   }
+  }
+  control.measured("link indexes",1,1,body.length);
+  return verified;
+ }
  byte[] fetch(ServerOrigin origin,JSONObject metadata,int section,OwnerFetch.Control control)throws Exception{
   if(metadata.optBoolean("public"))return fetchPublic(origin,metadata,section,"","",control);
   return fetchSelected(origin,metadata,section,false,control);
@@ -99,7 +127,7 @@ final class LibraryRepository {
  }
  private byte[] fetchPublic(ServerOrigin origin,JSONObject metadata,int section,String hebrew,String english,
                             OwnerFetch.Control control)throws Exception{
-  if(!origin.address.equals(metadata.getString("origin")))throw new IOException("Public metadata belongs to another server");
+  if(!origin.cacheKey().equals(metadata.getString("origin")))throw new IOException("Public metadata belongs to another server");
   return publicLibrary.passage(origin,metadata,section,hebrew,english,control);
  }
 

@@ -1,0 +1,60 @@
+# Private Reader 0.7.9 verification
+
+These are observations from the December 15, 2026 release checks. All invitations used for enrollment, replay, revocation and fault injection belonged to a disposable site. State volumes, keys, raw traces, user names, library snapshots and site configuration are excluded. Use your own test site. See [build instructions](build.md), [operator notes](operator.md) and [guest reproduction](../reader-control-hardening/README.md).
+
+## Android artifacts
+
+| Check | Result |
+| --- | --- |
+| Shared APK | Version 0.7.9 (42), arm64-v8a, minimum API 26, 35,350,649 bytes |
+| APK SHA-256 | `f0fd966119a14996ab1829d45a9948e072c0a41a5ef87069d3f848033739f6ad` |
+| Android signing certificate SHA-256 | `bffb1accd0904855bce91d7ae524a9756a413b87e22365e101b5bfe7ecc51ec4`, matches 0.7.8 |
+| Package checks | v2 and v3 signature verification and 16 KiB native library alignment passed. Inspected contents for credentials, a bundled pass, onion addresses and legacy transport markers. |
+| Runtime coverage | Android 15 (API 35) x86-64 emulator on KVM, hardware graphics, separate test-site pins. The signed ARM64 package was built and inspected. This run did not install it on a physical phone. |
+
+The APK carries public trust anchors. Installing the app alone does not grant a library account. Verify the release files with `sha256sum -c SHA256SUMS` and the signing certificate with `apksigner verify --verbose --print-certs Private-Reader.apk`. A digest published beside an APK checks download integrity. For signer continuity, compare the certificate against a trusted previous installation.
+
+## End-to-end observations
+
+| Exercise | Observed result |
+| --- | --- |
+| First launch | Pasted a single signed invitation. The emulator enrolled through restricted Tor, showed the serial under Access, dismissed first-run setup, opened a live catalog of 6,620 works and read Genesis 1. |
+| Second installation | Reused the same test APK and spent code in a fresh Android profile. Registration was refused. The first profile subsequently read Genesis 11. |
+| Broker unavailability | Paused the broker, stopped and reopened the app, then opened previously unread Genesis 9 over cached WireGuard credentials. The separate content hub stayed up. |
+| Client-side symmetric NAT | Observed distinct mapped source ports toward two destinations. Direct UDP worked with the reachable hub. This case does not cover two simultaneous restrictive NATs. |
+| UDP blocked | The emulator read Genesis 8 over the restricted Tor fallback with ten dropped UDP packets. The exercise took about 45 seconds including restart and navigation. After UDP returned, reopening Genesis 7 used the direct path. |
+| Idle reader | One 92-second interval with no peer UDP, STUN or growth in sampled app CPU ticks. This is a single sample. |
+| Live administration | While one test device kept reading, issued or revoked separate passes on the running site. A native client completed 22 of 22 verified passage requests during the revocation and broker failure exercise. |
+| Forced broker failure | Terminated the disposable Firecracker broker. Only the guest process needed replacement. A signed response returned in about 25 seconds. Verified persistence and continued reading with an existing lease. |
+
+A separate native client took about 74 seconds from first use of a newly issued pass to initial connectivity. A forced-UDP-loss trial reached Tor fallback in about 22 seconds. Discovery publication, Tor conditions, NAT and radio changes make these timings variable. An operator must wait for hub confirmation on revocation. Cached credentials cannot help if the content hub is down, and a valid Tor circuit is needed to recover through the relay.
+
+## Host tests
+
+| Suite | Observations |
+| --- | --- |
+| Rust Reader | 111 passed, including seven optional tests with external packet fixtures |
+| Android shell | 11 JVM suites passed with [the host runner](../tests/host-java.sh) |
+| Native Android transport / Reader client | 22 / 19 passed |
+| Operator / hub | 20 / 21 passed |
+| Guest | 12 library and 25 executable tests passed, one ignored |
+| Emulator harness / network lab | 28 / 10 passed |
+| Snapshot / vowel policy / byte sizes | 3 / 3 / 3 passed, one additional vowel test ignored |
+| Transliteration / mirrored marks | 21 / 1 passed |
+
+Use the locked Cargo manifests and [build guide](build.md). Suite counts describe the tested revisions and fixture choices. Private library tests cannot run from the public data alone.
+
+## Pinned guests and upstream patches
+
+The [Asterinas patch series](../reader-control-hardening/README.md) applied in order to commit `44ea402b8c98b9845f7ff6250aed00d5ab7a3565`. Compared the patched files against the integrated source tree. The release run used an existing pinned kernel and packer with the rebuilt broker. Repeated Snix export and PuzzleFS packaging with the [public candidate runner](../headscale_mini/tests/asterinas/candidate.sh) produced a byte-identical root image. The runner rejected a deliberately wrong kernel digest.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Asterinas ELF | `9baa368b9d545b5c83c323993060d5c4aaf88e4e78f7a4121f6d2d0c00ecb4c1` |
+| PuzzleFS packer | `5e8fdf4a1d5c2a5cc764612f2f3f16cbef67edfdd30f03c81776777bb9eaa7b5` |
+| Root image | `0dd2210754aefbfc0ba269d0b77ca469974245ba57917b9498ee657aa6fa5a99` |
+| Manifest passed as `puzzlefs_sha256` | `2f365f3e7dace4013a3720d79ef2b017da0874ce6bdf81a2b2f33c781829b5db` |
+
+Seven offline Firecracker boots exercised the pinned root, replacement and manifest tampering, seccomp enforcement and state recovery. Snapshot preservation and the ext2 filesystem check passed. Two further offline Arti boots retained the restricted service identity and reopened the redb cache.
+
+The [Hermit and Uhyve flake](../flake.nix) and [broker flake](../headscale_mini/flake.nix) were parsed and their descriptions evaluated with iets. No fresh full flake or kernel rebuild is claimed. Six bounded PuzzleFS Kani checks passed in an earlier run. They were not repeated during this release. These results apply to this integrated stack. Any patches rebased onto upstream main need their own build and test results.

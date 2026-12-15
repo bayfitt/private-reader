@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e7">
+    <meta name="color-scheme" content="light">
+    <title>Private Reader · Invitations</title>
+    <link rel="stylesheet" href="./app.css">
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Private Reader workspace">
+        <a class="brand" href="./" aria-label="Private Reader operator home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M24 12.5c-5-3.2-10.1-3.9-15.3-2.1v22.8c5.6-1.7 10.7-.9 15.3 2.3 4.6-3.2 9.7-4 15.3-2.3V10.4c-5.2-1.8-10.3-1.1-15.3 2.1Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M24 12.8v22.4M13 16.1c2.9-.3 5.4.3 7.6 1.7M35 16.1c-2.9-.3-5.4.3-7.6 1.7M13 21.5c2.9-.3 5.4.3 7.6 1.7M35 21.5c-2.9-.3-5.4.3-7.6 1.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-name">Private Reader</span>
+            <span class="brand-caption">A private reading room</span>
+          </span>
+        </a>
+
+        <div class="sidebar-rule" aria-hidden="true"></div>
+
+        <nav class="side-nav" aria-label="Operator sections">
+          <a class="side-nav-link" href="#invites" aria-current="page">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 4.75h14A1.25 1.25 0 0 1 20.25 6v12A1.25 1.25 0 0 1 19 19.25H5A1.25 1.25 0 0 1 3.75 18V6A1.25 1.25 0 0 1 5 4.75Z" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M8 8h8M8 12h8M8 16h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span>Invitations</span>
+            <span class="nav-count" id="nav-count">—</span>
+          </a>
+        </nav>
+
+        <div class="sidebar-note">
+          <span class="note-rule" aria-hidden="true"></span>
+          <p class="note-kicker">A considered welcome</p>
+          <p class="note-copy">One signed pass for one reader. You stay in control of every invitation.</p>
+        </div>
+
+        <div class="sidebar-bottom">
+          <div class="connection-mark" aria-hidden="true"><span></span></div>
+          <div>
+            <p class="connection-title">Private tailnet</p>
+            <p class="connection-copy">Operator access only</p>
+          </div>
+        </div>
+      </aside>
+
+      <div class="main-column">
+        <header class="topbar">
+          <p class="topbar-label">FIELD OFFICE <span aria-hidden="true">/</span> READER ACCESS</p>
+          <div class="topbar-status" aria-label="Console status">
+            <span class="mode-pill" id="mode-pill">Connecting</span>
+            <span class="health-indicator" id="health-indicator" data-state="checking">
+              <span class="health-dot" aria-hidden="true"></span>
+              <span id="health-text">Checking console</span>
+            </span>
+          </div>
+        </header>
+
+        <main id="main-content" class="main-content">
+          <section class="page-intro" aria-labelledby="page-title">
+            <div class="intro-copy">
+              <p class="eyebrow">THE OPERATOR'S DESK</p>
+              <h1 id="page-title">Reader <em>invitations</em></h1>
+              <p class="intro-text">Create a signed reader pass for someone you trust. Each invitation has its own serial and can be revoked whenever you need.</p>
+            </div>
+            <div class="intro-ornament" aria-hidden="true">
+              <span class="ornament-line"></span>
+              <span class="ornament-mark">PR</span>
+              <span class="ornament-line"></span>
+            </div>
+          </section>
+
+          <section class="lab-banner" id="lab-banner" aria-label="Test environment" hidden>
+            <span class="lab-seal" aria-hidden="true">T</span>
+            <div>
+              <p class="lab-title">Lab mode · test only</p>
+              <p class="lab-copy">Invitations made here are test builds and should not be shared as live access.</p>
+            </div>
+          </section>
+
+          <section class="overview" aria-label="Invitation summary">
+            <article class="stat-card">
+              <span class="stat-label">All invitations</span>
+              <strong class="stat-value" id="stat-total">—</strong>
+              <span class="stat-note">Every issued reader pass</span>
+            </article>
+            <article class="stat-card">
+              <span class="stat-label">Enrolled</span>
+              <strong class="stat-value" id="stat-enrolled">—</strong>
+              <span class="stat-note">Readers who have joined</span>
+            </article>
+            <article class="stat-card stat-card-accent">
+              <span class="stat-label">Ready to share</span>
+              <strong class="stat-value" id="stat-ready">—</strong>
+              <span class="stat-note">Unused invitations</span>
+            </article>
+          </section>
+
+          <section class="mint-panel" aria-labelledby="mint-title">
+            <div class="mint-copy">
+              <p class="eyebrow">A NEW INVITATION</p>
+              <h2 id="mint-title">Create an invitation</h2>
+              <p>Everyone installs the same <a class="text-link" rel="noreferrer" href="https://github.com/bayfitt/private-reader/releases/latest/download/Private-Reader.apk">Reader APK</a>. Send each person a private code. It works once and expires in a year.</p>
+            </div>
+            <form class="mint-form" id="mint-form">
+              <div class="field-heading">
+                <label for="mint-name">Personal name <span class="optional-label">Optional</span></label>
+                <span class="character-count" id="mint-count">0 / 80</span>
+              </div>
+              <input class="text-input" id="mint-name" name="name" type="text" maxlength="80" autocomplete="name" placeholder="Leave blank for an unnamed pass">
+              <div class="mint-form-footer">
+                <p class="form-hint" id="mint-hint" aria-live="polite">Copy the code from the invitation details.</p>
+                <button class="button button-primary" id="mint-button" type="submit" disabled>
+                  <span>Issue a pass</span>
+                  <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10h11M10 5l5 5-5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section class="invites-section" id="invites" aria-labelledby="invites-title">
+            <div class="section-heading">
+              <div class="section-title-group">
+                <p class="eyebrow">ISSUED ACCESS</p>
+                <h2 id="invites-title">Reader passes</h2>
+                <p class="section-subtitle" id="list-caption">Your invitation history will appear here.</p>
+              </div>
+              <div class="list-tools">
+                <div class="search-wrap">
+                  <label class="sr-only" for="invite-search">Search by name or serial</label>
+                  <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.8" cy="8.8" r="5.55" stroke="currentColor" stroke-width="1.5"/><path d="m13 13 3.5 3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                  <input class="search-input" id="invite-search" type="search" placeholder="Name or serial" autocomplete="off">
+                </div>
+                <label class="sr-only" for="status-filter">Filter by status</label>
+                <select class="filter-select" id="status-filter">
+                  <option value="all">All statuses</option>
+                  <option value="issued">Issued</option>
+                  <option value="expired">Expired</option>
+                  <option value="enrolled">Enrolled</option>
+                  <option value="queued">Queued</option>
+                  <option value="pending">Confirmation pending</option>
+                  <option value="failed">Needs attention</option>
+                  <option value="revoked">Revoked</option>
+                </select>
+                <button class="icon-button refresh-button" id="refresh-button" type="button" aria-label="Refresh invitations" title="Refresh invitations">
+                  <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M16.1 8A6.3 6.3 0 0 0 5.2 5.8L3.8 7.2M3.9 4.7v2.8h2.8M3.9 12a6.3 6.3 0 0 0 10.9 2.2l1.4-1.4m-.1 2.5v-2.8h-2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="list-status" id="list-status" role="status" aria-live="polite" hidden></div>
+            <ul class="invite-list" id="invite-list" aria-label="Reader invitations"></ul>
+            <div class="empty-state" id="empty-state" hidden>
+              <span class="empty-mark" aria-hidden="true">
+                <svg viewBox="0 0 48 48" fill="none"><path d="M24 13c-4.7-3-9.4-3.6-14.2-2v21c5.2-1.6 9.9-.8 14.2 2.1 4.3-2.9 9-3.7 14.2-2.1V11c-4.8-1.6-9.5-1-14.2 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M24 13.2v20.5" stroke="currentColor" stroke-width="1.5"/></svg>
+              </span>
+              <h3 id="empty-title">A fresh page</h3>
+              <p id="empty-copy">No invitations yet. When you issue a pass, its serial and activity will be kept here.</p>
+              <a class="text-link" href="#mint-name">Create the first invitation <span aria-hidden="true">↗</span></a>
+            </div>
+          </section>
+
+          <footer class="page-footer">
+            <span class="footer-rule" aria-hidden="true"></span>
+            <p>Private Reader <span aria-hidden="true">·</span> Device management</p>
+            <p class="footer-access"><span class="footer-lock" aria-hidden="true">◆</span> Reachable only through your private tailnet</p>
+          </footer>
+        </main>
+      </div>
+    </div>
+
+    <dialog class="detail-dialog" id="detail-dialog" aria-labelledby="detail-title" aria-describedby="detail-description">
+      <div class="dialog-shell">
+        <header class="dialog-header">
+          <div>
+            <p class="eyebrow">INVITATION RECORD</p>
+            <p class="dialog-serial" id="detail-serial"></p>
+          </div>
+          <button class="icon-button dialog-close" id="detail-close" type="button" aria-label="Close invitation details">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </header>
+
+        <div class="detail-heading">
+          <div class="reader-monogram" id="detail-monogram" aria-hidden="true"></div>
+          <div class="detail-heading-copy">
+            <h2 id="detail-title">Reader invitation</h2>
+            <p id="detail-description">Manage this one-time reader pass and review its activity.</p>
+          </div>
+          <span class="status-badge detail-status" id="detail-status"></span>
+        </div>
+
+        <form class="edit-name-form" id="edit-name-form">
+          <div class="field-heading">
+            <label for="detail-name">Personal name <span class="optional-label">Optional</span></label>
+            <span class="character-count" id="detail-name-count">0 / 80</span>
+          </div>
+          <div class="edit-name-controls">
+            <input class="text-input" id="detail-name" name="name" type="text" maxlength="80" autocomplete="name">
+            <button class="button button-secondary" id="save-name-button" type="submit">Save name</button>
+          </div>
+          <p class="form-hint edit-hint" id="edit-hint" aria-live="polite">A name is only a label for this invitation.</p>
+        </form>
+
+        <div class="detail-facts" aria-label="Invitation details">
+          <div class="detail-fact">
+            <span class="fact-label">Created</span>
+            <span class="fact-value" id="detail-created">—</span>
+          </div>
+          <div class="detail-fact">
+            <span class="fact-label">APK size</span>
+            <span class="fact-value" id="detail-size">—</span>
+          </div>
+          <div class="detail-fact detail-fact-hash">
+            <span class="fact-label">SHA-256</span>
+            <span class="fact-value hash-value" id="detail-sha">—</span>
+          </div>
+        </div>
+
+        <div class="detail-download" id="code-panel" hidden>
+          <div>
+            <p class="download-title" id="code-title">One-time invitation</p>
+            <p class="download-copy" id="code-hint">Send this code privately. It includes the server address.</p>
+          </div>
+          <button class="button button-primary" id="code-action" type="button">Copy code</button>
+        </div>
+        <textarea hidden class="text-input" id="manual-code" rows="3" readonly spellcheck="false"
+          autocomplete="off" aria-label="Select and copy the private invitation"></textarea>
+        <div class="detail-download" id="detail-download-wrap" hidden>
+          <div>
+            <p class="download-title">Your signed package is ready</p>
+            <p class="download-copy">Download the APK to share with this reader.</p>
+          </div>
+          <a class="button button-primary download-link" id="detail-download" href="#">
+            <span>Download APK</span>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 3.5v9m0 0 3.3-3.3M10 12.5 6.7 9.2M4 15v1.5h12V15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </a>
+        </div>
+
+        <section class="activity-section" aria-labelledby="activity-title">
+          <div class="activity-heading">
+            <div>
+              <p class="eyebrow">THE RECORD</p>
+              <h3 id="activity-title">Activity</h3>
+            </div>
+            <span class="activity-count" id="activity-count">0 events</span>
+          </div>
+          <ol class="event-list" id="event-list"></ol>
+        </section>
+
+        <div class="detail-danger" id="detail-danger-wrap">
+          <div>
+            <p class="danger-title">Revoke this invitation</p>
+            <p class="danger-copy">The pass will stop working, even if its reader has already enrolled.</p>
+          </div>
+          <button class="button button-danger-outline" id="revoke-button" type="button">Revoke pass</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+      <div class="confirm-shell">
+        <span class="confirm-mark" aria-hidden="true">!</span>
+        <p class="eyebrow">PERMANENT ACTION</p>
+        <h2 id="confirm-title">Revoke this pass?</h2>
+        <p id="confirm-description" class="confirm-copy">This will permanently block the reader pass <strong id="confirm-serial"></strong>. Access will be removed even if the reader has enrolled.</p>
+        <div class="confirm-actions">
+          <button class="button button-secondary" id="cancel-revoke" type="button">Keep invitation</button>
+          <button class="button button-danger" id="confirm-revoke" type="button">Revoke permanently</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+  </body>
+</html>

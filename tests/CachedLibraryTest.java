@@ -28,6 +28,7 @@ public final class CachedLibraryTest {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 1) System.load(args[0]);
         byte[] shard = new JSONObject().put("schema", 1).put("kind", "catalog")
                 .put("works", new JSONArray().put(new JSONObject().put("title", "Genesis")
                         .put("categories", new JSONArray().put("Tanakh"))))
@@ -42,7 +43,7 @@ public final class CachedLibraryTest {
         File directory = Files.createTempDirectory("reader-catalog-test-").toFile();
         TextCache cache = new TextCache(directory, 1);
         try {
-            OwnerFetch.setDefaultAccess((origin, url, accept, control) -> {
+            OwnerFetch.setDefaultAccess((ServerOptionsTest.GetOnly)(origin, url, accept, control) -> {
                 requests.incrementAndGet();
                 try {
                     ServerOptionsTest.Connection fetch = new ServerOptionsTest.Connection(url);
@@ -57,7 +58,7 @@ public final class CachedLibraryTest {
             check(live.cachedCatalog(OWNER, CONTROL) == null, "Fresh install has no saved catalog");
             check(live.catalog(OWNER, CONTROL).getJSONArray("publicWorks").length() == 1, "Verified first catalog");
             check(requests.get() == 2, "Only root and one shard were fetched");
-            OwnerFetch.setDefaultAccess((origin, url, accept, control) -> {
+            OwnerFetch.setDefaultAccess((ServerOptionsTest.GetOnly)(origin, url, accept, control) -> {
                 throw new IOException("Test network offline");
             });
             PublicLibrary reopened = new PublicLibrary(new TextCache(directory, 1));

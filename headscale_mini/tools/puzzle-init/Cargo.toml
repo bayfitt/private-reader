@@ -1,0 +1,16 @@
+[package]
+name = "reader-puzzle-init"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+strip = true
+opt-level = "s"

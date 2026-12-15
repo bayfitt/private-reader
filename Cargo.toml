@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 
 [features]
+default = ["gpu"]
+gpu = []
 print-jni-proof = ["dep:jni"]
 emulator-gles = []
 
@@ -13,17 +15,19 @@ name = "reader_gpu"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+blake3 = { version = "1", features = ["pure"] }
 krilla = { version = "=0.8.2", default-features = false }
 rustybuzz = "=0.20.1"
 fontdue = "=0.9.3"
 sha2 = "=0.10.8"
+rkyv = { version = "=0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian", "pointer_width_64", "unaligned"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 html-escape = "0.2"
 hyphenation = { version = "=0.8.4", features = ["embed_en-us"] }
 unicode-segmentation = "1.12"
 unicode-bidi = "=0.3.15"
-sefaria-transliteration = { path = "vendor/transliteration" }
+sefaria-transliteration = { path = "reader-sans-cantillation/transliteration" }
 jni = { version = "0.21", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -38,3 +42,14 @@ panic = "unwind"
 
 [profile.release.package.private-reader-gpu]
 opt-level = 3
+
+# Isolate emulator-only edit cycles from the measured release artifacts.
+[profile.lab]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = false
+
+[profile.lab.package.private-reader-gpu]
+opt-level = 1
+incremental = true

@@ -8,7 +8,11 @@ fn reply(env:&JNIEnv,result:Result<serde_json::Value>)->jstring {
 pub extern "system" fn Java_com_bayfitt_reader_gpu_LibraryBridge_pins(env:JNIEnv,_:JClass)->jstring {reply(&env,Ok(library::root().clone()))}
 #[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_LibraryBridge_catalog(env:JNIEnv,_:JClass,body:JByteArray)->jstring {
-    let result=env.convert_byte_array(body).map_err(|_|"Invalid catalog buffer".into()).and_then(|b|library::catalog(&b));reply(&env,result)
+    let result=env.convert_byte_array(body).map_err(|_|"Invalid catalog buffer".into()).and_then(|b|{
+        let ordered=serde_json::from_slice::<serde_json::Value>(&b)
+            .ok().is_some_and(|value|value["kind"]=="sefaria-order-v1");
+        if ordered {library::order_public_catalog(&b)} else {library::catalog(&b)}
+    });reply(&env,result)
 }
 #[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_LibraryBridge_metadata(env:JNIEnv,_:JClass,body:JByteArray)->jstring {

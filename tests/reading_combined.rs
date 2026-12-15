@@ -39,7 +39,9 @@ fn inline_numerals_narrow_fourteen_fifteen_sixteen_and_continuous_runs(){
     assert!(h.placed.scale_x > 0. && h.placed.scale_x <= 1.);
     for latin in d.items.iter().filter(|x| x.verse == h.verse && x.track == 1
         && (x.placed.baseline - h.placed.baseline).abs() < 0.01) {
-        assert_eq!(h.placed.scale_x, latin.placed.scale_x);
+        // Baselines stay paired. A wide Hebrew numeral can fit itself
+        // without overriding the transliteration's separate 0% limit.
+        assert_eq!(latin.placed.scale_x, 1.);
     }
 }}
  let mut small=ch.clone();for v in &mut small.verses{v.hebrew="אָב".into();v.h_words=vec!["אָב".into()];v.plain="av".into();v.display="av".into();v.l_display=vec!["av".into()];v.l_plain=vec!["av".into()];v.english=Some("father".into());v.unavailable=None;}
@@ -70,16 +72,18 @@ fn native_library_scripts_and_undefined_private_glyph_preserve_source(){
  let mut r=Reader::new_reading(ch,1,c(),reading::Options::default(),fonts()).unwrap();let scene=r.scene(fonts()).unwrap();assert!(!scene.text.is_empty());assert!(scene.text.iter().flat_map(|p|&p.shape.glyphs).all(|g|g.gid!=0));assert!(scene.text.iter().flat_map(|p|&p.shape.glyphs).any(|g|g.font>=7));assert_eq!(r.copy(0),raw);assert_eq!(r.copy(1),"");assert!(r.document.as_ref().unwrap().notices.iter().any(|s|s.contains("U+F0B7")));
 }
 #[test]
+#[ignore = "Needs private regression packets in READER_TEST_PACKETS_DIR"]
 fn real_sil_placement_corpus_order_and_native_narrow_ink(){
- for (file,reference) in [("Psalms-packet.json","Psalms 85:7"),("II-Chronicles-packet.json","II Chronicles 32:15")]{let ch=library::parse_packet(&std::fs::read(format!("out/full-library/combined-entry/{file}")).unwrap()).unwrap();let v=ch.verses.iter().find(|v|v.reference==reference).unwrap();let raw=v.hebrew.clone();assert!(raw.contains('\u{05bd}'));let mut one=ch.clone();one.verses=vec![v.clone()];let mut layout=c();layout.hebrew_font=6;layout.size=54.;layout.width=320.;layout.columns=[true,false,false];let mut r=Reader::new_reading(one,1,layout,reading::Options{spacing:0,..Default::default()},fonts()).unwrap();let s=r.scene(fonts()).unwrap();assert_eq!(r.copy(0),raw);assert!(s.text.iter().all(|p|p.scale_x==1.));for p in &s.text{assert!(p.x+p.shape.lo>=layout.margin()-0.1);assert!(p.x+p.shape.hi<=layout.width-layout.margin()+0.1);}}
+ for (file,reference) in [("Psalms-packet.json","Psalms 85:7"),("II-Chronicles-packet.json","II Chronicles 32:15")]{let ch=library::parse_packet(&std::fs::read(regression_path(file)).unwrap()).unwrap();let v=ch.verses.iter().find(|v|v.reference==reference).unwrap();let raw=v.hebrew.clone();assert!(raw.contains('\u{05bd}'));let mut one=ch.clone();one.verses=vec![v.clone()];let mut layout=c();layout.hebrew_font=6;layout.size=54.;layout.width=320.;layout.columns=[true,false,false];let mut r=Reader::new_reading(one,1,layout,reading::Options{spacing:0,..Default::default()},fonts()).unwrap();let s=r.scene(fonts()).unwrap();assert_eq!(r.copy(0),raw);assert!(s.text.iter().all(|p|p.scale_x==1.));for p in &s.text{assert!(p.x+p.shape.lo>=layout.margin()-0.1);assert!(p.x+p.shape.hi<=layout.width-layout.margin()+0.1);}}
 }
 #[test]
 fn magnified_header_transition_preserves_physical_word_and_atlas_scale(){
  let mut r=Reader::new_reading(chapter(),17,c(),reading::Options::default(),fonts()).unwrap();r.viewport(180.,false);r.move_scroll(700.);r.magnify(2.,200.,300.);let d=r.document.as_ref().unwrap();let p=d.items.iter().find(|p|p.placed.baseline>r.scroll).unwrap();let baseline=p.placed.baseline;let before=r.header()+(baseline-r.scroll)*r.magnification.scale+r.magnification.y;let size=r.layout.size;r.viewport(0.,true);let after=r.header()+(baseline-r.scroll)*r.magnification.scale+r.magnification.y;assert!((before-after).abs()<0.01);let scene=r.scene(fonts()).unwrap();assert_eq!(scene.body_transform.unwrap()[0],2.);assert!(scene.text.iter().all(|p|p.shape.size<=size));r.reading(reading::Options{spacing:2,..Default::default()},fonts(),250.).unwrap();assert_eq!(r.magnification.scale,2.);assert_eq!(r.layout.size,size);
 }
 #[test]
+#[ignore = "Needs private regression packets in READER_TEST_PACKETS_DIR"]
 fn verified_commentary_expands_in_smaller_type_without_standalone_names(){
- let ch=library::parse_packet(&std::fs::read("out/full-library/combined-entry/The-Wars-of-God-packet.json").unwrap()).unwrap();let bytes=std::fs::read("out/full-library/combined-entry/commentary-all.json").unwrap();let comments=library::commentary(&ch,&bytes).unwrap();assert!(comments.len()>1);let opts=reading::Options{..Default::default()};let normal=reading::build(&ch,c(),&opts,fonts()).unwrap();let with=reading::build_comments(&ch,c(),&opts,fonts(),&comments).unwrap();assert_eq!(with.widths,normal.widths);assert!(with.height>normal.height);let expanded=with.items.iter().filter(|i|i.track==4).collect::<Vec<_>>();
+ let ch=library::parse_packet(&std::fs::read(regression_path("The-Wars-of-God-packet.json")).unwrap()).unwrap();let bytes=std::fs::read(regression_path("commentary-all.json")).unwrap();let comments=library::commentary(&ch,&bytes).unwrap();assert!(comments.len()>1);let opts=reading::Options{..Default::default()};let normal=reading::build(&ch,c(),&opts,fonts()).unwrap();let with=reading::build_comments(&ch,c(),&opts,fonts(),&comments).unwrap();assert_eq!(with.widths,normal.widths);assert!(with.height>normal.height);let expanded=with.items.iter().filter(|i|i.track==4).collect::<Vec<_>>();
  assert!(!expanded.is_empty());
  assert!(expanded.iter().all(|i|i.placed.shape.size<c().size&&comments.iter().all(|c|c.label!=i.placed.shape.text)));
  let anchor=ch.verses.iter().position(|v|comments.iter().any(|c|c.anchor==v.reference)).unwrap();
@@ -91,7 +95,7 @@ fn verified_commentary_expands_in_smaller_type_without_standalone_names(){
  reader.toggle_commentary(fonts()).unwrap();
  assert!(reader.document.as_ref().unwrap().items.iter().all(|i|i.track!=4));
  assert_eq!(geometry(&normal),geometry(&reading::build_comments(&ch,c(),&opts,fonts(),&[]).unwrap()));let mut bad:serde_json::Value=serde_json::from_slice(&bytes).unwrap();bad[0]["link"]["sourceRef"]="Rashi on Genesis 1:1:1".into();assert!(library::commentary(&ch,&serde_json::to_vec(&bad).unwrap()).is_err());
- let omitted=std::fs::read("out/full-library/combined-entry/commentary-no-content-snapshot.json").unwrap();assert!(library::commentary(&ch,&omitted).unwrap().is_empty(),"Another populated leaf must not fill absent linked content");
+ let omitted=std::fs::read(regression_path("commentary-no-content-snapshot.json")).unwrap();assert!(library::commentary(&ch,&omitted).unwrap().is_empty(),"Another populated leaf must not fill absent linked content");
 }
 #[test]
 fn all_attested_hebrew_latin_and_section_labels_survive_both_modes_and_faces(){
@@ -125,9 +129,9 @@ fn adjustable_column_gap_counts_only_visible_columns() {
         let spaced=reading::build(&ch,layout,&reading::Options{compression_limit,column_gap_dp:26.,..Default::default()},fonts()).unwrap();
         assert_eq!(spaced.local_widths[0],spaced.local_widths[3]);
         assert_eq!(spaced.local_widths[1][2],0.);
-        assert!(spaced.local_widths[2][1]>0.);
+        assert_eq!(spaced.local_widths[2][1],0.);
         assert_eq!(spaced.local_widths[2][2],0.);
-        for (i,count) in [3,2,2,3].into_iter().enumerate() {
+        for (i,count) in [3,2,1,3].into_iter().enumerate() {
             assert!((compact.local_widths[i].iter().sum::<f32>()-usable).abs()<0.02);
             assert!((spaced.local_widths[i].iter().sum::<f32>()+26.*(count-1) as f32-usable).abs()<0.02);
         }
@@ -246,6 +250,46 @@ fn translations_start_with_their_own_verse_and_hebrew_meets_its_right_edge() {
 
 
 #[test]
+fn independent_latin_compression_preserves_pointed_text_and_respects_each_limit() {
+    let mut ch = chapter();
+    ch.verses.truncate(5);
+    let mut layout = c();
+    layout.width = 355.;
+    layout.size = 21.;
+    layout.hebrew_font = 6;
+    let compact = |s: &str| s.chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '{' | '}'))
+        .collect::<String>();
+    for columns in [[true; 3], [false, true, true], [false, true, false]] {
+        layout.columns = columns;
+        let mut observed_compression = false;
+        for limit in [Some(0_u8), Some(17), Some(65), None] {
+            let options: reading::Options = serde_json::from_value(serde_json::json!({
+                "compression_limit": 35, "transliteration_compression_limit": limit
+            })).unwrap();
+            assert_eq!(options.compression_limit, Some(35));
+            assert_eq!(options.transliteration_compression_limit, limit);
+            let doc = reading::build(&ch, layout, &options, fonts()).unwrap();
+            let min = limit.map_or(0., |n| 1. - f32::from(n) / 100.);
+            for (n, verse) in ch.verses.iter().enumerate() {
+                let mut text = String::new();
+                for item in doc.items.iter().filter(|i| i.verse == n && i.track == 1) {
+                    let line = &item.placed;
+                    assert!(line.scale_x > 0. && line.scale_x <= 1.);
+                    assert!(line.scale_x + 0.0001 >= min);
+                    observed_compression |= line.scale_x < 0.999;
+                    if line.color == layout.ink() {
+                        text.push_str(&line.shape.text);
+                    }
+                }
+                assert_eq!(compact(&text), compact(&verse.display), "section {n}, limit {limit:?}");
+            }
+        }
+        assert!(observed_compression, "no line compressed with {columns:?}");
+    }
+}
+
+#[test]
 fn english_overflow_uses_the_same_scale_as_the_verse() {
     let mut chapter = chapter();
     let verse = &mut chapter.verses[0];
@@ -261,4 +305,12 @@ fn english_overflow_uses_the_same_scale_as_the_verse() {
     assert!((0.65..1.).contains(&scale), "Expected compression, got {scale}");
     assert!(english.iter().any(|item| item.placed.baseline > hebrew_end));
     assert!(english.iter().all(|item| item.placed.scale_x == scale));
+}
+
+
+fn regression_path(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("READER_TEST_PACKETS_DIR")
+        .expect("Set READER_TEST_PACKETS_DIR"))
+        .join("combined-entry")
+        .join(name)
 }

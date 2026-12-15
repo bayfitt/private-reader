@@ -6,6 +6,7 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -44,11 +45,24 @@ import java.util.concurrent.*;
 /** Platform bridge only. All source parsing, word pairing, shaping, row geometry,
  * font identity, glyph atlas and reader paint live in the ARM64 Rust library. */
 public final class MainActivity extends Activity {
-    static { System.loadLibrary("reader_gpu"); }
+    private static volatile java.lang.ref.WeakReference<MainActivity> activeReader =
+            new java.lang.ref.WeakReference<>(null);
+    private static native void nativeWatch(Runnable changed);
+    private static native String nativeRenderLog();
+    static {
+        System.loadLibrary("reader_gpu");
+        nativeWatch(MainActivity::readerChanged);
+    }
+
+    private static void readerChanged(){
+        MainActivity current=activeReader.get();
+        if(current!=null)current.queueStatus();
+    }
     private static native String nativeCatalog();
     private static native void nativeBegin(int generation);
     private static native void nativeClose(int generation);
     private static native void nativeResizeType(float size,float focusY);
+    private static native void nativePreviewType(float size,float focusY);
     private static native void nativeAttach(Surface s,int width,int height,float density,float typePixels);
     private static native void nativeDetach();
     private static native String nativeLoad(byte[] body,String book,int chapter,int verse,int generation,long bodyReadyMs,long requestToBodyMs);
@@ -79,22 +93,32 @@ public final class MainActivity extends Activity {
     private static native String nativeAccess();
 
     private final Handler ui=new Handler(Looper.getMainLooper());
-    private final ExecutorService network=Executors.newSingleThreadExecutor();
+    // Keep a new cache hit responsive while a canceled request unwinds. The
+    // actual WireGuard tunnel is still serialized by WireReaderAccess.
+    private final ExecutorService network=Executors.newFixedThreadPool(2);
     private final ExecutorService catalogNetwork=Executors.newSingleThreadExecutor();
     private ReaderConnectionStatus connectionStatus;
     private ConnectionDiagnosticsView startupConnection, advancedConnection;
-    private IrohReaderAccess readerAccess;
+    private WireReaderAccess readerAccess;
     private ReaderUpdates updates;
     private Runnable refreshUpdates;
     private LinearLayout networkSettings;
-    private ReaderPairing pairing;
-    private LinearLayout advancedPanel;
+    private TextView connectionRouteStatus, enrollmentStatus;
+    private ReaderAddressSettings addressSettings;
+    private Dialog enrollmentDialog;
+    private ReaderAddressSettings firstRunAccess;
+    private boolean waitingForWire;
     private final ArrayList<JSONObject> catalog=new ArrayList<>();
     private final RequestScope requests=new RequestScope(),serverVerification=new RequestScope();
     private final ExecutorService serverChecks=Executors.newSingleThreadExecutor();
-    private ServerSelection servers;
 
     private volatile boolean alive=true;
+    private volatile boolean foreground;
+    private final ReaderPower power=new ReaderPower();
+    private final java.util.concurrent.atomic.AtomicBoolean statusQueued=new java.util.concurrent.atomic.AtomicBoolean();
+    private final Runnable connectionRefresh=this::updateConnectionDiagnostics;
+    private final Runnable retryPrefetch=this::queueStatus;
+    private int currentAppearance=-1;
     private Spinner books,style;
     private int theme=0,columnMask=7;
     private LinearLayout root, menuContent;
@@ -109,15 +133,16 @@ public final class MainActivity extends Activity {
     private AppPalette palette;
     private AppearanceSettings appearance;
     private AppearanceSettings.Editor appearanceEditor;
-    private boolean limitEnglishCompression;
+    private CompressionControl englishCompression,transliterationCompression;
     private boolean englishHyphenation;
-    private int maximumEnglishCompression;
     private final Runnable appearanceTick=new Runnable(){
         public void run(){
-            if(appearance==null)return;
-            refreshAppearance();
-            applyStyle();
-            ui.postDelayed(this, 60_000L-System.currentTimeMillis()%60_000L);
+            if(!foreground||appearance==null)return;
+            if(currentAppearance!=appearance.active()){
+                refreshAppearance();
+                applyStyle();
+            }
+            if(appearance.enabled)ui.postDelayed(this,60_000L-System.currentTimeMillis()%60_000L);
         }
     };
     private TripleTap tripleTap;
@@ -155,12 +180,21 @@ public final class MainActivity extends Activity {
     private boolean commentaryPending=false,embeddedNotes=false;
 
     private int currentSection=0,currentParagraph=1;
+    private String currentSectionSize="";
     private EditText reference;
     private LinearLayout readerTitle;
     private boolean libraryShown=true,haveReading=false;
     private String catalogOrigin="";
     private EditText chapter,verse;
     private TextView status;
+    private LinearLayout loadingPage;
+    private TextView loadingTitle;
+    private Button loadingAction;
+    private LoadBar loadingBar,commentaryBar,catalogBar;
+    private LoadBar menuCommentaryBar;
+    private boolean commentaryFailed,commentaryShown;
+    private RequestScope.Ticket openingWork,catalogLoad,commentaryLoad;
+    private volatile boolean waitingForText;
     private ReaderSurface surface;
     private ReaderOverlay readerOverlay;
     private ScrollView footnotePanel;
@@ -170,31 +204,63 @@ public final class MainActivity extends Activity {
     private float lineScale=1.85f,flingFriction=1f;
     private int columnSpacing=ReaderSettings.DEFAULT_COLUMN_GAP;
     private float typeSp=18;
+    private static final long TYPE_RESIZE_SETTLE_MS=140L;
+    private boolean typeResizeDirty,typeResizePreviewPosted;
+    private float typeResizeFocusY;
+    private final Runnable typeResizePreviewFrame=()->{
+        typeResizePreviewPosted=false;
+        if(typeResizeDirty&&haveReading)nativePreviewType(typePixels(),typeResizeFocusY);
+    };
+    private final Runnable settleTypeResize=this::finishTypeResize;
     private String lastStatus="";
-    private final Runnable poll=new Runnable(){
+    private void queueStatus(){
+        if(foreground && alive && statusQueued.compareAndSet(false,true)){
+            if(waitingForText)ui.post(readStatus);
+            else ui.postDelayed(readStatus,50);
+        }
+    }
+
+    private final Runnable readStatus=new Runnable(){
         public void run(){
-            if(!alive)return;
-            updateConnectionDiagnostics();
+            statusQueued.set(false);
+            if(!alive||!foreground||openingWork!=null)return;
             try{
+                power.statusRead();
                 JSONObject info=new JSONObject(nativeStats());
                 String state=info.optString("state");
+                if(haveReading&&baseTicket!=null&&info.has("generation")
+                    &&info.optInt("generation",-1)!=baseTicket.generation)return;
+                if(waitingForText&&(state.equals("ready")||state.equals("partial")||state.equals("error")))hideLoading();
                 String label;
                 if(state.equals("error")){
                     label="Could not open reader: "+info.optString("error")+". Use Go to retry.";
                     if(!libraryShown&&!menuShown&&!label.equals(lastStatus))setReadingMenu(true);
                 }else if(state.equals("ready")||state.equals("partial")){
-                    if(commentaryPending&&baseTicket!=null&&info.optInt("generation",-1)==baseTicket.generation){
-                        commentaryPending=false;
-                        discoverCommentary();
-                    }
                     boolean hasNotes=info.optBoolean("embedded_notes");
                     if(embeddedNotes!=hasNotes){embeddedNotes=hasNotes;refreshCommentary();}
                     readerOverlay.update(info);
                     showFootnote(info.optJSONArray("footnote"));
                     if(!readerOverlay.seeking())followScroll(info);
-                    label=info.optString("selected")+" · Verified source text";
-                } else {
-                    label=state.equals("requesting")?"Loading from "+servers.selectedLabel()+"…":"Preparing native GPU reader…";
+                    // The GPU has swapped the readable base page. Start optional
+                    // work only after the host can present it without the cover.
+                    if(commentaryPending&&baseTicket!=null&&info.optInt("generation",-1)==baseTicket.generation){
+                        commentaryPending=false;
+                        RequestScope.Ticket displayed=baseTicket;
+                        String ref=baseReference;
+                        page.postOnAnimation(()->{
+                            if(alive&&foreground&&displayed==baseTicket&&ref.equals(baseReference))discoverCommentary();
+                            else if(displayed==baseTicket&&ref.equals(baseReference))commentaryPending=true;
+                        });
+                    }
+                    label=info.optString("selected")+" · Verified source text"+currentSectionSize;
+                }else if(!haveReading||state.equals("closed")){
+                    label="Open a passage to start reading.";
+                }else if(state.equals("requesting")){
+                    label="Loading from "+serverLabel()+"…";
+                }else if(state.equals("planning")){
+                    label="Laying out the passage…";
+                }else{
+                    label="Starting the renderer…";
                 }
                 if(!label.equals(lastStatus)){
                     status.setText(label);
@@ -202,7 +268,6 @@ public final class MainActivity extends Activity {
                     surface.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
                 }
             }catch(Exception error){status.setText("Native reader status unavailable.");}
-            ui.postDelayed(this,libraryShown?300:100);
         }
     };
 
@@ -213,24 +278,30 @@ public final class MainActivity extends Activity {
     private Button button(String label,Runnable action){Button b=new Button(this);b.setText(label);b.setTextSize(13);b.setMinWidth(dp(42));b.setMinimumWidth(dp(42));b.setOnClickListener(v->action.run());return b;}
     private EditText number(String hint,String value){EditText t=new EditText(this);t.setText(value);t.setTextColor(Color.WHITE);t.setTextSize(16);t.setSingleLine(true);t.setSelectAllOnFocus(true);t.setInputType(InputType.TYPE_CLASS_NUMBER);t.setContentDescription(hint);t.setHint(hint);t.setLayoutParams(new LinearLayout.LayoutParams(dp(48),-2));return t;}
     @Override public void onCreate(Bundle saved){super.onCreate(saved);
-        readerAccess=IrohReaderAccess.forContext(this);
+        readerAccess=WireReaderAccess.forContext(this);
         updates=ReaderUpdates.get(this);
         connectionStatus=readerAccess.status();
         OwnerFetch.setDefaultAccess(readerAccess);
+        readerAccess.initialize(()->ui.post(()->{
+            if(!alive)return;
+            updateConnectionRouteStatus();
+            updateConnectionDiagnostics();
+            updateEnrollmentPrompt();
+            if(waitingForWire&&libraryShown&&!menuShown)showLibrary();
+        }));
         root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(Color.rgb(9,12,16));
         root.setOnApplyWindowInsetsListener((v,insets)->{if(android.os.Build.VERSION.SDK_INT>=30){android.graphics.Insets b=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(b.left,b.top,b.right,b.bottom);}else{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());}return insets;});
         ArrayList<String> names=new ArrayList<>();try{JSONArray items=new JSONArray(nativeCatalog());for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);catalog.add(item);String book=item.getString("book");if(!names.contains(book))names.add(book);}}catch(Exception e){throw new IllegalStateException("Compiled chapter catalog invalid",e);}
         android.content.SharedPreferences prefs=getPreferences(MODE_PRIVATE);
         String savedBook=prefs.getString("book","Genesis");int savedChapter=prefs.getInt("chapter",1);int savedVerse=prefs.getInt("verse",3);typeSp=prefs.getFloat("size02",prefs.getInt("size",18));theme=prefs.getInt("theme02",0);lineSpacing=prefs.getInt("lineSpacing04",1);columnSpacing=ReaderSettings.clampColumnGap(prefs.getInt("columnSpacing04",ReaderSettings.DEFAULT_COLUMN_GAP));columnMask=prefs.getInt("columns02",7);
         appearance=AppearanceSettings.load(prefs,theme,readingKelvin(prefs));
-        limitEnglishCompression=prefs.getBoolean("limitEnglishCompression",true);
         englishHyphenation=prefs.getBoolean("englishHyphenation",true);
-        maximumEnglishCompression=Math.max(0,Math.min(65,prefs.getInt("maxEnglishCompression",35)));
-        palette=new AppPalette(appearance.profiles[appearance.active()]);
+        currentAppearance=appearance.active();
+        palette=new AppPalette(appearance.profiles[currentAppearance]);
         theme=palette.light?0:1;
         lineScale=prefs.getFloat("lineScale05",lineSpacing==0?1.45f:lineSpacing==2?2.3f:1.85f);
         flingFriction=prefs.getFloat("friction05",1f);
-        textCache=new TextCache(new File(getFilesDir(),"verified-reader-texts"),prefs.getInt("cacheMiB05",TextCache.DEFAULT_MIB));
+        textCache=new TextCache(new File(getFilesDir(),"verified-reader-texts"),prefs.getInt("cacheMiB05",TextCache.DEFAULT_MIB),CacheRecordCodec.INSTANCE);
         tripleTap=new TripleTap(dp(55));
         page=new FrameLayout(this);
         root.addView(page,new LinearLayout.LayoutParams(-1,0,1));
@@ -252,8 +323,8 @@ public final class MainActivity extends Activity {
         TextView menuTitle=new TextView(this);menuTitle.setText("Reading menu");menuTitle.setTextSize(24);
         heading.addView(menuTitle,new LinearLayout.LayoutParams(0,-2,1));
         menuContent.addView(heading);
-        android.content.SharedPreferences serverPrefs=getSharedPreferences("reader_servers02",MODE_PRIVATE);
-        servers=new ServerSelection(new ServerSelection.Store(){public String get(String key,String fallback){return serverPrefs.getString(key,fallback);}public void save(String address,String name,boolean custom){serverPrefs.edit().putString("address",address).putString("name",name).putString("selected",custom?"custom":"default").apply();}});
+        getSharedPreferences("reader_servers02",MODE_PRIVATE).edit()
+                .putString("address","").putString("name","").putString("selected","default").apply();
         readerTitle=bookTitleRow(18);
         menuContent.addView(readerTitle,new LinearLayout.LayoutParams(-1,-2));
         books=choices(names.toArray(new String[0]),Math.max(0,names.indexOf(savedBook)));
@@ -299,20 +370,25 @@ public final class MainActivity extends Activity {
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
         menuContent.addView(settingsPanel);
         buildSettings(prefs);
-        addAdvancedSettings();
         addUpdateSettings();
         networkSettings=new LinearLayout(this);
         networkSettings.setOrientation(LinearLayout.VERTICAL);
         settingsPanel.addView(networkSettings);
-        settingLabel(networkSettings,"Network");
-        serverStatus=settingLabel(networkSettings,servers.selectedLabel());
+        settingLabel(networkSettings,"Access");
+        serverStatus=settingLabel(networkSettings,serverLabel());
+        enrollmentStatus=settingLabel(networkSettings,"Enrollment · Checking…");
+        enrollmentStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        connectionRouteStatus=settingLabel(networkSettings,"Transport · Starting private connection");
+        connectionRouteStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         addServerControls(networkSettings);
-        advancedConnection=new ConnectionDiagnosticsView(this,false);
+        advancedConnection=new ConnectionDiagnosticsView(this,false,this::copyAppLog);
         networkSettings.addView(advancedConnection,new LinearLayout.LayoutParams(-1,-2));
+        addAppLog();
         surface=new ReaderSurface();
         page.addView(surface,new FrameLayout.LayoutParams(-1,-1));
         readerOverlay=new ReaderOverlay();
         page.addView(readerOverlay,new FrameLayout.LayoutParams(-1,-1));
+        addLoadingPage();
         footnotePanel=new ScrollView(this);
         footnotePanel.setFillViewport(false);
         footnotePanel.setVerticalScrollBarEnabled(true);
@@ -331,7 +407,7 @@ public final class MainActivity extends Activity {
         nativeEmbeddedNotes(prefs.getBoolean("embeddedNotesOn",true));
         root.getViewTreeObserver().addOnGlobalLayoutListener(()->palette.apply(root));
         try{
-            library=new LibraryRepository(textCache);
+            library=new LibraryRepository(null,textCache,new TextSizes(()->getAssets().open("text-sizes.bin")));
         }catch(Exception e){throw new IllegalStateException("Library metadata invalid",e);}
         books.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
             private String previous=savedBook;
@@ -345,8 +421,8 @@ public final class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> parent){}
         });
         verse.setOnEditorActionListener((v,action,event)->{load();return true;});chapter.setOnEditorActionListener((v,action,event)->{load();return true;});
-        reference.setOnEditorActionListener((v,action,event)->{openReference();return true;});applyStyle();showLibrary();ui.post(poll);
-        if(needsPairing())openPairingSettings();
+        reference.setOnEditorActionListener((v,action,event)->{openReference();return true;});applyStyle();showLibrary();
+        updateEnrollmentPrompt();
     }
     private void menuButtons(Button... buttons){
         LinearLayout controls=row();
@@ -356,16 +432,16 @@ public final class MainActivity extends Activity {
 
     private String readingOptions(AppPalette colors){
         try{
-            return new JSONObject().put("spacing",lineSpacing).put("line_scale",lineScale)
-                .put("column_gap_dp",columnSpacing).put("palette",colors.nativeColors)
-                .put("compression_limit",limitEnglishCompression?maximumEnglishCompression:JSONObject.NULL)
-                .put("english_hyphenation",englishHyphenation)
-                .toString();
+            JSONObject options=new JSONObject().put("spacing",lineSpacing).put("line_scale",lineScale)
+                .put("column_gap_dp",columnSpacing).put("palette",colors.nativeColors);
+            addPrintLayout(options);
+            return options.toString();
         }catch(JSONException invalid){throw new IllegalStateException(invalid);}
     }
 
     private void refreshAppearance(){
-        AppPalette next=new AppPalette(appearance.profiles[appearance.active()]);
+        currentAppearance=appearance.active();
+        AppPalette next=new AppPalette(appearance.profiles[currentAppearance]);
         if(next.background!=palette.background||next.ink!=palette.ink||next.marker!=palette.marker
             ||next.chapterMarker!=palette.chapterMarker){
             palette=next;
@@ -379,42 +455,150 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart(){
         super.onStart();
+        foreground=true;
+        power.start(this);
+        activeReader=new java.lang.ref.WeakReference<>(this);
+        connectionStatus.observe(()->{
+            ui.removeCallbacks(connectionRefresh);
+            if(foreground)ui.post(connectionRefresh);
+        });
+        ui.post(connectionRefresh);
+        if(commentaryLoad!=null)ui.post(revealCommentary);
+        queueStatus();
         updates.foreground(true);
         ui.removeCallbacks(appearanceTick);
         ui.post(appearanceTick);
     }
 
     @Override protected void onStop(){
+        foreground=false;
+        if(activeReader.get()==this)activeReader.clear();
+        connectionStatus.observe(null);
+        surface.stopFling();
+        ui.removeCallbacks(readStatus);
+        statusQueued.set(false);
+        ui.removeCallbacks(connectionRefresh);
+        ui.removeCallbacks(retryPrefetch);
+        ui.removeCallbacks(revealCommentary);
         ui.removeCallbacks(appearanceTick);
         updates.foreground(false);
         super.onStop();
     }
 
     private void applyStyle(){
-        if(stylePosted||surface==null)return;
+        if(surface==null)return;
+        finishTypeResize();
+        if(stylePosted)return;
         stylePosted=true;
         surface.postOnAnimation(()->{
             stylePosted=false;
             int st=style.getSelectedItemPosition();
             android.content.SharedPreferences p=getPreferences(MODE_PRIVATE);
-            int hf=p.getInt("hebrew02",0);
+            boolean regularEzra=p.getBoolean("regularEzraSil",false);
             nativeReading(readingOptions(palette));
-            nativeConfigure(hf==0?0:4,p.getInt("english02",0)==0?1:5,columnMask,theme,
+            nativeConfigure(regularEzra?0:6,p.getInt("english02",0)==0?1:5,columnMask,theme,
                 st,p.getBoolean("transliterationCantillation",true),typePixels(),0);
         });
     }
 
     private void resize(int delta){
+        float previous=typeSp;
         typeSp=Math.max(8,Math.min(64,typeSp+delta));
+        if(typeSp==previous)return;
+        saveTypeSize();
+        previewTypeResize(surface.getHeight()/2f);
+    }
+
+    private void saveTypeSize(){
         getPreferences(MODE_PRIVATE).edit().putFloat("size02",typeSp).apply();
-        nativeResizeType(typePixels(),surface.getHeight()/2f);
+    }
+
+    private void previewTypeResize(float focusY){
+        if(!haveReading)return;
+        typeResizeDirty=true;
+        typeResizeFocusY=focusY;
+        if(!typeResizePreviewPosted&&surface!=null){
+            typeResizePreviewPosted=true;
+            surface.postOnAnimation(typeResizePreviewFrame);
+        }
+        ui.removeCallbacks(settleTypeResize);
+        ui.postDelayed(settleTypeResize,TYPE_RESIZE_SETTLE_MS);
+    }
+
+    private void finishTypeResize(){
+        ui.removeCallbacks(settleTypeResize);
+        if(surface!=null)surface.removeCallbacks(typeResizePreviewFrame);
+        typeResizePreviewPosted=false;
+        if(!typeResizeDirty)return;
+        typeResizeDirty=false;
+        if(!haveReading)return;
+        nativeResizeType(typePixels(),typeResizeFocusY);
+        saveTypeSize();
     }
 
     private void updateViewport(){nativeViewport(0,true);}
 
+    private void addLoadingPage(){
+        commentaryBar=new LoadBar(this);
+        commentaryBar.setBackgroundColor(palette.background);
+        commentaryBar.setVisibility(View.GONE);
+        page.addView(commentaryBar,new FrameLayout.LayoutParams(-1,-2,android.view.Gravity.BOTTOM));
+        loadingPage=new LinearLayout(this);
+        loadingPage.setOrientation(LinearLayout.VERTICAL);
+        loadingPage.setBackgroundColor(palette.background);
+        loadingPage.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        loadingPage.setPadding(dp(12),dp(56),dp(12),dp(12));
+        loadingPage.setClickable(true);
+        loadingPage.setVisibility(View.GONE);
+        loadingTitle=libraryLabel(loadingPage,"",23);
+        loadingTitle.setMaxLines(3);
+        loadingTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        loadingTitle.setGravity(android.view.Gravity.CENTER);
+        if(android.os.Build.VERSION.SDK_INT>=28)loadingTitle.setAccessibilityHeading(true);
+        loadingBar=new LoadBar(this);
+        loadingPage.addView(loadingBar,new LinearLayout.LayoutParams(-1,-2));
+        loadingAction=button("Reading menu",()->{
+            if(openingWork!=null)cancelOpeningWork();
+            else setReadingMenu(true);
+        });
+        loadingAction.setAllCaps(false);
+        loadingPage.addView(loadingAction,new LinearLayout.LayoutParams(-2,-2));
+        page.addView(loadingPage,new FrameLayout.LayoutParams(-1,-1));
+    }
+
+    private void showLoading(String reference,RequestScope.Ticket work){
+        // Only use the label already in hand. A title is never a prerequisite.
+        openingWork=work;
+        waitingForText=work==null;
+        loadingTitle.setText(reference);
+        loadingTitle.setVisibility(reference==null||reference.isEmpty()?View.GONE:View.VISIBLE);
+        loadingAction.setText(work==null?"Reading menu":"Back");
+        loadingBar.update(work==null?"Loading text…":"Loading book…",work==null?baseTicket:work,readerAccess);
+        if(work!=null||!menuShown)loadingPage.bringToFront();
+        loadingPage.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(readStatus);
+        statusQueued.set(false);
+        ui.removeCallbacks(connectionRefresh);
+        ui.post(connectionRefresh);
+    }
+
+    private void cancelOpeningWork(){
+        workRequests.cancel();
+        hideLoading();
+        queueStatus();
+    }
+
+    private void hideLoading(){
+        waitingForText=false;
+        openingWork=null;
+        loadingPage.setVisibility(View.GONE);
+    }
+
     private void updatePresentation(){
         boolean readerOnly=!libraryShown&&!menuShown;
         menuPane.setVisibility(menuShown?View.VISIBLE:View.GONE);
+        if(!readerOnly)commentaryBar.setVisibility(View.GONE);
+        else if(commentaryLoad!=null)revealCommentary.run();
         readerOverlay.setVisibility(readerOnly?View.VISIBLE:View.GONE);
         if(!readerOnly)readerOverlay.reset();
         footnotePanel.setVisibility(readerOnly&&openFootnote!=null?View.VISIBLE:View.GONE);
@@ -437,6 +621,7 @@ public final class MainActivity extends Activity {
     }
 
     private void setReadingMenu(boolean shown){
+        if(shown)finishTypeResize();
         if(!shown&&menuShown){
             finishMenuEdits.run();
             ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
@@ -449,12 +634,18 @@ public final class MainActivity extends Activity {
             menuPane.bringToFront();
             updateEditionButtons();
             refreshCommentary();
-            serverStatus.setText(servers.selectedLabel());
+            serverStatus.setText(serverLabel());
         }
         menuShown=shown;
         tripleTap.reset();
         tapValid=false;
         updatePresentation();
+        if(shown)updateConnectionDiagnostics();
+        else {
+            collapseAppLog();
+            if(loadingPage.getVisibility()==View.VISIBLE)updateConnectionDiagnostics();
+            queueStatus();
+        }
     }
 
     private boolean isTripleTap(MotionEvent event){
@@ -490,7 +681,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event){
-        if(!menuShown&&isTripleTap(event)){
+        if(openingWork==null&&!menuShown&&isTripleTap(event)){
             MotionEvent cancel=MotionEvent.obtain(event);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
             super.dispatchTouchEvent(cancel);
@@ -514,7 +705,8 @@ public final class MainActivity extends Activity {
     AppPalette currentPalette(){return palette;}
 
     void addPrintLayout(JSONObject settings)throws JSONException{
-        settings.put("compression_limit",limitEnglishCompression?maximumEnglishCompression:JSONObject.NULL)
+        settings.put("compression_limit",englishCompression.value())
+            .put("transliteration_compression_limit",transliterationCompression.value())
             .put("english_hyphenation",englishHyphenation);
     }
 
@@ -616,25 +808,124 @@ public final class MainActivity extends Activity {
     }
 
     private ServerOrigin selectedServer() throws IOException {
-        ServerOrigin origin=servers.selected();
-        return ServerOrigin.DEFAULT.equals(origin)?readerAccess.settings().origin:origin;
+        return readerAccess.settings().origin;
     }
 
-    private boolean needsPairing(){
-        try{return !servers.isCustom()&&readerAccess.settings().code.isEmpty();}
-        catch(IOException error){return false;}
+    private boolean needsAddress(){
+        return !readerAccess.setupPending() && ReaderEnrollmentUiState.needsInvitation(
+                readerAccess.enrolledSerial(), readerAccess.settings().hubId,
+                readerAccess.enrollmentStatus());
     }
 
-    private void openPairingSettings(){
+    private void updateEnrollmentPrompt(){
+        if(!alive||readerAccess==null||readerAccess.setupPending())return;
+        String serial=readerAccess.enrolledSerial();
+        if(ReaderEnrollmentUiState.isVerifiedSerial(serial)){
+            if(enrollmentDialog!=null&&enrollmentDialog.isShowing())enrollmentDialog.dismiss();
+            enrollmentDialog=null;
+            firstRunAccess=null;
+            if(addressSettings!=null)addressSettings.refreshEnrollment();
+            return;
+        }
+        if(!ReaderEnrollmentUiState.needsInvitation(serial,readerAccess.settings().hubId,
+                readerAccess.enrollmentStatus()))return;
+        if(enrollmentDialog!=null&&enrollmentDialog.isShowing())return;
+
+        firstRunAccess=new ReaderAddressSettings(this,readerAccess,serverChecks,true,
+                this::finishFirstRunEnrollment);
+        firstRunAccess.setPadding(dp(18),dp(16),dp(18),dp(16));
+        firstRunAccess.setBackgroundColor(palette.panel);
+        palette.apply(firstRunAccess);
+        ScrollView content=new ScrollView(this);
+        content.setFillViewport(true);
+        content.setBackgroundColor(palette.panel);
+        content.addView(firstRunAccess,new ScrollView.LayoutParams(-1,-2));
+
+        Dialog dialog=new Dialog(this);
+        dialog.setContentView(content);
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+        Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            int available=getResources().getDisplayMetrics().widthPixels-dp(32);
+            window.setLayout(Math.max(dp(240),Math.min(available,dp(520))),-2);
+        }
+        enrollmentDialog=dialog;
+    }
+
+    private void finishFirstRunEnrollment(){
+        if(!ReaderEnrollmentUiState.isVerifiedSerial(readerAccess.enrolledSerial()))return;
+        if(enrollmentDialog!=null&&enrollmentDialog.isShowing())enrollmentDialog.dismiss();
+        enrollmentDialog=null;
+        firstRunAccess=null;
+        updates.addressChanged();
+        updateConnectionRouteStatus();
+        if(addressSettings!=null)addressSettings.refreshEnrollment();
+        serverStatus.setText(serverLabel());
+        serverChanged();
+    }
+
+    private String serverLabel(){
+        return readerAccess==null||readerAccess.settings().hubId.isEmpty()
+                ?"Signed Tor address":"Private hub";
+    }
+
+    private void openAddressSettings(){
         readingSettings();
-        pairing.setVisibility(View.VISIBLE);
-        palette.apply(pairing);
-        readingMenu.post(()->readingMenu.smoothScrollTo(0,settingsPanel.getTop()+networkSettings.getTop()+pairing.getTop()));
+        addressSettings.refreshEnrollment();
+        addressSettings.setVisibility(View.VISIBLE);
+        palette.apply(addressSettings);
+        readingMenu.post(()->readingMenu.smoothScrollTo(0,settingsPanel.getTop()+networkSettings.getTop()+addressSettings.getTop()));
     }
 
     private void keepScreenOn(boolean enabled){
         if(enabled)getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    /** The switch controls whether a cap applies. Keep the last slider value while unlimited. */
+    private final class CompressionControl {
+        final String name;
+        final Switch limited;
+        final TextView label;
+        final SeekBar maximum;
+
+        CompressionControl(LinearLayout box,android.content.SharedPreferences prefs,String name,int initial){
+            this.name=name;
+            limited=new Switch(MainActivity.this);
+            limited.setText("Limit "+name+" compression");
+            limited.setChecked(prefs.getBoolean("limit"+name+"Compression",true));
+            box.addView(limited);
+            label=settingLabel(box,"");
+            maximum=AppPalette.slider(MainActivity.this);
+            maximum.setMax(65);
+            maximum.setProgress(prefs.getInt("max"+name+"Compression",initial));
+            maximum.setContentDescription("Maximum "+name+" compression");
+            box.addView(maximum);
+            update();
+        }
+
+        void listen(Runnable change){
+            limited.setOnCheckedChangeListener((view,on)->{update();change.run();});
+            onSlider(maximum,percent->{update();change.run();});
+        }
+
+        void update(){
+            int percent=maximum.getProgress();
+            maximum.setEnabled(limited.isChecked());
+            label.setText(limited.isChecked()
+                ?"Maximum "+name+" compression · "+(percent==0?"0% (off)":percent+"%")
+                :name+" compression · Unlimited");
+        }
+
+        Object value(){return limited.isChecked()?maximum.getProgress():JSONObject.NULL;}
+
+        void save(android.content.SharedPreferences.Editor editor){
+            editor.putBoolean("limit"+name+"Compression",limited.isChecked())
+                .putInt("max"+name+"Compression",maximum.getProgress());
+        }
     }
 
     private void buildSettings(android.content.SharedPreferences prefs){
@@ -653,16 +944,8 @@ public final class MainActivity extends Activity {
         final Runnable[] apply={()->{}};
         appearanceEditor=new AppearanceSettings.Editor(this,appearance,prefs,()->apply[0].run());
         box.addView(appearanceEditor);
-        Switch limit=new Switch(this);
-        limit.setText("Limit English compression");
-        limit.setChecked(limitEnglishCompression);
-        box.addView(limit);
-        TextView maxLabel=settingLabel(box,"Maximum English compression");
-        SeekBar maxCompression=AppPalette.slider(this);
-        maxCompression.setMax(65);
-        maxCompression.setProgress(maximumEnglishCompression);
-        maxCompression.setContentDescription("Maximum English compression");
-        box.addView(maxCompression);
+        englishCompression=new CompressionControl(box,prefs,"English",35);
+        transliterationCompression=new CompressionControl(box,prefs,"Transliteration",0);
         Switch hyphenation=new Switch(this);
         hyphenation.setText("Hyphenate English");
         hyphenation.setChecked(englishHyphenation);
@@ -671,7 +954,9 @@ public final class MainActivity extends Activity {
         SeekBar gap=slider(box,"Column spacing",ReaderSettings.MAX_COLUMN_GAP,columnSpacing);
         String[] families={"Sans","Serif"};
         settingLabel(box,"Hebrew font");
-        Spinner hFont=choices(families,Math.min(prefs.getInt("hebrew02",0),1));
+        // 0.7.3 persisted useEzraSilSr=false even when the user never chose a font.
+        // Start everyone on SR once, then remember an explicit regular Ezra choice.
+        Spinner hFont=choices(new String[]{"Ezra SIL SR","Ezra SIL"},prefs.getBoolean("regularEzraSil",false)?1:0);
         box.addView(hFont);
         settingLabel(box,"English font");
         Spinner eFont=choices(families,prefs.getInt("english02",0));
@@ -687,29 +972,29 @@ public final class MainActivity extends Activity {
         box.addView(cantillation);
 
         ReadingPreview preview=new ReadingPreview(this);
-        menuPane.addView(preview,new LinearLayout.LayoutParams(-1,-2));
+        box.addView(preview,new LinearLayout.LayoutParams(-1,-2));
 
         SeekBar friction=slider(box,"Flick friction",150,Math.max(0,Math.min(150,Math.round(flingFriction*100)-50)));
         TextView frictionLabel=settingLabel(box,"");
         Runnable change=()->{
-            limitEnglishCompression=limit.isChecked();
             englishHyphenation=hyphenation.isChecked();
-            maximumEnglishCompression=maxCompression.getProgress();
-            maxCompression.setEnabled(limitEnglishCompression);
-            maxLabel.setText("Maximum English compression · "+maximumEnglishCompression+"%");
             lineScale=(125+leading.getProgress())/100f;
             columnSpacing=gap.getProgress();
             flingFriction=frictionAt(friction.getProgress());
-            prefs.edit().putInt("hebrew02",hFont.getSelectedItemPosition())
+            android.content.SharedPreferences.Editor editor=prefs.edit();
+            englishCompression.save(editor);
+            transliterationCompression.save(editor);
+            editor.putBoolean("regularEzraSil",hFont.getSelectedItemPosition()==1)
                 .putInt("english02",eFont.getSelectedItemPosition())
                 .putInt("style",latinFont.getSelectedItemPosition())
                 .putBoolean("transliterationCantillation",cantillation.isChecked()).putFloat("lineScale05",lineScale)
                 .putInt("columnSpacing04",columnSpacing).putFloat("friction05",flingFriction)
-                .putInt("columns02",columnMask).putBoolean("limitEnglishCompression",limitEnglishCompression)
-                .putInt("maxEnglishCompression",maximumEnglishCompression)
+                .putInt("columns02",columnMask)
                 .putBoolean("englishHyphenation",englishHyphenation).apply();
             appearance.save(prefs);
             refreshAppearance();
+            ui.removeCallbacks(appearanceTick);
+            if(foreground && appearance.enabled)ui.post(appearanceTick);
             frictionLabel.setText(String.format(Locale.ROOT,"%.2f× standard friction",flingFriction));
             AppPalette previewColors=new AppPalette(appearance.profiles[appearance.selected]);
             preview.update(readingOptions(previewColors),hFont.getSelectedItemPosition(),
@@ -717,10 +1002,10 @@ public final class MainActivity extends Activity {
             applyStyle();
         };
         apply[0]=change;
-        limit.setOnCheckedChangeListener((view,on)->change.run());
+        englishCompression.listen(change);
+        transliterationCompression.listen(change);
         hyphenation.setOnCheckedChangeListener((view,on)->change.run());
         cantillation.setOnCheckedChangeListener((view,on)->change.run());
-        onSlider(maxCompression,value->change.run());
         onSlider(friction,value->change.run());
         settingLabel(box,"Flick to test");
         box.addView(frictionTest(friction),new LinearLayout.LayoutParams(-1,dp(135)));
@@ -780,6 +1065,7 @@ public final class MainActivity extends Activity {
 
     private void openPrint(){
         if(!haveReading)return;
+        finishTypeResize();
         if(printPanel.getVisibility()==View.VISIBLE){
             printPanel.setVisibility(View.GONE);
             return;
@@ -852,7 +1138,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openQuick(String book,int number,int paragraph){
-        withMetadata(book,metadata->{
+        withMetadata(book,book+" "+number,metadata->{
             int index=LibraryRepository.sectionIndex(metadata,book+" "+number);
             if(index<0)throw new IOException("Choose a chapter in Library");
             openSection(metadata,index,paragraph);
@@ -861,23 +1147,28 @@ public final class MainActivity extends Activity {
 
     private interface MetadataAction {void accept(JSONObject meta)throws Exception;}
 
-    private void withMetadata(String title,MetadataAction action){
+    private void withMetadata(String title,String heading,MetadataAction action){
         try{
             ServerOrigin origin=selectedServer();
             if(!origin.cacheKey().equals(catalogOrigin))throw new IOException("The selected library is still loading.");
             JSONObject work=library.works.get(title);
             if(work==null)throw new IOException("Choose an existing library work");
             RequestScope.Ticket ticket=workRequests.begin(origin);
+            ticket.measured("book indexes",0,1,0,library.sizes.metadataBytes(work),0);
+            showLoading(heading,ticket);
             network.execute(()->{
                 try{
+                    if(ticket.canceled())return;
                     JSONObject metadata=library.publicMetadata(ticket.origin,work,ticket);
                     ui.post(()->workRequests.publish(ticket,()->{
                         if(!alive)return;
+                        if(openingWork==ticket)hideLoading();
                         try{if(selectedServer().equals(ticket.origin))action.accept(metadata);}
                         catch(Exception error){Toast.makeText(this,error.getMessage(),Toast.LENGTH_LONG).show();}
                     }));
                 }catch(Exception error){
                     ui.post(()->workRequests.publish(ticket,()->{
+                        if(openingWork==ticket)hideLoading();
                         if(alive)Toast.makeText(this,serverError(error),Toast.LENGTH_LONG).show();
                     }));
                 }finally{ticket.finished();}
@@ -927,8 +1218,20 @@ public final class MainActivity extends Activity {
         bindBookTitle(titles,hebrew,title);
         libraryPage.addView(titles,new LinearLayout.LayoutParams(-1,-2));
         return libraryPage;}
-    private void showReader(){
+    private void cancelCatalogLoad(){
         libraryRequests.cancel();
+        if(catalogLoad==null)return;
+        // A saved catalog may still be in the back stack while its refresh
+        // is canceled. Returning to it must not revive a stale progress bar.
+        catalogBar.setVisibility(View.GONE);
+        if(startupConnection!=null)startupConnection.setVisibility(View.GONE);
+        if(catalogLoad.origin.usesPrivateWire())connectionStatus.cancelCatalog();
+        catalogLoad=null;
+        catalogBar=null;
+        startupConnection=null;
+    }
+    private void showReader(){
+        cancelCatalogLoad();
         workRequests.cancel();
         libraryShown=false;
         setReadingMenu(false);
@@ -956,10 +1259,11 @@ public final class MainActivity extends Activity {
         surface.stopFling();
         menuShown=false;
         libraryShown=true;
-        if(libraryPage==null){showLibrary();return;}
+        if(libraryPage==null||(libraryData==null&&catalogLoad==null)){showLibrary();return;}
         if(libraryPage.getParent()==null)page.addView(libraryPage,new FrameLayout.LayoutParams(-1,-1));
         libraryPage.bringToFront();
         updatePresentation();
+        updateConnectionDiagnostics();
     }
 
     private void popLibrary(){
@@ -981,7 +1285,7 @@ public final class MainActivity extends Activity {
         commentaryPending=false;
         commentaryLinks=new JSONArray();
         commentarySelected.clear();
-        libraryRequests.cancel();
+        cancelCatalogLoad();
         requests.cancel();
         workRequests.cancel();
         libraryData=null;
@@ -994,6 +1298,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showLibrary(){
+        cancelCatalogLoad();
         setReadingMenu(false);
         closeRenderedReader();
         surface.stopFling();
@@ -1001,8 +1306,30 @@ public final class MainActivity extends Activity {
         menuShown=false;
         libraryTrail.clear();
         LinearLayout box=libraryBase("Private Reader · Library","ספרייה");
-        if(needsPairing()){
-            box.addView(button("Pair with a server",this::openPairingSettings));
+        if(readerAccess.setupPending()){
+            waitingForWire=true;
+            libraryLabel(box,"Starting the private connection. First launch can take up to two minutes.",16);
+            ConnectionDiagnosticsView console=new ConnectionDiagnosticsView(this,true,this::copyAppLog);
+            startupConnection=console;
+            box.addView(console,new LinearLayout.LayoutParams(-1,-2));
+            updateConnectionDiagnostics();
+            updatePresentation();
+            return;
+        }
+        waitingForWire=false;
+        if(needsAddress()){
+            libraryLabel(box,"Connect with the signed Reader invitation you received.",15);
+            box.addView(button("Open Access settings",this::openAddressSettings));
+            updatePresentation();
+            return;
+        }
+        if(readerAccess.settings().hubId.isEmpty()
+                &&ReaderEnrollmentUiState.isVerifiedSerial(readerAccess.enrolledSerial())){
+            libraryLabel(box,"Your Reader enrollment is saved, but the private connection is unavailable. Check your network and retry; you do not need another invitation.",15);
+            box.addView(button("Retry connection",()->readerAccess.retrySavedAccess(()->ui.post(()->{
+                if(alive){updateConnectionRouteStatus();serverStatus.setText(serverLabel());showLibrary();}
+            }))));
+            box.addView(button("Settings",this::readingSettings));
             updatePresentation();
             return;
         }
@@ -1014,7 +1341,7 @@ public final class MainActivity extends Activity {
             actions.addView(button("Last reading",()->{
                 String recent=last.getString("libraryWork03","");
                 if(recent.isEmpty()){load();return;}
-                withMetadata(recent,metadata->{
+                withMetadata(recent,last.getString("libraryRef05",recent),metadata->{
                     int section=LibraryRepository.sectionIndex(metadata,last.getString("libraryRef05",""));
                     openSection(metadata,section>=0?section:last.getInt("librarySection03",0),last.getInt("libraryParagraph03",1));
                 });
@@ -1031,11 +1358,11 @@ public final class MainActivity extends Activity {
                 libraryContents(libraryData.getJSONArray("toc"),"All books");
                 return;
             }
-            boolean standard=ServerOrigin.DEFAULT.equals(origin);
+            boolean standard=origin.usesPrivateWire();
             final ConnectionDiagnosticsView console;
             TextView progress=libraryLabel(box,"Loading verified library catalog…",16);
             if(standard){
-                console=new ConnectionDiagnosticsView(this,true);
+                console=new ConnectionDiagnosticsView(this,true,this::copyAppLog);
                 startupConnection=console;
                 box.addView(console,new LinearLayout.LayoutParams(-1,-2));
                 progress.setVisibility(View.GONE);
@@ -1043,6 +1370,11 @@ public final class MainActivity extends Activity {
                 updateConnectionDiagnostics();
             }else console=null;
             RequestScope.Ticket ticket=libraryRequests.begin(origin);
+            catalogLoad=ticket;
+            catalogBar=new LoadBar(this);
+            box.addView(catalogBar,new LinearLayout.LayoutParams(-1,-2));
+            palette.apply(catalogBar);
+            updateConnectionDiagnostics();
             catalogNetwork.execute(()->loadLibraryCatalog(ticket,box,progress,console));
         }catch(Exception error){libraryLabel(box,error.getMessage(),16);}
     }
@@ -1073,6 +1405,7 @@ public final class MainActivity extends Activity {
             ui.post(()->libraryRequests.publish(ticket,()->{
                 if(!alive)return;
                 box.removeView(progress);
+                finishCatalogProgress(ticket,box);
                 if(console!=null){
                     box.removeView(console);
                     if(startupConnection==console)startupConnection=null;
@@ -1085,21 +1418,29 @@ public final class MainActivity extends Activity {
                 updateConnectionDiagnostics();
             }));
         }catch(Exception error){
-            if(standard&&!ticket.canceled())connectionStatus.update(ReaderConnectionStatus.Step.CATALOG,
-                showedCache?"Offline · saved catalog available":"Could not load catalog",ReaderConnectionStatus.FAILED);
+            if(standard&&!ticket.canceled()){
+                String reason=error instanceof org.json.JSONException?"catalog JSON or schema rejected"
+                    :error instanceof IOException?"catalog transport or validation error":"catalog processing error";
+                readerAccess.diagnostics().event("Android catalog failed ("+reason+")");
+                connectionStatus.update(ReaderConnectionStatus.Step.CATALOG,
+                    showedCache?"Offline · saved catalog available":"Could not load catalog",ReaderConnectionStatus.FAILED);
+            }
             final boolean hadCache=showedCache;
             ui.post(()->libraryRequests.publish(ticket,()->{
                 if(!alive)return;
+                finishCatalogProgress(ticket,box);
                 if(hadCache&&console!=null){
                     box.removeView(console);
                     if(startupConnection==console)startupConnection=null;
                     progress.setText("Offline · saved catalog available");
-                }else if(error instanceof OwnerFetch.ApprovalRequired){
-                    progress.setText("Ask the library owner to approve this device.");
+                    Button retry=button("Retry live catalog",()->{libraryData=null;showLibrary();});
+                    box.addView(retry,box.indexOfChild(progress)+1,new LinearLayout.LayoutParams(-1,-2));
+                    palette.apply(retry);
                 }else progress.setText(serverError(error));
                 if(standard&&!hadCache){
                     LinearLayout approval=row();
-                    approval.addView(button("Pair with a server",this::openPairingSettings));
+                    if(!ReaderEnrollmentUiState.isVerifiedSerial(readerAccess.enrolledSerial()))
+                        approval.addView(button("Open Access settings",this::openAddressSettings));
                     approval.addView(button("Try again",()->{libraryData=null;showLibrary();}));
                     box.addView(approval);
                 }
@@ -1107,6 +1448,14 @@ public final class MainActivity extends Activity {
                 updateConnectionDiagnostics();
             }));
         }finally{ticket.finished();}
+    }
+
+    private void finishCatalogProgress(RequestScope.Ticket ticket,LinearLayout box){
+        if(catalogLoad==ticket){
+            box.removeView(catalogBar);
+            catalogLoad=null;
+            catalogBar=null;
+        }
     }
 
     private void displayLibraryCatalog(RequestScope.Ticket ticket,LinearLayout box,JSONObject data){
@@ -1124,12 +1473,19 @@ public final class MainActivity extends Activity {
         // keeps the immutable origin ticket until this runnable is enqueued.
         if(Looper.myLooper()!=Looper.getMainLooper()){ui.post(()->libraryContents(nodes,path));return;}
         if(!alive||!libraryShown)return;
-        LinearLayout box=libraryPage;libraryLabel(box,path+" · "+library.works.size()+" catalog works",16);
+        LinearLayout box=libraryPage;
+        long total=library.sizes.libraryBytes(libraryData);
+        String summary=path;
+        if(libraryTrail.isEmpty()){
+            summary+=" · "+String.format(Locale.ROOT,"%,d works",library.works.size());
+            if(total>=0)summary+=" · "+ProgressUnits.bytes(total);
+        }
+        libraryLabel(box,summary,16);
         EditText query=new EditText(this);query.setSingleLine(true);query.setHint("Search English / Hebrew titles");query.setTextColor(Color.WHITE);query.setContentDescription("Search every catalog work by title");box.addView(query);
         ListView list=new ListView(this);box.addView(list,new LinearLayout.LayoutParams(-1,0,1));ArrayList<JSONObject> shown=new ArrayList<>();final int[] limit={200};
         Runnable render=()->{shown.clear();ArrayList<String> labels=new ArrayList<>();String term=query.getText().toString().trim().toLowerCase(Locale.ROOT);
             if(term.isEmpty()){for(int n=0;n<nodes.length();n++){JSONObject item=nodes.optJSONObject(n);if(item==null)continue;shown.add(item);labels.add(item.has("contents")?"▸ "+item.optString("category")+" · "+item.optString("heCategory"):item.optString("title")+"\n"+item.optString("heTitle"));}}
-            else{ArrayList<JSONObject> matches=new ArrayList<>();for(JSONObject w:library.works.values())if((w.optString("title")+" "+w.optString("heTitle")+" "+w.optString("aliases")+" "+w.optString("heAliases")).toLowerCase(Locale.ROOT).contains(term))matches.add(w);Collections.sort(matches,(a,b)->a.optString("title").compareToIgnoreCase(b.optString("title")));for(int n=0;n<Math.min(limit[0],matches.size());n++){JSONObject w=matches.get(n);shown.add(w);labels.add(w.optString("title")+"\n"+w.optString("heTitle"));}if(matches.size()>limit[0]){shown.add(null);labels.add("Show more results ("+matches.size()+" matches)");}}
+            else{ArrayList<JSONObject> matches=new ArrayList<>();for(JSONObject w:library.works.values())if((w.optString("title")+" "+w.optString("heTitle")+" "+w.optString("aliases")+" "+w.optString("heAliases")).toLowerCase(Locale.ROOT).contains(term))matches.add(w);for(int n=0;n<Math.min(limit[0],matches.size());n++){JSONObject w=matches.get(n);shown.add(w);labels.add(w.optString("title")+"\n"+w.optString("heTitle"));}if(matches.size()>limit[0]){shown.add(null);labels.add("Show more results ("+matches.size()+" matches)");}}
             list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels) {
                 @Override public View getView(int position,View recycled,android.view.ViewGroup parent) {
                     JSONObject work=shown.get(position);
@@ -1140,7 +1496,11 @@ public final class MainActivity extends Activity {
                     }
                     LinearLayout titles=recycled instanceof LinearLayout?(LinearLayout)recycled:bookTitleRow(16);
                     if(work.has("contents"))bindBookTitle(titles,work.optString("heCategory"),"▸ "+work.optString("category"));
-                    else bindBookTitle(titles,work.optString("heTitle"),work.optString("title"));
+                    else {
+                        long size=library.sizes.workBytes(work);
+                        bindBookTitle(titles,work.optString("heTitle"),work.optString("title")
+                            +(size>0?" · "+ProgressUnits.bytes(size):""));
+                    }
                     return titles;
                 }
             });};
@@ -1148,7 +1508,7 @@ public final class MainActivity extends Activity {
         list.setOnItemClickListener((p,v,n,id)->{JSONObject item=shown.get(n);if(item==null){limit[0]+=200;render.run();return;}if(item.has("contents")){libraryTrail.push(libraryPage);libraryBase(item.optString("category"),item.optString("heCategory"));libraryContents(item.optJSONArray("contents"),path+" / "+item.optString("category"));}else showWork(item.optString("title"));});render.run();
     }
     private void showWork(String title){
-        withMetadata(title,metadata->showWork(title,metadata));
+        withMetadata(title,title,metadata->showWork(title,metadata));
     }
 
     private void showWork(String title,JSONObject metadata){
@@ -1158,6 +1518,8 @@ public final class MainActivity extends Activity {
             menuShown=false;
             JSONArray sections=metadata.getJSONArray("sections");
             LinearLayout box=libraryBase(title,hebrewTitle(title));
+            long bytes=library.sizes.workBytes(library.works.get(title));
+            if(bytes>0)libraryLabel(box,sections.length()+" sections · "+ProgressUnits.bytes(bytes)+" of text",15);
             updatePresentation();
             if(sections.length()==0){
                 libraryLabel(box,"This work has no readable sections in the verified server catalog.",16);
@@ -1182,6 +1544,8 @@ public final class MainActivity extends Activity {
                 list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){
                     @Override public View getView(int position,View recycled,ViewGroup parent){
                         View view=super.getView(position,recycled,parent);
+                        long bytes=library.sectionBytes(metadata,entries.get(position));
+                        if(bytes>0)((TextView)view).setText(labels.get(position)+" · "+ProgressUnits.bytes(bytes));
                         palette.apply(view);
                         return view;
                     }
@@ -1220,7 +1584,7 @@ public final class MainActivity extends Activity {
         }
         if(match==null){Toast.makeText(this,"Choose the work and section in Library",Toast.LENGTH_LONG).show();return;}
         final String title=match;
-        withMetadata(title,metadata->{
+        withMetadata(title,wanted,metadata->{
             if(wanted.equalsIgnoreCase(title)){showWork(title,metadata);return;}
             JSONArray sections=metadata.getJSONArray("sections");
             for(int i=0;i<sections.length();i++){
@@ -1281,6 +1645,8 @@ public final class MainActivity extends Activity {
     }
 
     private void setLocation(JSONObject section,int index,int paragraph){
+        long bytes=library.sectionBytes(currentMetadata,index);
+        currentSectionSize=bytes>0?" · "+ProgressUnits.bytes(bytes):"";
         currentSection=index;
         currentParagraph=paragraph;
         if(!chapter.hasFocus()||!menuShown)chapter.setText(section.optString("address"));
@@ -1301,6 +1667,7 @@ public final class MainActivity extends Activity {
             JSONObject entry=metadata.getJSONArray("sections").getJSONObject(index);
             String title=metadata.getString("title"),ref=entry.getString("ref");
             final ServerOrigin origin=selectedServer();
+            finishTypeResize();
             activeBook=title;
             activeWork=metadata.optBoolean("public")?metadata:library.works.get(title);
             hebrewEdition=getPreferences(MODE_PRIVATE).getString(editionPreference(title,"he"),"");
@@ -1333,17 +1700,23 @@ public final class MainActivity extends Activity {
             readingSpeed=0;
             scrollDirection=1;
             final RequestScope.Ticket ticket=requests.begin(origin);
+            JSONArray parts=entry.optJSONArray("parts");
+            if(parts!=null)ticket.measured("text parts",0,parts.length(),0,library.sectionBytes(metadata,index),0);
+            commentaryShown=false;
             beginCommentary(ticket,ref);
             showFootnote(null);
+            showLoading(ref,null);
             nativeBegin(ticket.generation);
             lastStatus="";
             status.setText("Loading requested section…");
             network.execute(()->{
                 try{
+                    if(ticket.canceled())return;
                     long started=SystemClock.elapsedRealtime();
                     byte[] body=useLegacy?library.legacy(origin,compiled,ticket):
                         library.fetchEditionPair(origin,metadata,index,he,en,ticket);
                     long ready=SystemClock.elapsedRealtime();
+                    if(useLegacy||!metadata.optBoolean("public"))ticket.measured("passages",1,1,body.length);
                     requests.publish(ticket,()->{
                         if(!alive)return;
                         if(useLegacy)nativeLoad(body,title,chapterNumber,paragraph,ticket.generation,ready,ready-started);
@@ -1419,6 +1792,9 @@ public final class MainActivity extends Activity {
                     if(adjacentRequests.isCurrent(ticket)){
                         fetchingAdjacent=false;
                         retryAdjacent=SystemClock.elapsedRealtime()+(networkFailed?3500:700);
+                        ui.removeCallbacks(retryPrefetch);
+                        if(!networkFailed && foreground && !menuShown && !libraryShown)
+                            ui.postDelayed(retryPrefetch,710);
                     }
                 });
             }
@@ -1426,8 +1802,11 @@ public final class MainActivity extends Activity {
     }
 
     private void closeRenderedReader(){
+        finishTypeResize();
+        hideLoading();
         if(!haveReading)return;
         haveReading=false;
+        endCommentaryLoad();
         embeddedNotes=false;
         showFootnote(null);
         readerOverlay.clearSelection();
@@ -1450,6 +1829,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed(){
+        if(enrollmentDialog!=null&&enrollmentDialog.isShowing())return;
+        if(openingWork!=null){cancelOpeningWork();return;}
         if(readerOverlay.clearSelection())return;
         if(menuShown){setReadingMenu(false);return;}
         if(openFootnote!=null){nativeDismissFootnote();showFootnote(null);return;}
@@ -1459,79 +1840,114 @@ public final class MainActivity extends Activity {
     }
 
     private void addServerControls(LinearLayout box){
-        pairing=new ReaderPairing(this,readerAccess,serverChecks,()->{
+        addressSettings=new ReaderAddressSettings(this,readerAccess,serverChecks,false,()->{
             if(!alive)return;
-            updates.pairingChanged();
-            boolean changed=servers.isCustom();
-            servers.chooseDefault();
-            try {
-                if(changed || !selectedServer().cacheKey().equals(catalogOrigin)) {
-                    serverChanged();
-                    setReadingMenu(true);
-                }
-            }catch(IOException error){serverStatus.setText(serverError(error));}
-        },view->palette.apply(view));
-        box.addView(button("Pair with a server",this::openPairingSettings));
-        box.addView(pairing);
-        LinearLayout form=new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setVisibility(View.GONE);
-        Button defaults=button("Use paired server",()->{
-            if(servers.isCustom()){
-                try{servers.chooseDefault();serverChanged();setReadingMenu(true);}
-                catch(Exception error){serverStatus.setText(serverError(error));}
-            }
+            updates.addressChanged();
+            addressSettings.refreshEnrollment();
+            serverStatus.setText(serverLabel());
+            serverChanged();
+            setReadingMenu(true);
         });
-        box.addView(defaults);
-        box.addView(button("Custom server",()->form.setVisibility(form.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE)));
-        box.addView(form);
-        EditText name=new EditText(this);name.setSingleLine(true);name.setHint("Optional server name");name.setText(servers.customName());form.addView(name);
-        EditText address=new EditText(this);address.setSingleLine(true);address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);address.setHint("https://reader.example:443");address.setText(servers.customAddress());form.addView(address);
-        TextView progress=settingLabel(form,"");
-        Button verify=button("Verify and use",()->{});
-        form.addView(verify);
-        verify.setOnClickListener(view->{
-            final ServerOrigin candidate;
-            try{candidate=ServerOrigin.parse(address.getText().toString());}
-            catch(IOException error){address.setError(error.getMessage());return;}
-            final String localName=name.getText().toString();
-            final RequestScope.Ticket probe=serverVerification.begin(candidate);
-            address.setEnabled(false);name.setEnabled(false);verify.setEnabled(false);
-            progress.setText("Verifying server…");
-            serverChecks.execute(()->{
-                try{
-                    PublicLibrary.root(probe.origin,probe);
-                    ui.post(()->serverVerification.publish(probe,()->{
-                        if(!alive)return;
-                        servers.acceptVerified(candidate,localName);
-                        address.setEnabled(true);name.setEnabled(true);verify.setEnabled(true);
-                        progress.setText("Custom server selected.");
-                        serverChanged();setReadingMenu(true);
-                    }));
-                }catch(Exception error){
-                    ui.post(()->serverVerification.publish(probe,()->{
-                        if(!alive)return;
-                        address.setEnabled(true);name.setEnabled(true);verify.setEnabled(true);
-                        progress.setText(serverError(error));
-                    }));
-                }finally{probe.finished();}
-            });
-        });
+        addressSettings.setVisibility(View.VISIBLE);
+        box.addView(addressSettings);
     }
 
     private void beginCommentary(RequestScope.Ticket ticket,String ref){
         commentaryRequests.cancel();
+        endCommentaryLoad();
+        commentaryFailed=false;
         baseTicket=ticket;
         baseReference=ref;
         commentaryLinks=new JSONArray();
         commentaryPending=currentMetadata==null||!currentMetadata.optBoolean("public")
-            ||(ticket.origin.equals(ServerOrigin.DEFAULT)&&library.hasLegacyWork(activeBook));
-        commentaryState=commentaryPending?"Discovering existing linked sources after base text loads…":"";
+            ||(ticket.origin.usesPrivateWire()&&library.hasLegacyWork(activeBook));
+        commentaryState=commentaryPending?"Commentary will load after the passage.":"";
         commentarySelected=new HashSet<>(getPreferences(MODE_PRIVATE).getStringSet(commentaryKey(ticket.origin),Collections.emptySet()));
     }
     private String commentaryKey(ServerOrigin origin){try{byte[] b=java.security.MessageDigest.getInstance("SHA-256").digest(origin.address.getBytes("UTF-8"));StringBuilder h=new StringBuilder();for(byte x:b)h.append(String.format(Locale.ROOT,"%02x",x&255));return "commentary04_"+h;}catch(Exception e){throw new IllegalStateException(e);}}
-    private void discoverCommentary(){final RequestScope.Ticket base=baseTicket;if(base==null||!requests.isCurrent(base))return;final String ref=baseReference;final RequestScope.Ticket t=commentaryRequests.begin(base.origin);commentaryNetwork.execute(()->{try{JSONArray links=new CommentaryRepository(library).discover(t.origin,ref,t);ui.post(()->commentaryRequests.publish(t,()->{if(!alive||!requests.isCurrent(base))return;commentaryLinks=links;commentaryState=links.length()==0?"No linked commentary for this passage.":"";refreshCommentary();fetchCommentary();}));}catch(Exception e){ui.post(()->commentaryRequests.publish(t,()->{if(requests.isCurrent(base))commentaryState="Linked sources could not be verified: "+serverError(e);}));}finally{t.finished();}});}
-    private void fetchCommentary(){final RequestScope.Ticket base=baseTicket;if(base==null||!requests.isCurrent(base))return;final RequestScope.Ticket ticket=commentaryRequests.begin(base.origin);final JSONArray links=commentaryLinks;final Set<String> selected=new HashSet<>(commentarySelected);nativeCommentary(base.generation,new byte[]{91,93});if(selected.isEmpty())return;commentaryNetwork.execute(()->{try{byte[] snapshot=new CommentaryRepository(library).fetch(ticket.origin,links,selected,ticket);commentaryRequests.publish(ticket,()->{if(alive&&requests.isCurrent(base))nativeCommentary(base.generation,snapshot);});}catch(Exception e){ui.post(()->commentaryRequests.publish(ticket,()->{if(requests.isCurrent(base))commentaryState=serverError(e);}));}finally{ticket.finished();}});}
+    private final Runnable revealCommentary=()->{
+        if(!foreground||commentaryLoad==null||libraryShown||menuShown||waitingForText||openingWork!=null
+            ||openFootnote!=null)return;
+        commentaryBar.setVisibility(View.VISIBLE);
+        updateConnectionDiagnostics();
+    };
+
+    private RequestScope.Ticket startCommentaryLoad(RequestScope.Ticket base){
+        endCommentaryLoad();
+        commentaryFailed=false;
+        commentaryLoad=commentaryRequests.begin(base.origin);
+        // Fast cached lookups never flash over the passage.
+        ui.postDelayed(revealCommentary,280);
+        refreshCommentary();
+        return commentaryLoad;
+    }
+
+    private void endCommentaryLoad(){
+        ui.removeCallbacks(revealCommentary);
+        commentaryLoad=null;
+        if(commentaryBar!=null)commentaryBar.setVisibility(View.GONE);
+        if(menuCommentaryBar!=null)menuCommentaryBar.setVisibility(View.GONE);
+    }
+
+    private void commentaryFailed(RequestScope.Ticket ticket,Exception error){
+        ui.post(()->commentaryRequests.publish(ticket,()->{
+            if(!alive||ticket!=commentaryLoad)return;
+            endCommentaryLoad();
+            commentaryFailed=true;
+            commentaryState="Commentary unavailable. "+serverError(error);
+            refreshCommentary();
+        }));
+    }
+
+    private void discoverCommentary(){
+        final RequestScope.Ticket base=baseTicket;
+        if(base==null||!requests.isCurrent(base))return;
+        final String ref=baseReference;
+        commentaryState="Loading commentary…";
+        RequestScope.Ticket ticket=startCommentaryLoad(base);
+        commentaryNetwork.execute(()->{
+            try{
+                JSONArray links=new CommentaryRepository(library).discover(ticket.origin,ref,ticket);
+                ui.post(()->commentaryRequests.publish(ticket,()->{
+                    if(!alive||!requests.isCurrent(base)||ticket!=commentaryLoad)return;
+                    endCommentaryLoad();
+                    commentaryLinks=links;
+                    commentaryState=links.length()==0?"No linked commentary for this passage.":"";
+                    refreshCommentary();
+                    fetchCommentary();
+                }));
+            }catch(Exception error){commentaryFailed(ticket,error);}
+            finally{ticket.finished();}
+        });
+    }
+
+    private void fetchCommentary(){
+        final RequestScope.Ticket base=baseTicket;
+        if(base==null||!requests.isCurrent(base))return;
+        final JSONArray links=commentaryLinks;
+        final Set<String> selected=new HashSet<>(commentarySelected);
+        commentaryRequests.cancel();
+        endCommentaryLoad();
+        if(selected.isEmpty()||links.length()==0){
+            // A newly loaded base page is already empty. Only clear a prior selection.
+            if(commentaryShown){nativeCommentary(base.generation,new byte[]{91,93});commentaryShown=false;}
+            return;
+        }
+        RequestScope.Ticket ticket=startCommentaryLoad(base);
+        commentaryNetwork.execute(()->{
+            try{
+                byte[] snapshot=new CommentaryRepository(library).fetch(ticket.origin,links,selected,ticket);
+                ui.post(()->commentaryRequests.publish(ticket,()->{
+                    if(!alive||!requests.isCurrent(base)||ticket!=commentaryLoad)return;
+                    endCommentaryLoad();
+                    nativeCommentary(base.generation,snapshot);
+                    commentaryShown=true;
+                    refreshCommentary();
+                }));
+            }catch(Exception error){commentaryFailed(ticket,error);}
+            finally{ticket.finished();}
+        });
+    }
     private void saveCommentary(){if(baseTicket!=null){getPreferences(MODE_PRIVATE).edit().putStringSet(commentaryKey(baseTicket.origin),new HashSet<>(commentarySelected)).apply();fetchCommentary();}}
     private void toggleCommentary(){
         boolean show=commentaryPanel.getVisibility()!=View.VISIBLE;
@@ -1542,6 +1958,14 @@ public final class MainActivity extends Activity {
     private void refreshCommentary(){
         if(commentaryPanel.getVisibility()!=View.VISIBLE)return;
         commentaryPanel.removeAllViews();
+        menuCommentaryBar=null;
+        if(commentaryLoad!=null){
+            menuCommentaryBar=new LoadBar(this);
+            menuCommentaryBar.update("Loading commentary…",commentaryLoad,readerAccess);
+            commentaryPanel.addView(menuCommentaryBar,new LinearLayout.LayoutParams(-1,-2));
+            palette.apply(menuCommentaryBar);
+        }
+        if(commentaryFailed)commentaryPanel.addView(button("Retry commentary",this::discoverCommentary));
         if(embeddedNotes){
             CheckBox notes=new CheckBox(this);
             notes.setText("Ben’s notes");
@@ -1569,35 +1993,47 @@ public final class MainActivity extends Activity {
 
     private void copy(int track){copyText(nativeCopy(track),track);}
     private void copyText(String text,int track){if(text==null||text.isEmpty()){Toast.makeText(this,"Nothing to copy in this column",Toast.LENGTH_SHORT).show();return;}((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Private reader",text));Toast.makeText(this,"Copied "+(track==0?"Hebrew":track==1||track==3?"transliteration":"English"),Toast.LENGTH_SHORT).show();}
-    private void addAdvancedSettings(){
-        Button advanced=button("Advanced ▸",()->{});
-        advanced.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
-        settingsPanel.addView(advanced,new LinearLayout.LayoutParams(-1,-2));
-        advancedPanel=new LinearLayout(this);
-        advancedPanel.setOrientation(LinearLayout.VERTICAL);
-        advancedPanel.setVisibility(View.GONE);
-        settingsPanel.addView(advancedPanel,new LinearLayout.LayoutParams(-1,-2));
-        advancedPanel.addView(button("Rendering details",this::toggleDetails));
-        detailsText=settingLabel(advancedPanel,"");
+    private Button logToggle;
+
+    private void addAppLog(){
+        logToggle=button("Full debug log ▸",()->{
+            if(detailsText.getVisibility()==View.VISIBLE){collapseAppLog();return;}
+            detailsText.setText(appLog());
+            detailsText.setVisibility(View.VISIBLE);
+            logToggle.setText("Full debug log ▾");
+            logToggle.setContentDescription("Full debug log, expanded");
+            readingMenu.post(()->readingMenu.smoothScrollTo(0,
+                    Math.max(0,logToggle.getTop()+settingsPanel.getTop()-dp(8))));
+        });
+        logToggle.setAllCaps(false);
+        logToggle.setContentDescription("Full debug log, collapsed");
+        settingsPanel.addView(logToggle,new LinearLayout.LayoutParams(-1,-2));
+        Button copy=button("Copy app log",this::copyAppLog);
+        copy.setAllCaps(false);
+        settingsPanel.addView(copy,new LinearLayout.LayoutParams(-1,-2));
+        detailsText=settingLabel(settingsPanel,"");
+        detailsText.setTextSize(12);
+        detailsText.setTypeface(android.graphics.Typeface.MONOSPACE);
         detailsText.setTextIsSelectable(true);
         detailsText.setVisibility(View.GONE);
-        advanced.setContentDescription("Advanced, collapsed");
-        advanced.setOnClickListener(view->{
-            boolean expanded=advancedPanel.getVisibility()!=View.VISIBLE;
-            advancedPanel.setVisibility(expanded?View.VISIBLE:View.GONE);
-            advanced.setText(expanded?"Advanced ▾":"Advanced ▸");
-            advanced.setContentDescription(expanded?"Advanced, expanded":"Advanced, collapsed");
-            if(expanded){
-                updateConnectionDiagnostics();
-                readingMenu.post(()->readingMenu.smoothScrollTo(0,Math.max(0,advanced.getTop()+settingsPanel.getTop()-dp(8))));
-            }
-        });
+    }
+
+    private void collapseAppLog(){
+        if(detailsText==null||detailsText.getVisibility()!=View.VISIBLE)return;
+        detailsText.setText("");
+        detailsText.setVisibility(View.GONE);
+        logToggle.setText("Full debug log ▸");
+        logToggle.setContentDescription("Full debug log, collapsed");
     }
 
     private void addUpdateSettings(){
         settingLabel(settingsPanel,"App updates");
         TextView updateStatus=settingLabel(settingsPanel,"");
         updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ProgressBar updateBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        updateBar.setMax(100);
+        updateBar.setVisibility(View.GONE);
+        settingsPanel.addView(updateBar,new LinearLayout.LayoutParams(-1,dp(12)));
         Switch automatic=new Switch(this);
         automatic.setText("Automatic updates");
         automatic.setChecked(updates.automatic());
@@ -1610,6 +2046,8 @@ public final class MainActivity extends Activity {
         settingsPanel.addView(controls);
         refreshUpdates=()->{
             updateStatus.setText(updates.status());
+            updateBar.setVisibility(updates.progressVisible()?View.VISIBLE:View.GONE);
+            updateBar.setProgress(updates.progressPercent());
             action.setVisibility(updates.available()?View.VISIBLE:View.GONE);
             action.setText(updates.ready()?"Install update":"Download update");
         };
@@ -1617,33 +2055,131 @@ public final class MainActivity extends Activity {
     }
 
     private void updateConnectionDiagnostics(){
+        ui.removeCallbacks(connectionRefresh);
+        if(!alive||!foreground)return;
         boolean startupVisible=startupConnection!=null&&startupConnection.isShown();
         boolean advancedVisible=menuShown&&advancedConnection!=null&&advancedConnection.isShown();
+        RequestScope.Ticket opening=openingWork!=null?openingWork:
+            (waitingForText&&!menuShown&&!libraryShown?baseTicket:null);
+        boolean catalog=catalogLoad!=null&&!catalogLoad.canceled()&&catalogBar.isShown()&&libraryShown&&!menuShown;
+        boolean links=commentaryLoad!=null&&(commentaryBar.isShown()
+            ||(menuShown&&menuCommentaryBar!=null&&menuCommentaryBar.isShown()));
+        if(!startupVisible&&!advancedVisible&&opening==null&&!catalog&&!links)return;
+        readerAccess.pollProgress();
+        if(opening!=null){
+            String label=openingWork!=null?"Loading book…":"Loading text…";
+            if(opening.progress.total>0&&opening.progress.done==opening.progress.total)
+                label=openingWork!=null?"Preparing book…":"Rendering text…";
+            else if(opening.origin.usesPrivateWire())label+="\n"+readerAccess.readProgress(opening);
+            loadingBar.update(label,opening,readerAccess);
+        }
+        if(catalog)catalogBar.update(catalogLoad.progress.done==catalogLoad.progress.total?
+            "Preparing library…":libraryData!=null?"Refreshing catalog…":"Loading catalog…",catalogLoad,readerAccess);
+        if(links){
+            if(commentaryBar.isShown())commentaryBar.update("Loading commentary…",commentaryLoad,readerAccess);
+            if(menuCommentaryBar!=null&&menuCommentaryBar.isShown())
+                menuCommentaryBar.update("Loading commentary…",commentaryLoad,readerAccess);
+        }
+        // Local snapshots only. No packets, new connections, or timers while idle.
+        if(opening!=null||catalog||links){
+            ui.removeCallbacks(connectionRefresh);
+            ui.postDelayed(connectionRefresh,200);
+        }
         if(!startupVisible&&!advancedVisible)return;
         ReaderConnectionStatus.Snapshot state=connectionStatus.snapshot();
         if(startupVisible)startupConnection.update(state,palette,true);
-        if(advancedVisible)advancedConnection.update(state,palette,!servers.isCustom());
+        if(advancedVisible){
+            advancedConnection.update(state,palette,true);
+            updateConnectionRouteStatus();
+        }
+        if(opening!=null||catalog||links)return;
+        for(int progress:state.progress){
+            if(progress==ReaderConnectionStatus.WORKING){
+                ui.postDelayed(connectionRefresh,400);
+                break;
+            }
+        }
     }
 
-    private void toggleDetails(){
-        if(detailsText.getVisibility()==View.VISIBLE){detailsText.setVisibility(View.GONE);return;}
+    private void updateConnectionRouteStatus(){
+        if(connectionRouteStatus==null)return;
+        String access=readerAccess.enrollmentStatus();
+        String enrollment="Enrollment · "+Character.toUpperCase(access.charAt(0))+access.substring(1);
+        if(!enrollment.contentEquals(enrollmentStatus.getText()))enrollmentStatus.setText(enrollment);
+        String label="Transport · "+readerAccess.statusText();
+        if(!label.contentEquals(connectionRouteStatus.getText()))connectionRouteStatus.setText(label);
+    }
+
+    private String appLog(){
+        // Each section is independent so a failed transport or EGL setup
+        // cannot prevent a report. Never expose nativeStats or raw exceptions.
+        StringBuilder out=new StringBuilder(8192);
         try{
-            detailsText.setText(new JSONObject(nativeStats()).toString(2));
-            detailsText.setVisibility(View.VISIBLE);
-        }catch(Exception e){status.setText("Diagnostics unavailable.");}
+            WireReaderAccess.Settings selected=readerAccess.settings();
+            boolean paired=!selected.hubId.isEmpty();
+            PackageInfo app=getPackageManager().getPackageInfo(getPackageName(),0);
+            AndroidConnectionDiagnostics network=readerAccess.diagnostics();
+            out.append(ConnectionDiagnosticsFormatter.format(connectionStatus.snapshot(),diagnosticsUtcNow(),
+                app.versionName==null?"unknown":app.versionName,app.versionCode,
+                paired?"paired private WireGuard":"paired not configured",network.activeNetwork(),
+                paired?readerAccess.statusText():"",android.os.Build.VERSION.SDK_INT,network.history(),
+                readerAccess.nativeDiagnostics()));
+        }catch(Exception|LinkageError ignored){
+            out.append("Private Reader app log\nConnection details unavailable\n");
+        }
+        out.append('\n');
+        try{out.append(readerAccess.trafficSummary());}
+        catch(Exception|LinkageError ignored){out.append("WireGuard counters unavailable\n");}
+        try{out.append(power.report(this));}
+        catch(Exception|LinkageError ignored){out.append("Power status unavailable\n");}
+        try{out.append(nativeRenderLog());}
+        catch(Exception|LinkageError ignored){out.append("GPU status unavailable\n");}
+        return out.toString();
+    }
+
+    // One shot via Android's existing protected activity dump. No listener,
+    // background polling or logcat stream. Use the same redacted report as Copy.
+    @Override public void dump(String prefix,java.io.FileDescriptor fd,
+                               java.io.PrintWriter writer,String[] args){
+        if(args!=null&&args.length==1&&"--reader-debug".equals(args[0])){
+            writer.print(appLog());
+            writer.flush();
+            return;
+        }
+        super.dump(prefix,fd,writer,args);
+    }
+
+    private void copyAppLog(){
+        try{
+            String diagnostics=appLog();
+            if(detailsText!=null&&detailsText.getVisibility()==View.VISIBLE)detailsText.setText(diagnostics);
+            ClipboardManager clipboard=getSystemService(ClipboardManager.class);
+            if(clipboard==null)throw new IOException("Clipboard unavailable");
+            clipboard.setPrimaryClip(ClipData.newPlainText("Private Reader app log",diagnostics));
+            Toast.makeText(this,"App log copied.",Toast.LENGTH_SHORT).show();
+        }catch(Exception error){
+            Toast.makeText(this,"App log could not be copied.",Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private String diagnosticsUtcNow(){
+        java.text.SimpleDateFormat format=new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'",Locale.ROOT);
+        format.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return format.format(new Date());
     }
 
     @Override protected void onResume(){
         super.onResume();
         if(readerAccess!=null)readerAccess.networkChanged();
+        updateEnrollmentPrompt();
     }
 
-    @Override protected void onActivityResult(int request,int result,Intent data){
-        super.onActivityResult(request,result,data);
-        if(pairing!=null)pairing.activityResult(request,result,data);
+    @Override protected void onPause(){
+        finishTypeResize();
+        super.onPause();
     }
 
-    @Override protected void onDestroy(){alive=false;if(pairing!=null)pairing.close();commentaryRequests.cancel();commentaryNetwork.shutdownNow();adjacentRequests.cancel();adjacentWorker.shutdownNow();surface.stopFling();closeRenderedReader();requests.cancel();libraryRequests.cancel();workRequests.cancel();serverVerification.cancel();ui.removeCallbacks(poll);network.shutdownNow();catalogNetwork.shutdownNow();serverChecks.shutdownNow();for(PrintController controller:printControllers)controller.close();super.onDestroy();}
+    @Override protected void onDestroy(){alive=false;if(enrollmentDialog!=null)enrollmentDialog.dismiss();commentaryRequests.cancel();commentaryNetwork.shutdownNow();adjacentRequests.cancel();adjacentWorker.shutdownNow();surface.stopFling();closeRenderedReader();requests.cancel();libraryRequests.cancel();workRequests.cancel();serverVerification.cancel();ui.removeCallbacks(readStatus);ui.removeCallbacks(connectionRefresh);ui.removeCallbacks(retryPrefetch);network.shutdownNow();catalogNetwork.shutdownNow();serverChecks.shutdownNow();for(PrintController controller:printControllers)controller.close();super.onDestroy();}
 
     private final class ReaderOverlay extends View {
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1660,15 +2196,24 @@ public final class MainActivity extends Activity {
         }
 
         void update(JSONObject state){
+            float before=progress,oldFraction=visibleFraction;
             JSONArray scroll=state.optJSONArray("scroll_progress");
             if(!seeking()){
                 progress=scroll==null?0f:(float)scroll.optDouble(0,0);
                 visibleFraction=scroll==null?1f:(float)scroll.optDouble(1,1);
             }
             JSONArray current=state.optJSONArray("selection_handles");
-            for(int side=0;side<2;side++)handles[side]=current==null?Float.NaN:(float)current.optDouble(side,Double.NaN);
-            if(selection!=null)selection.invalidateContentRect();
-            invalidate();
+            boolean changed=false;
+            for(int side=0;side<2;side++){
+                float next=current==null?Float.NaN:(float)current.optDouble(side,Double.NaN);
+                changed|=Float.compare(handles[side],next)!=0;
+                handles[side]=next;
+            }
+            if(changed&&selection!=null)selection.invalidateContentRect();
+            if(changed||opacity>0f&&(before!=progress||oldFraction!=visibleFraction)){
+                power.overlayInvalidated();
+                invalidate();
+            }
         }
 
         void reset(){
@@ -1811,7 +2356,6 @@ public final class MainActivity extends Activity {
 
     private final class ReaderSurface extends SurfaceView implements SurfaceHolder.Callback {
         private float lastY,startY,pinchSize,pinchFocus;
-        private boolean pinchPosted;
         private Runnable verseTap;
         private long lastEvent;
         private boolean dragging,multi,attached,held;
@@ -1838,26 +2382,22 @@ public final class MainActivity extends Activity {
                         dragging=true;
                         stopFling();
                         pinchSize=typeSp;
+                        pinchFocus=detector.getFocusY();
                         return true;
                     }
                     @Override public boolean onScale(android.view.ScaleGestureDetector detector){
                         pinchSize=Math.max(8f,Math.min(64f,pinchSize*detector.getScaleFactor()));
+                        pinchFocus=detector.getFocusY();
                         float size=Math.round(pinchSize*2f)/2f;
                         if(size!=typeSp){
                             typeSp=size;
-                            pinchFocus=detector.getFocusY();
-                            if(!pinchPosted){
-                                pinchPosted=true;
-                                postOnAnimation(()->{
-                                    pinchPosted=false;
-                                    if(haveReading)nativeResizeType(typePixels(),pinchFocus);
-                                });
-                            }
+                            previewTypeResize(pinchFocus);
                         }
                         return true;
                     }
                     @Override public void onScaleEnd(android.view.ScaleGestureDetector detector){
-                        getPreferences(MODE_PRIVATE).edit().putFloat("size02",typeSp).apply();
+                        finishTypeResize();
+                        saveTypeSize();
                     }
                 });
             scale.setQuickScaleEnabled(false);
@@ -1867,7 +2407,7 @@ public final class MainActivity extends Activity {
             setContentDescription("Private Reader. Pinch to resize text within the columns. Flick to scroll. Triple tap to open the reading menu.");
         }
 
-        void stopFling(){fling.stop();readingSpeed=0;}
+        void stopFling(){finishTypeResize();fling.stop();readingSpeed=0;}
 
         void cancelVerseTap(){
             removeCallbacks(hold);
@@ -1886,6 +2426,7 @@ public final class MainActivity extends Activity {
 
         private void move(float delta,float speed){
             if(delta==0)return;
+            finishTypeResize();
             scrollDirection=delta>0?1:-1;
             readingSpeed=Math.max(0f,speed);
             lastScrollMotion=SystemClock.elapsedRealtime();
@@ -1895,6 +2436,7 @@ public final class MainActivity extends Activity {
 
         public void surfaceCreated(SurfaceHolder holder){}
         public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){
+            finishTypeResize();
             if(attached)nativeResize(width,height);
             else{
                 attached=true;
@@ -1903,6 +2445,7 @@ public final class MainActivity extends Activity {
             updateViewport();
         }
         public void surfaceDestroyed(SurfaceHolder holder){
+            finishTypeResize();
             attached=false;
             stopFling();
             nativeDetach();
@@ -1972,7 +2515,7 @@ public final class MainActivity extends Activity {
         private final AccessibilityNodeProvider provider=new AccessibilityNodeProvider(){
             @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id){JSONArray a=visible();if(id==View.NO_ID){AccessibilityNodeInfo n=AccessibilityNodeInfo.obtain(ReaderSurface.this);ReaderSurface.this.onInitializeAccessibilityNodeInfo(n);for(int i=0;i<a.length();i++){JSONObject v=a.optJSONObject(i);if(v!=null)n.addChild(ReaderSurface.this,v.optInt("index")+1);}n.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);n.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);n.setScrollable(true);n.addAction(new AccessibilityNodeInfo.AccessibilityAction(0x01010002,"Open reading menu"));n.addAction(new AccessibilityNodeInfo.AccessibilityAction(0x01010003,"Open Library"));return n;}
                 for(int i=0;i<a.length();i++){JSONObject v=a.optJSONObject(i);if(v==null||v.optInt("index")+1!=id)continue;AccessibilityNodeInfo n=AccessibilityNodeInfo.obtain();n.setSource(ReaderSurface.this,id);n.setParent(ReaderSurface.this);n.setPackageName(getPackageName());n.setClassName("android.view.View");n.setText(v.optString("text"));n.setEnabled(true);n.setFocusable(true);n.setVisibleToUser(isShown());n.setAccessibilityFocused(focused==id);n.addAction(focused==id?AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS:AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);n.addAction(AccessibilityNodeInfo.ACTION_CLICK);n.addAction(new AccessibilityNodeInfo.AccessibilityAction(0x01010001,"Copy transliteration"));Rect r=new Rect(0,(int)v.optDouble("top"),getWidth(),(int)v.optDouble("bottom"));n.setBoundsInParent(r);int[] xy=new int[2];getLocationOnScreen(xy);r.offset(xy[0],xy[1]);n.setBoundsInScreen(r);return n;}return null;}
-            @Override public boolean performAction(int id,int action,Bundle args){if(action==0x01010002){setReadingMenu(true);return true;}if(action==0x01010003){showLibrary();return true;}if(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD||action==AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD){move(getHeight()*.7f*(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD?1:-1),0);return true;}if(id<=0)return false;if(action==AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS||action==AccessibilityNodeInfo.ACTION_CLICK){focused=id;nativeSelect(id-1);AccessibilityEvent e=AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);e.setSource(ReaderSurface.this,id);e.setPackageName(getPackageName());e.setClassName("android.view.View");getParent().requestSendAccessibilityEvent(ReaderSurface.this,e);return true;}if(action==AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS){focused=-1;return true;}if(action==0x01010001){copyText(nativeCopyAt(id-1,1),1);return true;}return false;}
+            @Override public boolean performAction(int id,int action,Bundle args){finishTypeResize();if(action==0x01010002){setReadingMenu(true);return true;}if(action==0x01010003){showLibrary();return true;}if(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD||action==AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD){move(getHeight()*.7f*(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD?1:-1),0);return true;}if(id<=0)return false;if(action==AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS||action==AccessibilityNodeInfo.ACTION_CLICK){focused=id;nativeSelect(id-1);AccessibilityEvent e=AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);e.setSource(ReaderSurface.this,id);e.setPackageName(getPackageName());e.setClassName("android.view.View");getParent().requestSendAccessibilityEvent(ReaderSurface.this,e);return true;}if(action==AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS){focused=-1;return true;}if(action==0x01010001){copyText(nativeCopyAt(id-1,1),1);return true;}return false;}
         };
         @Override public AccessibilityNodeProvider getAccessibilityNodeProvider(){return provider;}
     }

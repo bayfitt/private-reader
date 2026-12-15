@@ -1,6 +1,8 @@
-Private Reader
-
-The app retrieves texts on demand from a server you pair. Available editions and source notices come from that server.
+Private Reader Rust GPU Preview 0.2
+Private evaluation package. No corpus is bundled. Reading text is fetched only
+from the existing private owner library. Text/source notices are retained in
+approved chapter records. JPS 1917 English is shown only when carried by the
+pinned chapter record; other English is not invented.
 
 Native dependencies and licenses (versions pinned by Cargo.lock):
 Krilla 0.8.2: MIT OR Apache-2.0; positioned vector PDF with embedded fonts.

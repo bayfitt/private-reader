@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Build and boot an isolated two-disk Asterinas guest. No NIC or root privileges.
+set -euo pipefail
+umask 077
+here=$(dirname "$(dirname "$(realpath "$0")")")
+tree=$(realpath "${ASTERINAS_DIR:-$here/../asterinas-reader}")
+image=$(realpath "${1:?pass the verified Snix release image directory}")
+out=$(realpath -m "${2:?new output directory}")
+[[ $# == 2 && ! -e "$out" && -s "$image/../verified.json" ]]
+[[ $(git -C "$tree" rev-parse HEAD) == 44ea402b8c98b9845f7ff6250aed00d5ab7a3565 ]]
+case "$tree/" in *src/*) echo "Use a checkout outside src/ for OSDK component registration" >&2; exit 2;; esac
+test -w /dev/kvm
+test -s "${VDSO_LIBRARY_DIR:?set the pinned linux_vdso directory}/vdso_x86_64.so"
+test "$(git -C "$VDSO_LIBRARY_DIR" rev-parse HEAD)" = 8af571775a3d3a1df3e84fc9709b9d6b160c771a
+git -C "$VDSO_LIBRARY_DIR" diff --quiet HEAD -- vdso_x86_64.so
+export VDSO_LIBRARY_DIR=$(realpath "$VDSO_LIBRARY_DIR")
+cache=${PUZZLE_CACHE:-$(dirname "$out")/.puzzle-build}
+mkdir -p "$cache/tmp"
+cache=$(realpath "$cache")
+export TMPDIR="$cache/tmp" CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+host=${PUZZLE_HOST_TARGET:-$cache/host}
+kernel=${PUZZLE_KERNEL_TARGET:-$cache/kernel}
+pack=${PUZZLE_PACK_TARGET:-$host}
+cd "$here"
+cargo build --locked --release --target-dir "$host" --manifest-path tools/puzzle-init/Cargo.toml --target x86_64-unknown-linux-musl
+cargo build --locked --release --target-dir "$host" --manifest-path tests/seccomp-probe/Cargo.toml \
+    --target x86_64-unknown-linux-musl --features asterinas
+cargo test --locked --target-dir "$pack" --manifest-path "$tree/tools/puzzlefs-pack/Cargo.toml"
+cargo build --locked --release --target-dir "$pack" --manifest-path "$tree/tools/puzzlefs-pack/Cargo.toml"
+(
+    export RUSTUP_TOOLCHAIN=nightly-2026-11-16 RUSTUP_HOME="${PUZZLE_RUSTUP:-${RUSTUP_HOME:-$HOME/.rustup}}"
+    if [[ -z ${PUZZLE_OSDK:-} ]]; then
+        OSDK_LOCAL_DEV=1 cargo build --locked --target-dir "$cache/tools" --manifest-path "$tree/osdk/Cargo.toml" --bin cargo-osdk
+        PUZZLE_OSDK="$cache/tools/debug"
+    fi
+    export CARGO_TARGET_DIR="$kernel" CARGO_PROFILE_DEV_DEBUG=0 PATH="$PUZZLE_OSDK:$PATH"
+    cd "$tree/kernel"
+    cargo test --locked -p puzzlefs-format
+    cargo check --locked -p puzzlefs-format --target x86_64-unknown-none
+    build_pvh() {
+        cargo osdk build --boot-method=vmm-direct --features=pvh_boot --output="$cache/pvh" \
+            --initramfs="$image/initramfs.cpio.gz" --kcmd-args=loglevel=error \
+            --kcmd-args=earlycon --kcmd-args=console=ttyS0
+    }
+    # OSDK creates an independent workspace for its generated boot crate.
+    reference="$here/../reader-control-hardening/puzzle-run-base.lock"
+    generated="$cache/pvh/asterinas-run-base/Cargo.lock"
+    build_pvh
+    if ! cmp -s "$reference" "$generated"; then
+        cp "$reference" "$generated"
+        build_pvh
+    fi
+    cmp "$reference" "$generated"
+)
+elf="$cache/pvh/asterinas-osdk-bin.elf"
+readelf -n "$elf" | grep 'Xen.*0x00000012'
+# The initramfs is only an OSDK build input. Firecracker receives no initrd.
+python3 -B tests/asterinas/puzzle-boot.py "$image" "$elf" \
+    "$host/x86_64-unknown-linux-musl/release/reader-puzzle-init" \
+    "$pack/release/puzzlefs-pack" "$out"
+install -m444 "$elf" "$out/vmlinux"
+install -m555 "$pack/release/puzzlefs-pack" "$out/puzzlefs-pack"
+python3 -B tests/asterinas/run-probe.py "$image" "$out/vmlinux" \
+    "$host/x86_64-unknown-linux-musl/release/reader-seccomp-probe" \
+    --memory 1024 --timeout 30 --require-exit | tee "$out/probe.log"
+grep -q 'missing NNP rejected' "$out/probe.log"
+(cd "$out" && sha256sum vmlinux rootfs.pzfs manifest.sha256 puzzlefs-pack > SHA256SUMS)
+mv "$out/root-checks.json" "$out/verified.json"
+cat "$out/verified.json"

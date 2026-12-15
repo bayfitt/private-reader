@@ -111,7 +111,7 @@ fn all_columns_and_themes_have_natural_geometry() {
 #[test]
 fn font_selectors_and_copy_preserve_raw_plain() {
     let ch = chapter();
-    for hf in [0, 4] {
+    for hf in [0, 4, DEFAULT_HEBREW_FONT] {
         for ef in [1, 5] {
             let mut c = cfg();
             c.hebrew_font = hf;
@@ -146,7 +146,12 @@ fn print_margins_bindings_overrides_columns_and_cancellation() {
     let source = root.join("source.json");
     let ch = chapter();
     fs::write(&source, serde_json::to_vec(&ch.verses[12..23]).unwrap()).unwrap();
-    let mut s = Settings::default();
+    // Existing bound-book presets retain their asymmetric margins.
+    let mut s = Settings {
+        inside: 36.,
+        gutter: 18.,
+        ..Settings::default()
+    };
     assert_eq!(s.margins(1), (54., 24.));
     assert_eq!(s.margins(2), (24., 54.));
     s.right_bound = true;
@@ -233,7 +238,11 @@ fn every_print_setting_changes_actual_plan() {
     let ch = chapter();
     fs::write(&source, serde_json::to_vec(&ch.verses[12..23]).unwrap()).unwrap();
     let cancel = AtomicBool::new(false);
-    let s = Settings::default();
+    // Binding direction only affects placement when a binding allowance exists.
+    let s = Settings {
+        gutter: 18.,
+        ..Settings::default()
+    };
     let base = paginate(
         &[source.clone()],
         s.clone(),
@@ -338,7 +347,7 @@ fn one_print_family_includes_warnings_and_footer() {
             &AtomicBool::new(false),
         )
         .unwrap();
-        let allowed = if serif { [3, 4, 5] } else { [0, 1, 2] };
+        let allowed = if serif { [3, DEFAULT_HEBREW_FONT, 5] } else { [DEFAULT_HEBREW_FONT, 1, 2] };
         for n in 1..=snapshot.pages {
             for p in read_page(&snapshot, n).unwrap().text {
                 assert!(

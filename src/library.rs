@@ -1,10 +1,183 @@
 //! Native, fail-closed adapter for the existing structured private library API.
 //! Compiled pins contain metadata and hashes only, never source text.
 use crate::*;
+use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, sync::OnceLock};
+use std::{collections::{HashMap, HashSet}, sync::OnceLock};
 
 pub const MAX_LIBRARY_BODY: usize = 12_000_000;
+
+#[derive(Deserialize)]
+struct OrderPath {
+    categories: Vec<String>,
+    #[serde(rename = "heCategories")]
+    he_categories: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OrderSnapshot {
+    source: String,
+    captured: String,
+    source_sha256: String,
+    snapshot_manifest_sha256: String,
+    catalog_works: usize,
+    common_works: usize,
+    private_extra_works: usize,
+    paths: Vec<OrderPath>,
+    works: Vec<(String, usize)>,
+}
+
+fn order_snapshot() -> &'static OrderSnapshot {
+    static ORDER: OnceLock<OrderSnapshot> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let data: OrderSnapshot = serde_json::from_str(include_str!("../assets/sefaria-catalog-order.json"))
+            .expect("compiled Sefaria catalog order");
+        assert_eq!(data.source, "https://www.sefaria.org/api/index");
+        assert_eq!(data.captured, "2026-12-14");
+        assert_eq!(data.source_sha256, "aea5caa3841916694687316bc4f67334524c4881b0428eb362d1e76cf83097f1");
+        assert_eq!(data.snapshot_manifest_sha256, "523a18edcc8d83e3d44cd31bcdf8a27476c326b563446c5816026fb49b694b9c");
+        assert_eq!(data.catalog_works, 6_618);
+        assert_eq!(data.common_works, 6_606);
+        assert_eq!(data.private_extra_works, 12);
+        assert_eq!(data.works.len(), data.common_works);
+        let mut titles = HashSet::with_capacity(data.works.len());
+        for (title, path) in &data.works {
+            assert!(!title.is_empty());
+            assert!(*path < data.paths.len());
+            assert!(titles.insert(title.as_str()), "duplicate title in catalog order: {title}");
+            let path = &data.paths[*path];
+            assert!(!path.categories.is_empty());
+            assert_eq!(path.categories.len(), path.he_categories.len());
+        }
+        data
+    })
+}
+
+fn order_ranks() -> &'static HashMap<&'static str, usize> {
+    static RANKS: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+    RANKS.get_or_init(|| {
+        order_snapshot().works.iter().enumerate()
+            .map(|(rank, (title, _))| (title.as_str(), rank))
+            .collect()
+    })
+}
+
+struct OrderedWork {
+    rank: usize,
+    value: Value,
+    categories: Vec<String>,
+    he_categories: Vec<String>,
+}
+
+fn string_array(value: &Value, field: &str) -> Result<Vec<String>> {
+    value.as_array().ok_or_else(|| format!("Missing catalog {field}"))?
+        .iter().map(|item| item.as_str().map(str::to_owned)
+            .ok_or_else(|| format!("Invalid catalog {field}")))
+        .collect()
+}
+
+fn category_contents<'a>(
+    contents: &'a mut Vec<Value>,
+    category: &str,
+    he_category: &str,
+) -> Result<&'a mut Vec<Value>> {
+    let index = if let Some(index) = contents.iter().position(|item| item["category"].as_str() == Some(category)) {
+        index
+    } else {
+        contents.push(serde_json::json!({
+            "category": category,
+            "heCategory": he_category,
+            "contents": []
+        }));
+        contents.len() - 1
+    };
+    let node = &mut contents[index];
+    if node["heCategory"].as_str().unwrap_or("").is_empty() && !he_category.is_empty() {
+        node["heCategory"] = Value::String(he_category.to_owned());
+    }
+    node["contents"].as_array_mut().ok_or_else(|| "Invalid catalog category node".into())
+}
+
+fn append_catalog_work(
+    toc: &mut Vec<Value>,
+    work: &Value,
+    categories: &[String],
+    he_categories: &[String],
+) -> Result<()> {
+    if categories.is_empty() || categories.len() > 24 || categories.iter().any(String::is_empty) {
+        return Err("Invalid catalog category path".into());
+    }
+    let mut contents = toc;
+    for (level, category) in categories.iter().enumerate() {
+        contents = category_contents(
+            contents,
+            category,
+            he_categories.get(level).map_or("", String::as_str),
+        )?;
+    }
+    contents.push(work.clone());
+    Ok(())
+}
+
+/// Reorder PublicLibrary's assembled objects using the pinned Sefaria website
+/// index. Known titles take the exact upstream path and order; unmatched
+/// private titles keep their source order after known titles in their category.
+pub fn order_public_catalog(bytes: &[u8]) -> Result<Value> {
+    if bytes.is_empty() || bytes.len() > MAX_LIBRARY_BODY {
+        return Err("Public catalog exceeds reader limits".into());
+    }
+    let mut envelope: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid assembled public catalog")?;
+    if envelope["kind"] != "sefaria-order-v1" || !envelope["toc"].is_array() {
+        return Err("Missing assembled public catalog".into());
+    }
+    let input = envelope["publicWorks"].take().as_array()
+        .cloned().ok_or("Missing public catalog works")?;
+    if input.is_empty() || input.len() > 20_000 {
+        return Err("Public catalog work count rejected".into());
+    }
+    let snapshot = order_snapshot();
+    let ranks = order_ranks();
+    let mut seen = HashSet::with_capacity(input.len());
+    let mut ordered = Vec::with_capacity(input.len());
+    for (source_position, mut work) in input.into_iter().enumerate() {
+        if !work.is_object() {
+            return Err("Invalid public catalog work".into());
+        }
+        let title = work["title"].as_str().filter(|title| !title.is_empty())
+            .ok_or("Missing public catalog title")?;
+        if !seen.insert(title.to_owned()) {
+            return Err("Duplicate public catalog title".into());
+        }
+        let canonical_rank = ranks.get(title).copied();
+        let (categories, he_categories, rank) = if let Some(rank) = canonical_rank {
+            let path = &snapshot.paths[snapshot.works[rank].1];
+            work["categories"] = serde_json::json!(path.categories);
+            work["heCategories"] = serde_json::json!(path.he_categories);
+            (path.categories.clone(), path.he_categories.clone(), rank)
+        } else {
+            let categories = string_array(&work["categories"], "categories")?;
+            let he_categories = work.get("heCategories").and_then(Value::as_array)
+                .map(|items| items.iter().map(|item| item.as_str().unwrap_or("").to_owned()).collect())
+                .unwrap_or_default();
+            (categories, he_categories, snapshot.works.len() + source_position)
+        };
+        ordered.push(OrderedWork { rank, value: work, categories, he_categories });
+    }
+    ordered.sort_by_key(|work| work.rank);
+
+    let mut toc = Vec::new();
+    let mut public_works = Vec::with_capacity(ordered.len());
+    for work in ordered {
+        append_catalog_work(&mut toc, &work.value, &work.categories, &work.he_categories)?;
+        public_works.push(work.value);
+    }
+    let object = envelope.as_object_mut().ok_or("Invalid assembled public catalog")?;
+    object.remove("kind");
+    object.insert("toc".into(), Value::Array(toc));
+    object.insert("publicWorks".into(), Value::Array(public_works));
+    Ok(envelope)
+}
+
 fn pins() -> &'static Value {
     static P: OnceLock<Value> = OnceLock::new();
     P.get_or_init(|| serde_json::from_str(include_str!("../assets/library-pins.json")).expect("library pins"))
@@ -240,7 +413,8 @@ fn parse_single(p:&Value,project:bool)->Result<(Chapter,String)> {
         let (english,english_bold,e_notes)=en.get(&r).map(|s|footnotes::parse(s)).transpose()?.unwrap_or_default();
         let english=(!english.is_empty()).then_some(english);
         if hebrew.is_empty()&&english.is_none(){continue;}
-        let mut verse=Verse {library_source:true,reference:r.clone(),hebrew,plain:String::new(),display:String::new(),english,english_edition:e_edition.clone(),h_words:vec![],section_label:None,l_plain:vec![],l_display:vec![],unavailable:Some("No source-matched word proof".into()),bold:[hebrew_bold,vec![],english_bold],embedded_notes:vec![],footnotes:[h_notes,vec![],e_notes]};
+        let legacy_marker=crate::vowel_eligibility::legacy_eligibility(&hebrew).marker();
+        let mut verse=Verse {library_source:true,reference:r.clone(),hebrew,plain:String::new(),display:String::new(),english,english_edition:e_edition.clone(),h_words:vec![],section_label:None,l_plain:vec![],l_display:vec![],unavailable:Some("No source-matched word proof".into()),vowel_eligibility:Some(legacy_marker),bold:[hebrew_bold,vec![],english_bold],embedded_notes:vec![],footnotes:[h_notes,vec![],e_notes]};
         let proof_ref=section["proof_ref"].as_str().map(|prefix|format!("{prefix}{}",r.strip_prefix(reference).unwrap_or(""))).unwrap_or_else(||r.clone());
         if let Some(row)=proof_records.get(&proof_ref) {
             let hs:Vec<String>=serde_json::from_value(row["h"].clone()).map_err(|_|"Invalid Hebrew word proof")?;
@@ -255,8 +429,123 @@ fn parse_single(p:&Value,project:bool)->Result<(Chapter,String)> {
             }
         }
         if project { crate::transliteration::fill(&mut verse); }
+        crate::transliteration::clear_if_uneligible(&mut verse);
         verses.push(verse);
     }
     if verses.is_empty(){return Err("This server section has no existing text in the selected versions".into());}
     Ok((Chapter {entry:Entry {book:m["title"].as_str().unwrap().into(),edition:h_edition.or(e_edition).unwrap_or_default(),chapter:(index+1) as u32,file:String::new(),sha256:digest(body.as_bytes())},verses,body_sha256:digest(body.as_bytes())},reference.to_owned()))
+}
+
+#[cfg(test)]
+mod catalog_order_tests {
+    use super::*;
+
+    const PRIVATE_EXTRAS: &[(&str, &[&str], &[&str])] = &[
+        ("Historical Events on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+        ("Iggeret HaShmad", &["Jewish Thought", "Rishonim", "Rambam"], &["מחשבת ישראל", "ראשונים", "רמב״ם"]),
+        ("Mordechai on Shabbat", &["Talmud", "Bavli", "Rishonim on Talmud", "Mordechai"], &[]),
+        ("People on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+        ("Places on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+        ("Rules of Coercion in Gittin", &["Halakhah", "Modern", "Jewish Divorce"], &[]),
+        ("Source Allusions on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+        ("Sources and Textual Variants on Berakhot", &["Talmud", "Bavli", "Seder Zeraim"], &[]),
+        ("Technical Terms on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+        ("The Rashab’s Letter on Zionism", &["Jewish Thought", "Anti-Zionist"], &["מחשבת ישראל", "התנגדות לציונות"]),
+        ("Torat HaMelech (Shapira and Elitzur, Volume 1 Working Draft)", &["Halakhah", "Modern"], &[]),
+        ("Works and Editions on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),
+    ];
+
+    fn toc_path(nodes: &[Value], title: &str, path: &mut Vec<String>) -> Option<Vec<String>> {
+        for node in nodes {
+            if let Some(category) = node["category"].as_str() {
+                path.push(category.to_owned());
+                if let Some(children) = node["contents"].as_array() {
+                    if let Some(found) = toc_path(children, title, path) {
+                        return Some(found);
+                    }
+                }
+                path.pop();
+            } else if node["title"] == title {
+                return Some(path.clone());
+            }
+        }
+        None
+    }
+
+    fn toc_work_count(nodes: &[Value]) -> usize {
+        nodes.iter().map(|node| {
+            node["contents"].as_array().map_or(1, |children| toc_work_count(children))
+        }).sum()
+    }
+
+    #[test]
+    fn public_catalog_matches_current_index_and_keeps_private_extras() {
+        let snapshot = order_snapshot();
+        let mut works = Vec::with_capacity(6_618);
+        // The upstream shard assembly can arrive in a different order. This
+        // reversed input also makes private-extra tie preservation observable.
+        for (title, path) in snapshot.works.iter().rev() {
+            let order_path = &snapshot.paths[*path];
+            let mut value = serde_json::json!({
+                "title": title,
+                "categories": order_path.categories,
+                "heCategories": order_path.he_categories,
+                "work": {"id": "00000000000000000000000000000000"}
+            });
+            if title == "The Wars of God" {
+                value["categories"] = serde_json::json!(["Jewish Thought", "Anti-Kabbalah"]);
+            }
+            works.push(value);
+        }
+        for (title, categories, he_categories) in PRIVATE_EXTRAS {
+            works.push(serde_json::json!({
+                "title": title,
+                "categories": categories,
+                "heCategories": he_categories,
+                "work": {"id": "11111111111111111111111111111111"}
+            }));
+        }
+        let request = serde_json::json!({
+            "kind": "sefaria-order-v1",
+            "toc": [],
+            "publicWorks": works
+        });
+        let ordered = order_public_catalog(&serde_json::to_vec(&request).unwrap()).unwrap();
+        let rows = ordered["publicWorks"].as_array().unwrap();
+        assert_eq!(rows.len(), 6_618);
+        assert!(ordered.get("kind").is_none());
+        for (index, (title, _)) in snapshot.works.iter().enumerate() {
+            assert_eq!(rows[index]["title"], *title);
+        }
+        for (offset, (title, categories, _)) in PRIVATE_EXTRAS.iter().enumerate() {
+            let row = &rows[6_606 + offset];
+            assert_eq!(row["title"], *title);
+            assert_eq!(row["categories"], serde_json::json!(categories));
+        }
+        let wars = rows.iter().find(|row| row["title"] == "The Wars of God").unwrap();
+        assert_eq!(wars["categories"], serde_json::json!(["Kabbalah", "Other Kabbalah Works"]));
+        let toc = ordered["toc"].as_array().unwrap();
+        assert_eq!(toc_work_count(toc), 6_618);
+        assert_eq!(
+            toc_path(toc, "The Wars of God", &mut Vec::new()).unwrap(),
+            ["Kabbalah", "Other Kabbalah Works"]
+        );
+        assert_eq!(
+            toc_path(toc, "Torat HaMelech (Shapira and Elitzur, Volume 1 Working Draft)", &mut Vec::new()).unwrap(),
+            ["Halakhah", "Modern"]
+        );
+    }
+
+    #[test]
+    fn public_catalog_rejects_duplicate_or_malformed_work_rows() {
+        let request = serde_json::json!({
+            "kind": "sefaria-order-v1",
+            "toc": [],
+            "publicWorks": [
+                {"title": "Genesis", "categories": [], "heCategories": []},
+                {"title": "Genesis", "categories": [], "heCategories": []}
+            ]
+        });
+        assert!(order_public_catalog(&serde_json::to_vec(&request).unwrap()).is_err());
+    }
 }

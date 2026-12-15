@@ -1,0 +1,643 @@
+diff --git a/kernel/core/src/process/clone.rs b/kernel/core/src/process/clone.rs
+index cff7160..eab77f0 100644
+--- a/kernel/core/src/process/clone.rs
++++ b/kernel/core/src/process/clone.rs
+@@ -469,17 +469,17 @@ fn clone_child_task(
+         thread_builder.build()
+     };
+ 
+-    process
+-        .tasks()
+-        .lock()
+-        .insert(child_task.clone())
+-        .map_err(|_| {
+-            errno!(
+-                EINTR,
+-                "the process has exited or has already executed a new program",
+-            )
+-        })?;
++    let mut tasks = process.tasks().lock();
++    #[cfg(target_arch = "x86_64")]
++    crate::syscall::seccomp::inherit(posix_thread, child_task.as_posix_thread().unwrap());
++    tasks.insert(child_task.clone()).map_err(|_| {
++        errno!(
++            EINTR,
++            "the process has exited or has already executed a new program",
++        )
++    })?;
+ 
++    drop(tasks);
+     let child_thread = child_task.as_thread().unwrap();
+     pid_table::pid_table_mut().insert_thread(child_tid, child_thread);
+ 
+@@ -618,6 +618,16 @@ fn clone_child_process(
+         )
+     };
+ 
++    #[cfg(target_arch = "x86_64")]
++    {
++        let _tasks = process.tasks().lock();
++        let child_tasks = child.tasks().lock();
++        crate::syscall::seccomp::inherit(
++            posix_thread,
++            child_tasks.main().as_posix_thread().unwrap(),
++        );
++    }
++
+     clone_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
+ 
+     if let Some(sig) = clone_args.exit_signal {
+diff --git a/kernel/core/src/process/posix_thread/builder.rs b/kernel/core/src/process/posix_thread/builder.rs
+index 4af0487..36a1f75 100644
+--- a/kernel/core/src/process/posix_thread/builder.rs
++++ b/kernel/core/src/process/posix_thread/builder.rs
+@@ -190,6 +190,8 @@ impl PosixThreadBuilder {
+                     tid: AtomicU32::new(tid),
+                     name: Mutex::new(thread_name),
+                     credentials,
++                    #[cfg(target_arch = "x86_64")]
++                    seccomp: SpinLock::new(None),
+                     fs: RwMutex::new(Some(fs.clone())),
+                     file_table: Mutex::new(Some(file_table.clone_ro())),
+                     sig_mask,
+diff --git a/kernel/core/src/process/posix_thread/mod.rs b/kernel/core/src/process/posix_thread/mod.rs
+index 4af7e17..aa55c5f 100644
+--- a/kernel/core/src/process/posix_thread/mod.rs
++++ b/kernel/core/src/process/posix_thread/mod.rs
+@@ -61,6 +61,8 @@ pub struct PosixThread {
+ 
+     /// Process credentials. At the kernel level, credentials are a per-thread attribute.
+     credentials: Credentials,
++    #[cfg(target_arch = "x86_64")]
++    pub(crate) seccomp: SpinLock<Option<Arc<crate::syscall::seccomp::Chain>>>,
+ 
+     /// The file system information of the thread.
+     fs: RwMutex<Option<Arc<ThreadFsInfo>>>,
+@@ -293,6 +295,12 @@ impl PosixThread {
+         self.prof_timer_manager.process_expired_timers();
+     }
+ 
++    /// Seccomp may monotonically set this bit on siblings during TSYNC.
++    #[cfg(target_arch = "x86_64")]
++    pub(crate) fn enforce_no_new_privs(&self) {
++        self.credentials.set_no_new_privs();
++    }
++
+     /// Gets the read-only credentials of the thread.
+     pub(crate) fn credentials(&self) -> Credentials<ReadOp> {
+         self.credentials.dup().restrict()
+diff --git a/kernel/core/src/syscall/arch/x86.rs b/kernel/core/src/syscall/arch/x86.rs
+index bb8cc1d..ee146e8 100644
+--- a/kernel/core/src/syscall/arch/x86.rs
++++ b/kernel/core/src/syscall/arch/x86.rs
+@@ -126,6 +126,7 @@ use super::{
+     sched_setparam::sys_sched_setparam,
+     sched_setscheduler::sys_sched_setscheduler,
+     sched_yield::sys_sched_yield,
++    seccomp::sys_seccomp,
+     select::sys_select,
+     semctl::sys_semctl,
+     semget::sys_semget,
+@@ -412,6 +413,7 @@ impl_syscall_nums_and_dispatch_fn! {
+     SYS_SCHED_SETATTR = 314    => sys_sched_setattr(args[..3]);
+     SYS_SCHED_GETATTR = 315    => sys_sched_getattr(args[..4]);
+     SYS_RENAMEAT2 = 316        => sys_renameat2(args[..5]);
++    SYS_SECCOMP = 317          => sys_seccomp(args[..3]);
+     SYS_GETRANDOM = 318        => sys_getrandom(args[..3]);
+     SYS_MEMFD_CREATE = 319     => sys_memfd_create(args[..2]);
+     SYS_EXECVEAT = 322         => sys_execveat(args[..5], &mut user_ctx);
+diff --git a/kernel/core/src/syscall/mod.rs b/kernel/core/src/syscall/mod.rs
+index ff30435..3cf8055 100644
+--- a/kernel/core/src/syscall/mod.rs
++++ b/kernel/core/src/syscall/mod.rs
+@@ -144,6 +144,8 @@ mod sched_setattr;
+ mod sched_setparam;
+ mod sched_setscheduler;
+ mod sched_yield;
++#[cfg(target_arch = "x86_64")]
++pub(crate) mod seccomp;
+ mod select;
+ mod semctl;
+ mod semget;
+@@ -383,6 +385,15 @@ impl SyscallArgument {
+ 
+ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
+     let syscall_frame = SyscallArgument::new_from_context(user_ctx);
++    #[cfg(target_arch = "x86_64")]
++    if seccomp::blocked(
++        ctx,
++        user_ctx,
++        syscall_frame.syscall_number,
++        syscall_frame.args,
++    ) {
++        return;
++    }
+     let syscall_return = arch::syscall_dispatch(
+         syscall_frame.syscall_number,
+         syscall_frame.args,
+diff --git a/kernel/core/src/syscall/prctl.rs b/kernel/core/src/syscall/prctl.rs
+index 68307d5..e68dd42 100644
+--- a/kernel/core/src/syscall/prctl.rs
++++ b/kernel/core/src/syscall/prctl.rs
+@@ -20,6 +20,21 @@ pub(super) fn sys_prctl(
+     arg5: u64,
+     ctx: &Context,
+ ) -> Result<SyscallReturn> {
++    #[cfg(target_arch = "x86_64")]
++    match option {
++        21 => {
++            return Ok(SyscallReturn::Return(
++                if ctx.posix_thread.seccomp.lock().is_some() {
++                    2
++                } else {
++                    0
++                },
++            ));
++        }
++        22 if arg2 == 2 => return super::seccomp::sys_seccomp(1, 0, arg3 as Vaddr, ctx),
++        22 => return Err(errno!(EINVAL)),
++        _ => {}
++    }
+     let prctl_cmd = PrctlCmd::from_args(option, arg2, arg3, arg4, arg5)?;
+     debug!("prctl_cmd = {:x?}", prctl_cmd);
+ 
+diff --git a/kernel/core/src/syscall/seccomp/filter.rs b/kernel/core/src/syscall/seccomp/filter.rs
+new file mode 100644
+index 0000000..cfaf8c1
+--- /dev/null
++++ b/kernel/core/src/syscall/seccomp/filter.rs
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! A small verifier and interpreter for seccompiler's classic-BPF output.
++
++use alloc::vec::Vec;
++
++const INSN_SIZE: usize = 8;
++const MAX_INSNS: usize = 4096;
++const SECCOMP_DATA_SIZE: u32 = 64;
++
++const BPF_LD_W_ABS: u16 = 0x20;
++const BPF_ALU_AND_K: u16 = 0x54;
++const BPF_JMP_JA: u16 = 0x05;
++const BPF_JMP_JEQ_K: u16 = 0x15;
++const BPF_JMP_JGT_K: u16 = 0x25;
++const BPF_JMP_JGE_K: u16 = 0x35;
++const BPF_RET_K: u16 = 0x06;
++
++const SECCOMP_RET_ACTION_MASK: u32 = 0xffff_0000;
++const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
++const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
++const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
++const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
++
++#[derive(Clone, Copy)]
++struct Insn {
++    code: u16,
++    jt: u8,
++    jf: u8,
++    k: u32,
++}
++
++/// A structurally verified classic-BPF filter.
++pub(crate) struct Filter {
++    insns: Vec<Insn>,
++}
++
++impl Filter {
++    /// Parse and verify a native-endian array of Linux `sock_filter` records.
++    pub(crate) fn new(raw: &[u8]) -> Result<Self, ()> {
++        if raw.is_empty() || !raw.len().is_multiple_of(INSN_SIZE) {
++            return Err(());
++        }
++
++        let count = raw.len() / INSN_SIZE;
++        if count > MAX_INSNS {
++            return Err(());
++        }
++
++        let mut insns = Vec::with_capacity(count);
++        for bytes in raw.as_chunks::<INSN_SIZE>().0 {
++            insns.push(Insn {
++                code: u16::from_ne_bytes([bytes[0], bytes[1]]),
++                jt: bytes[2],
++                jf: bytes[3],
++                k: u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
++            });
++        }
++
++        if insns.last().map(|insn| insn.code) != Some(BPF_RET_K) {
++            return Err(());
++        }
++
++        for (pc, insn) in insns.iter().enumerate() {
++            match insn.code {
++                BPF_LD_W_ABS => {
++                    if insn.jt != 0
++                        || insn.jf != 0
++                        || insn.k % 4 != 0
++                        || insn.k > SECCOMP_DATA_SIZE - 4
++                    {
++                        return Err(());
++                    }
++                }
++                BPF_ALU_AND_K => {
++                    if insn.jt != 0 || insn.jf != 0 {
++                        return Err(());
++                    }
++                }
++                BPF_JMP_JA => {
++                    if insn.jt != 0 || insn.jf != 0 {
++                        return Err(());
++                    }
++                    let offset = usize::try_from(insn.k).map_err(|_| ())?;
++                    checked_target(pc, offset, count).ok_or(())?;
++                }
++                BPF_JMP_JEQ_K | BPF_JMP_JGT_K | BPF_JMP_JGE_K => {
++                    checked_target(pc, usize::from(insn.jt), count).ok_or(())?;
++                    checked_target(pc, usize::from(insn.jf), count).ok_or(())?;
++                }
++                BPF_RET_K => {
++                    if insn.jt != 0 || insn.jf != 0 || !valid_action(insn.k) {
++                        return Err(());
++                    }
++                }
++                _ => return Err(()),
++            }
++        }
++
++        Ok(Self { insns })
++    }
++
++    /// Evaluate the filter against the native 64-byte `seccomp_data` record.
++    pub(crate) fn run(&self, data: &[u8; 64]) -> u32 {
++        let mut accumulator = 0u32;
++        let mut pc = 0usize;
++
++        while let Some(insn) = self.insns.get(pc) {
++            match insn.code {
++                BPF_LD_W_ABS => {
++                    let Ok(start) = usize::try_from(insn.k) else {
++                        return SECCOMP_RET_KILL_PROCESS;
++                    };
++                    let Some(bytes) = data.get(start..start + 4) else {
++                        return SECCOMP_RET_KILL_PROCESS;
++                    };
++                    let Ok(word) = <[u8; 4]>::try_from(bytes) else {
++                        return SECCOMP_RET_KILL_PROCESS;
++                    };
++                    accumulator = u32::from_ne_bytes(word);
++                    pc += 1;
++                }
++                BPF_ALU_AND_K => {
++                    accumulator &= insn.k;
++                    pc += 1;
++                }
++                BPF_JMP_JA => {
++                    let Ok(offset) = usize::try_from(insn.k) else {
++                        return SECCOMP_RET_KILL_PROCESS;
++                    };
++                    let Some(target) = pc.checked_add(1).and_then(|next| next.checked_add(offset))
++                    else {
++                        return SECCOMP_RET_KILL_PROCESS;
++                    };
++                    pc = target;
++                }
++                BPF_JMP_JEQ_K => {
++                    let condition = accumulator == insn.k;
++                    let offset = if condition {
++                        usize::from(insn.jt)
++                    } else {
++                        usize::from(insn.jf)
++                    };
++                    pc += 1 + offset;
++                }
++                BPF_JMP_JGT_K => {
++                    let offset = if accumulator > insn.k {
++                        usize::from(insn.jt)
++                    } else {
++                        usize::from(insn.jf)
++                    };
++                    pc += 1 + offset;
++                }
++                BPF_JMP_JGE_K => {
++                    let offset = if accumulator >= insn.k {
++                        usize::from(insn.jt)
++                    } else {
++                        usize::from(insn.jf)
++                    };
++                    pc += 1 + offset;
++                }
++                BPF_RET_K => return insn.k,
++                _ => return SECCOMP_RET_KILL_PROCESS,
++            }
++        }
++
++        // Verification prevents this path; fail closed if the filter is ever
++        // corrupted after construction.
++        SECCOMP_RET_KILL_PROCESS
++    }
++}
++
++fn checked_target(pc: usize, offset: usize, count: usize) -> Option<usize> {
++    let target = pc.checked_add(1)?.checked_add(offset)?;
++    (target < count).then_some(target)
++}
++
++fn valid_action(action: u32) -> bool {
++    match action & SECCOMP_RET_ACTION_MASK {
++        SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS | SECCOMP_RET_ALLOW => {
++            action & !SECCOMP_RET_ACTION_MASK == 0
++        }
++        SECCOMP_RET_ERRNO => true,
++        _ => false,
++    }
++}
++
++#[cfg(ktest)]
++mod tests {
++    use ostd::prelude::*;
++
++    use super::*;
++
++    fn instruction(code: u16, jt: u8, jf: u8, k: u32) -> [u8; INSN_SIZE] {
++        let mut bytes = [0; INSN_SIZE];
++        bytes[..2].copy_from_slice(&code.to_ne_bytes());
++        bytes[2] = jt;
++        bytes[3] = jf;
++        bytes[4..].copy_from_slice(&k.to_ne_bytes());
++        bytes
++    }
++
++    fn bytes(insns: &[[u8; INSN_SIZE]]) -> Vec<u8> {
++        insns.iter().flat_map(|insn| insn.iter().copied()).collect()
++    }
++
++    #[ktest]
++    fn accepts_seccompiler_masked_eq_and_long_jump_output() {
++        // Seccompiler 0.5 emits arch validation, syscall-number dispatch,
++        // qword masked comparisons, JA helper jumps, and RET K actions.
++        let program = bytes(&[
++            instruction(BPF_LD_W_ABS, 0, 0, 4),
++            instruction(BPF_JMP_JEQ_K, 1, 0, 0xc000_003e),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
++            instruction(BPF_LD_W_ABS, 0, 0, 0),
++            instruction(BPF_JMP_JEQ_K, 0, 1, 9),
++            instruction(BPF_JMP_JA, 0, 0, 1),
++            instruction(BPF_JMP_JA, 0, 0, 8),
++            instruction(BPF_LD_W_ABS, 0, 0, 20),
++            instruction(BPF_ALU_AND_K, 0, 0, 1),
++            instruction(BPF_JMP_JEQ_K, 0, 4, 1),
++            instruction(BPF_LD_W_ABS, 0, 0, 16),
++            instruction(BPF_ALU_AND_K, 0, 0, 4),
++            instruction(BPF_JMP_JEQ_K, 0, 1, 4),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 13),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 13),
++        ]);
++        let Ok(filter) = Filter::new(&program) else {
++            panic!("seccompiler output was rejected")
++        };
++
++        let mut data = [0; 64];
++        data[0..4].copy_from_slice(&9u32.to_ne_bytes());
++        data[20..24].copy_from_slice(&1u32.to_ne_bytes());
++        data[16..20].copy_from_slice(&4u32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_KILL_PROCESS);
++        data[4..8].copy_from_slice(&0xc000_003eu32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_ALLOW);
++
++        data[16..20].copy_from_slice(&0u32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_ERRNO | 13);
++    }
++
++    #[ktest]
++    fn supports_seccompiler_unsigned_order_comparisons() {
++        let program = bytes(&[
++            instruction(BPF_LD_W_ABS, 0, 0, 0),
++            instruction(BPF_JMP_JGT_K, 0, 1, 10),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 1),
++            instruction(BPF_JMP_JGE_K, 0, 1, 9),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
++            instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 2),
++        ]);
++        let Ok(filter) = Filter::new(&program) else {
++            panic!("seccompiler comparison output was rejected")
++        };
++        let mut data = [0; 64];
++        data[0..4].copy_from_slice(&8u32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_ERRNO | 2);
++        data[0..4].copy_from_slice(&9u32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_ALLOW);
++        data[0..4].copy_from_slice(&11u32.to_ne_bytes());
++        assert_eq!(filter.run(&data), SECCOMP_RET_ERRNO | 1);
++    }
++
++    #[ktest]
++    fn rejects_malformed_or_unsupported_programs() {
++        assert!(Filter::new(&[]).is_err());
++        assert!(Filter::new(&[0; INSN_SIZE - 1]).is_err());
++        let ret = instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW);
++        // Use a valid terminator so each case exercises instruction validation.
++        for invalid in [
++            instruction(0x30, 0, 0, 0),
++            instruction(0x34, 0, 0, 0),
++            instruction(BPF_LD_W_ABS, 0, 0, 1),
++            instruction(BPF_LD_W_ABS, 0, 0, 64),
++            instruction(BPF_JMP_JA, 0, 0, u32::MAX),
++            instruction(BPF_JMP_JEQ_K, 0, 1, 0),
++        ] {
++            assert!(Filter::new(&bytes(&[invalid, ret])).is_err());
++        }
++        assert!(Filter::new(&ret.repeat(MAX_INSNS)).is_ok());
++        assert!(Filter::new(&ret.repeat(MAX_INSNS + 1)).is_err());
++        assert!(Filter::new(&bytes(&[instruction(BPF_RET_K, 0, 0, 0x0003_0000)])).is_err());
++        assert!(Filter::new(&bytes(&[instruction(BPF_RET_K, 0, 0, 0x7fc0_0000)])).is_err());
++    }
++
++    #[ktest]
++    fn returns_only_actions_used_by_the_syscall_handler() {
++        for action in [
++            SECCOMP_RET_KILL_THREAD,
++            SECCOMP_RET_KILL_PROCESS,
++            SECCOMP_RET_ALLOW,
++            SECCOMP_RET_ERRNO | 13,
++        ] {
++            let program = bytes(&[instruction(BPF_RET_K, 0, 0, action)]);
++            let Ok(filter) = Filter::new(&program) else {
++                panic!("handler action was rejected")
++            };
++            assert_eq!(filter.run(&[0; 64]), action);
++        }
++    }
++
++    #[ktest]
++    fn accepts_bpf_long_jump_offsets() {
++        let mut program = Vec::new();
++        program.extend_from_slice(&instruction(BPF_JMP_JA, 0, 0, 257));
++        for _ in 0..257 {
++            program.extend_from_slice(&instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 1));
++        }
++        program.extend_from_slice(&instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
++        let Ok(filter) = Filter::new(&program) else {
++            panic!("valid long jump was rejected")
++        };
++        assert_eq!(filter.run(&[0; 64]), SECCOMP_RET_ALLOW);
++    }
++}
+diff --git a/kernel/core/src/syscall/seccomp/mod.rs b/kernel/core/src/syscall/seccomp/mod.rs
+new file mode 100644
+index 0000000..65ec072
+--- /dev/null
++++ b/kernel/core/src/syscall/seccomp/mod.rs
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: MPL-2.0
++
++//! x86-64 seccomp filter mode for Linux user space. Immutable filter paths
++//! survive exec. Tasks take a snapshot before dispatch and never evaluate
++//! instructions while holding the task set or a spin lock.
++
++mod filter;
++
++use ostd::{arch::cpu::context::UserContext, mm::VmIo, user::UserContextApi};
++
++use self::filter::Filter;
++use super::SyscallReturn;
++use crate::{
++    cpu::LinuxAbi,
++    prelude::*,
++    process::{
++        TermStatus,
++        posix_thread::{AsPosixThread, PosixThread, do_exit, do_exit_group},
++        signal::constants::SIGSYS,
++    },
++};
++
++const TSYNC: u32 = 1;
++const MAX_INSNS: usize = 4096;
++const MAX_PATH_INSNS: usize = 32768;
++const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
++const KILL_PROCESS: u32 = 0x8000_0000;
++const KILL_THREAD: u32 = 0;
++const ERRNO: u32 = 0x0005_0000;
++const ALLOW: u32 = 0x7fff_0000;
++const ACTION: u32 = 0xffff_0000;
++
++#[derive(Default)]
++pub(crate) struct Chain {
++    filters: Vec<Arc<Filter>>,
++    cost: usize,
++}
++
++impl Chain {
++    fn can_sync_to(&self, other: &Self) -> bool {
++        self.filters.len() <= other.filters.len()
++            && self
++                .filters
++                .iter()
++                .zip(&other.filters)
++                .all(|(a, b)| Arc::ptr_eq(a, b))
++    }
++
++    fn evaluate(&self, data: &[u8; 64]) -> u32 {
++        // Newest filter wins ties. Unknown actions fail closed.
++        let mut result = ALLOW;
++        for filter in self.filters.iter().rev() {
++            let verdict = filter.run(data);
++            match verdict & ACTION {
++                ALLOW => {}
++                ERRNO if result == ALLOW => result = verdict,
++                ERRNO => {}
++                KILL_THREAD => result = KILL_THREAD,
++                _ => return KILL_PROCESS,
++            }
++        }
++        result
++    }
++}
++
++pub(crate) fn inherit(parent: &PosixThread, child: &PosixThread) {
++    let path = parent.seccomp.lock().clone();
++    if path.is_some() {
++        child.enforce_no_new_privs();
++        *child.seccomp.lock() = path;
++    }
++}
++
++pub(super) fn sys_seccomp(op: u32, flags: u32, ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
++    if op != 1 || flags & !TSYNC != 0 {
++        return Err(errno!(EINVAL));
++    }
++    let caller = ctx.posix_thread;
++    if !caller.credentials().no_new_privs() {
++        return Err(errno!(EACCES));
++    }
++    // Copy the native x86-64 sock_fprog and its program before validating.
++    // Never fetch an instruction from user memory after validation.
++    let mut header = [0u8; 16];
++    ctx.user_space().read_bytes(ptr, &mut header)?;
++    let count = usize::from(u16::from_ne_bytes([header[0], header[1]]));
++    if !(1..=MAX_INSNS).contains(&count) {
++        return Err(errno!(EINVAL));
++    }
++    let mut addr = [0u8; 8];
++    addr.copy_from_slice(&header[8..]);
++    let mut raw = vec![0; count * 8];
++    ctx.user_space()
++        .read_bytes(usize::from_ne_bytes(addr), &mut raw)?;
++    let filter = Arc::new(Filter::new(&raw).map_err(|_| errno!(EINVAL))?);
++
++    // Serialize TSYNC against installs and clone publication. Validate all
++    // ancestry before changing any thread. A divergent branch returns its TID.
++    let tasks = ctx.process.tasks().lock();
++    let old = caller.seccomp.lock().clone().unwrap_or_default();
++    let cost = old.cost + count + if old.filters.is_empty() { 0 } else { 4 };
++    if cost > MAX_PATH_INSNS {
++        return Err(errno!(ENOMEM));
++    }
++    let mut filters = old.filters.clone();
++    filters.push(filter);
++    let next = Arc::new(Chain { filters, cost });
++    if flags & TSYNC != 0 {
++        for task in tasks.as_slice() {
++            let thread = task.as_posix_thread().ok_or_else(|| errno!(ESRCH))?;
++            if thread
++                .seccomp
++                .lock()
++                .as_ref()
++                .is_some_and(|path| !path.can_sync_to(&old))
++            {
++                return Ok(SyscallReturn::Return(thread.tid() as isize));
++            }
++        }
++        for thread in tasks.as_slice().iter().filter_map(|t| t.as_posix_thread()) {
++            thread.enforce_no_new_privs();
++            *thread.seccomp.lock() = Some(next.clone());
++        }
++    } else {
++        *caller.seccomp.lock() = Some(next);
++    }
++    Ok(SyscallReturn::Return(0))
++}
++
++/// Returns true if execution must stop before invoking the syscall.
++pub(super) fn blocked(ctx: &Context, cpu: &mut UserContext, nr: u64, args: [u64; 6]) -> bool {
++    let Some(chain) = ctx.posix_thread.seccomp.lock().clone() else {
++        return false;
++    };
++    let mut data = [0u8; 64];
++    data[..4].copy_from_slice(&(nr as u32).to_ne_bytes());
++    data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_ne_bytes());
++    data[8..16].copy_from_slice(&cpu.instruction_pointer().to_ne_bytes());
++    for (dest, arg) in data[16..].as_chunks_mut::<8>().0.iter_mut().zip(args) {
++        dest.copy_from_slice(&arg.to_ne_bytes());
++    }
++    let verdict = chain.evaluate(&data);
++    match verdict & ACTION {
++        ALLOW => return false,
++        ERRNO => cpu.set_syscall_ret((-((verdict & 0xffff).min(4095) as isize)) as usize),
++        KILL_THREAD => do_exit(TermStatus::Killed(SIGSYS), ctx, cpu),
++        _ => do_exit_group(TermStatus::Killed(SIGSYS), ctx, cpu),
++    }
++    true
++}

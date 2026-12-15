@@ -1,0 +1,12 @@
+[package]
+name = "tor-text-extract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+reader-snapshot = { path = "../../../reader-hermit-pilot/reader-snapshot", features = ["api"] }
+sha2 = "0.10"

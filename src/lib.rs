@@ -1,18 +1,26 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, feature = "print-jni-proof", feature = "gpu", target_os = "linux")))]
 mod android;
+#[cfg(any(target_os = "android", all(test, feature = "print-jni-proof", feature = "gpu", target_os = "linux")))]
+mod render_log;
 pub mod appearance;
 pub mod english;
+#[cfg(any(feature = "gpu", target_os = "android"))]
 pub mod gpu;
+#[cfg(any(target_os = "android", all(test, feature = "gpu", target_os = "linux")))]
+mod retained;
 pub mod print;
 pub mod library;
 pub mod public_api;
 pub mod reading;
+pub mod vowel_eligibility;
 mod transliteration;
 mod shaping;
 mod footnotes;
 pub use footnotes::Footnote;
 #[cfg(any(target_os = "android", feature = "print-jni-proof"))]
 mod library_jni;
+#[cfg(any(target_os = "android", feature = "print-jni-proof"))]
+mod cache_format;
 #[cfg(any(target_os = "android", feature = "print-jni-proof"))]
 mod print_android;
 
@@ -107,6 +115,9 @@ pub struct Verse {
     pub l_plain: Vec<String>,
     pub l_display: Vec<String>,
     pub unavailable: Option<String>,
+    /// Persisted, source-specific vowel eligibility (`vowels_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vowel_eligibility: Option<char>,
     #[serde(default, skip_serializing_if = "no_emphasis")]
     pub bold: [Vec<std::ops::Range<usize>>; 3],
     #[serde(skip)]
@@ -122,10 +133,46 @@ pub struct Chapter {
 }
 
 pub fn project_transliteration(hebrew: &str) -> Option<(String, String)> {
-    let mut verse = Verse { hebrew: hebrew.to_owned(), ..Verse::default() };
+    project_with_marker(hebrew.to_owned(), vowel_eligibility::head_vowel_eligibility(hebrew).marker())
+}
+
+/// Generate the same plain and marked readings as the screen using the
+/// verified segment's persisted eligibility. Do not count vowels a second time.
+pub fn project_source_with_marker(raw: &str, marker: char) -> Result<Option<(String, String)>> {
+    if marker != '1' {
+        return Ok(None);
+    }
+    let (hebrew, _, _) = footnotes::parse(raw)?;
+    Ok(project_with_marker(hebrew, marker))
+}
+
+fn project_with_marker(hebrew: String, marker: char) -> Option<(String, String)> {
+    let mut verse = Verse {
+        hebrew,
+        vowel_eligibility: Some(marker),
+        ..Verse::default()
+    };
     transliteration::fill(&mut verse);
     (!verse.plain.is_empty()).then_some((verse.plain, verse.display))
 }
+
+/// Return the persisted `vowels_v1` marker for one source segment.
+///
+/// The caller must supply the complete source segment for a `(ref, edition)`
+/// after aggregating all of its chunks. Source markup and footnote bodies are
+/// parsed away before the shared, algorithm-independent eligibility rule runs.
+pub fn vowel_marker_for_source(raw: &str) -> Result<char> {
+    let (hebrew, _, _) = footnotes::parse(raw)?;
+    Ok(vowel_eligibility::head_vowel_eligibility(&hebrew).marker())
+}
+
+/// Return the full-source vowel coverage for one source segment after stripping
+/// markup and footnote bodies. The caller must aggregate all chunks first.
+pub fn vowel_coverage_for_source(raw: &str) -> Result<(u32, u32)> {
+    let (hebrew, _, _) = footnotes::parse(raw)?;
+    Ok(vowel_eligibility::vowel_coverage_for_hebrew(&hebrew))
+}
+
 fn no_emphasis(columns: &[Vec<std::ops::Range<usize>>; 3]) -> bool {
     columns.iter().all(Vec::is_empty)
 }
@@ -224,7 +271,8 @@ pub fn parse_chapter(bytes: &[u8], e: Entry) -> Result<Chapter> {
         if digest(row.source_html.as_bytes()) != row.raw {
             return Err("Hebrew source digest mismatch".into());
         }
-        let (hebrew, hebrew_bold) = formatted_text(&row.source_html)?;
+        let (hebrew, hebrew_bold, hebrew_notes) = footnotes::parse(&row.source_html)?;
+        let legacy_marker = vowel_eligibility::legacy_eligibility(&hebrew).marker();
         let mut v = Verse {
             library_source: false,
             reference: key,
@@ -238,9 +286,10 @@ pub fn parse_chapter(bytes: &[u8], e: Entry) -> Result<Chapter> {
             l_plain: Vec::new(),
             l_display: Vec::new(),
             unavailable: None,
+            vowel_eligibility: Some(legacy_marker),
             bold: [hebrew_bold, vec![], vec![]],
             embedded_notes: vec![],
-            footnotes: Default::default(),
+            footnotes: [hebrew_notes, vec![], vec![]],
         };
         if let Some(en) = row.english {
             if en.edition == "The Holy Scriptures: A New Translation (JPS 1917)" {
@@ -256,6 +305,7 @@ pub fn parse_chapter(bytes: &[u8], e: Entry) -> Result<Chapter> {
         if row.status != "mapped" {
             v.unavailable = Some("Verified source-word pairing unavailable".into());
             transliteration::fill(&mut v);
+            transliteration::clear_if_uneligible(&mut v);
             numbered.push((n, v));
             continue;
         }
@@ -332,6 +382,7 @@ pub fn parse_chapter(bytes: &[u8], e: Entry) -> Result<Chapter> {
             v.l_display.clear();
             transliteration::fill(&mut v);
         }
+        transliteration::clear_if_uneligible(&mut v);
         numbered.push((n, v));
     }
     numbered.sort_by_key(|x| x.0);
@@ -366,6 +417,9 @@ impl LoadedFont {
             .map_err(Clone::clone)
     }
 }
+/// Stock Ezra SIL SR (SILEOTSR.ttf). Shared by Android and both PDF styles.
+pub const DEFAULT_HEBREW_FONT: usize = 6;
+
 pub struct Fonts(pub Vec<LoadedFont>);
 impl Fonts {
     pub fn load() -> Result<Self> {
@@ -382,10 +436,8 @@ impl Fonts {
                 "trope-serif",
                 include_bytes!("../assets/fonts/trope-serif.ttf"),
             ),
-            (
-                "hebrew-serif",
-                include_bytes!("../assets/fonts/hebrew-serif.ttf"),
-            ),
+            // Keep both legacy regular Ezra SIL slots stable for saved layouts.
+            ("hebrew-serif", include_bytes!("../assets/fonts/hebrew.ttf")),
             (
                 "latin-serif",
                 include_bytes!("../assets/fonts/latin-serif.ttf"),
@@ -439,6 +491,7 @@ impl Fonts {
                 font
             } else {
                 [
+                    DEFAULT_HEBREW_FONT,
                     if matches!(font, 3 | 4 | 5) { 4 } else { 0 },
                     if matches!(font, 3 | 4 | 5) { 5 } else { 1 },
                 ]
@@ -617,7 +670,7 @@ impl Layout {
         }
     }
     pub fn margin(&self) -> f32 {
-        10. * self.density
+        7. * self.density
     }
     pub fn gap(&self) -> f32 {
         10. * self.density.max(1.)
@@ -693,10 +746,17 @@ pub fn plan_verse(v: &Verse, index: usize, fonts: &Fonts, c: Layout) -> Result<V
     if !(c.columns[0] && c.columns[1]) {
         return unpaired(v, index, fonts, c, "");
     }
+    let selected_latin = reading::texts(v,c.trope)[1];
+    if selected_latin.trim().is_empty() && !v.hebrew.trim().is_empty() {
+        return unpaired(v, index, fonts, c, "");
+    }
     if let Some(error) = &v.unavailable {
         return unpaired(v, index, fonts, c, error);
     }
-    let latin = if c.trope { &v.l_display } else { &v.l_plain };
+    let latin = if c.trope && !v.display.trim().is_empty() { &v.l_display } else { &v.l_plain };
+    if v.h_words.is_empty() || latin.len() != v.h_words.len() {
+        return unpaired(v,index,fonts,c,"");
+    }
     let mut rows = Vec::new();
     let mut first = 0;
     while first < v.h_words.len() {
@@ -851,25 +911,33 @@ pub fn wrap_source(
     }
     Ok(lines)
 }
-fn unpaired(v: &Verse, index: usize, fonts: &Fonts, c: Layout, reason: &str) -> Result<VersePlan> {
+fn unpaired(v: &Verse, index: usize, fonts: &Fonts, mut c: Layout, reason: &str) -> Result<VersePlan> {
+    c.columns = reading::visible_mask(v, c);
     let mut source = Vec::new();
     let mut height = c.size * 1.3;
     // Source-only pages never paint diagnostics. The exact reason remains in
     // the plan and is exposed through the explicit native Details control.
     let start = height + c.size;
     let stacked = !reason.is_empty() && (!v.plain.is_empty() || !v.display.is_empty());
+    let latin_fallback = c.columns[1]
+        && !c.columns[0]
+        && v.plain.trim().is_empty()
+        && v.display.trim().is_empty()
+        && !v.hebrew.trim().is_empty();
     let mut stack_y = start;
     for (track, text, font, rtl) in [
         (0, v.hebrew.as_str(), c.hebrew_font, true),
         (
             1,
-            if c.trope && !v.display.is_empty() {
+            if latin_fallback {
+                v.hebrew.as_str()
+            } else if c.trope && !v.display.is_empty() {
                 v.display.as_str()
             } else {
                 v.plain.as_str()
             },
-            c.font(),
-            false,
+            if latin_fallback { c.hebrew_font } else { c.font() },
+            latin_fallback,
         ),
         (
             2,
@@ -1094,14 +1162,12 @@ impl Reader {
         Ok(reader)
     }
     fn available_layout(chapter:&Chapter,mut layout:Layout)->Layout {
-        let requested=layout.columns;
-        let available=[chapter.verses.iter().any(|v|!v.hebrew.is_empty()),chapter.verses.iter().any(|v|!v.plain.is_empty()||!v.display.is_empty()),chapter.verses.iter().any(|v|v.english.is_some())];
-        if !available[0] {layout.columns[0]=false;layout.columns[1]=false;}
-        if !available[2] {layout.columns[2]=false;}
-        // Remove absent source/translation lanes where another selected lane
-        // exists. Never enable a language the user explicitly hid. A selected
-        // but absent Latin lane remains blank, including Latin-only mode.
-        if !layout.columns.iter().any(|enabled|*enabled) {layout.columns=requested;}
+        let data = chapter.verses.iter().fold([false; 3], |mut mask, verse| {
+            let visible = reading::visible_mask(verse, layout);
+            for i in 0..3 { mask[i] |= visible[i]; }
+            mask
+        });
+        if data.iter().any(|x| *x) { layout.columns=data; }
         layout
     }
     pub fn new(chapter: Chapter, verse: u32, layout: Layout, fonts: &Fonts) -> Result<Self> {
@@ -1322,11 +1388,15 @@ impl Reader {
         Ok(scene)
     }
     pub fn copy(&self, track: u32) -> String {
-        copy_text(
-            &self.chapter.verses[self.selected],
-            track,
-            self.layout.trope,
-        )
+        let verse = &self.chapter.verses[self.selected];
+        if track == 1 && self.layout.columns[1] && !self.layout.columns[0]
+            && verse.display.trim().is_empty() && verse.plain.trim().is_empty()
+            && !verse.hebrew.trim().is_empty()
+        {
+            verse.hebrew.clone()
+        } else {
+            copy_text(verse, track, self.layout.trope)
+        }
     }
     pub fn selected_fully_visible(&self) -> bool {
         if let Some(d)=&self.document {return d.starts[self.selected]>=self.scroll&&d.ends[self.selected]-self.scroll+self.header()<=self.layout.height;}
@@ -1466,6 +1536,9 @@ impl Reader {
         let (doc,scroll)=self.reading_window.render(&self.chapter.verses,fonts,&self.visible_comments,anchor,
             self.reading_viewport(),prefetch)?;
         self.height=doc.height;
+        // Styles and mixed passages can change which columns belong to an
+        // accessibility row even when its verse reference is unchanged.
+        self.visible.clear();
         self.document=Some(doc);
         self.scroll=scroll;
         Ok(())
@@ -1647,23 +1720,36 @@ impl Reader {
         Ok(())
     }
 
-    fn reading_scene(&mut self,fonts:&Fonts)->Result<Scene> {
-        let c=self.layout;
-        let head=self.header();
+    fn ensure_reading_view(&mut self,fonts:&Fonts)->Result<bool> {
         let viewport=self.reading_viewport();
         let d=self.document.as_ref().unwrap();
         self.scroll=self.scroll.min((d.height-viewport).max(0.));
         if !self.reading_window.covers(d,self.scroll,viewport) {
             let anchor=reading::Anchor::at(d,self.scroll,0.);
             self.prepare_reading(fonts,anchor,true)?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    fn reading_scene(&mut self,fonts:&Fonts)->Result<Scene> {
+        self.ensure_reading_view(fonts)?;
+        self.update_reading_access(self.magnification.scale.max(1.), self.magnification.y);
+        self.reading_rows(fonts, 0., None)
+    }
+
+    // Retain a small band around the current screen for GPU scrolling. Other
+    // consumers keep the original screen-only, pre-clipped scene.
+    fn reading_rows(&self,fonts:&Fonts,guard:f32,heading_verse:Option<usize>)->Result<Scene> {
+        let c=self.layout;
+        let head=self.header();
         let d=self.document.as_ref().unwrap();
         let options=self.reading_options.as_ref().unwrap();
         let paper=options.paper(c);
         let ink=options.ink(c);
         let accent=options.accent(c);
         let chapter_ink=options.chapter_ink(c);
-        let mut scene=Scene{background:paper,clip_top:head,body_transform:Some([self.magnification.scale.max(1.),self.magnification.x,self.magnification.y,head]),..Default::default()};self.visible.clear();
+        let mut scene=Scene{background:paper,clip_top:head,body_transform:Some([self.magnification.scale.max(1.),self.magnification.x,self.magnification.y,head]),..Default::default()};
         let scale=self.magnification.scale.max(1.);
         if let Some(range) = self.selection_range() {
             let shade = std::array::from_fn(|i| paper[i] * 0.77 + ink[i] * 0.23);
@@ -1681,7 +1767,7 @@ impl Reader {
         for item in &d.items {
             let y=head+(item.placed.baseline-self.scroll)*scale+self.magnification.y;
             let size=item.placed.shape.size*scale;
-            if y+size>head&&y-size*2.<c.height{
+            if y+size>head-guard&&y-size*2.<c.height+guard{
                 let mut placed=item.placed.clone();
                 placed.baseline+=head-self.scroll;
                 placed.color = match item.ink {
@@ -1692,37 +1778,59 @@ impl Reader {
                 scene.text.push(placed);
             }
         }
-        let z=self.magnification.scale.max(1.);
-        let top=self.scroll-self.magnification.y/z;
-        let bottom=top+(c.height-head)/z;
-        let first=d.verse_at(top);
-        for (i,v) in self.chapter.verses.iter().enumerate().skip(first) {
-            if d.starts[i]>=bottom { break; }
-            let top=head+(d.starts[i]-self.scroll)*z+self.magnification.y;
-            let bottom=head+(d.ends[i]-self.scroll)*z+self.magnification.y;
-            if bottom>head&&top<c.height {
-                self.visible.push(VisibleVerse{index:i,reference:v.reference.clone(),top:top.max(head),
-                    bottom:bottom.min(c.height),text:format!("{}. {}",v.reference,
-                        texts_for_access(v,d.local_widths[i].map(|w|w>0.))),paired:true});
-            }
-        }
+        let first=heading_verse.unwrap_or_else(||d.verse_at(self.scroll-self.magnification.y/scale));
         scene.rects.push(([0.,0.,c.width,head],paper));
         if !self.immersive {
             let color=self.reading_options.as_ref().map_or_else(||c.ink(),|o|o.ink(c));
             let mut x=c.margin();
-            for (i,label) in ["Hebrew","Transliteration","English"].iter().enumerate() {
-                if !d.enabled[i]{continue;}
-                let size=c.size*0.57;
+            // Anchor headings to the paragraph actually visible at the top.
+            // A later paragraph with Latin must not leave an empty heading here.
+            let widths = d.local_widths[first];
+            let latin = reading::texts(&self.chapter.verses[first], c.trope)[1];
+            let middle = if latin.trim().is_empty() { "Hebrew" } else { "Transliteration" };
+            for (i,label) in ["Hebrew",middle,"English"].iter().enumerate() {
+                if widths[i] <= 0. {continue;}
+                let size=(c.size*0.57).clamp(4., 180.);
                 let mut shape=fonts.shape(label,c.english_font,size,false)?;
                 let width=shape.width();
-                if width>d.widths[i] {
-                    shape=fonts.shape(label,c.english_font,size*d.widths[i]/width,false)?;
+                if width>widths[i] {
+                    shape=fonts.shape(label,c.english_font,(size*widths[i]/width).max(4.),false)?;
                 }
-                scene.overlay.push(Placed{ x:x-shape.lo,shape,baseline:self.inset_top+c.size*0.8,scale_x:1.,color });
-                x+=d.widths[i]+d.gap;
+                let scale_x = (widths[i]/shape.width().max(0.01)).min(1.);
+                scene.overlay.push(Placed{ x:x-shape.lo*scale_x,shape,baseline:self.inset_top+c.size*0.8,scale_x,color });
+                x+=widths[i]+d.gap;
             }
         }
         Ok(scene)
+    }
+
+    fn update_reading_access(&mut self, z:f32, offset_y:f32) {
+        let head = self.header();
+        let d = self.document.as_ref().unwrap();
+        let first_y = self.scroll - offset_y/z;
+        let last_y = first_y + (self.layout.height-head)/z;
+        let first = d.verse_at(first_y);
+        let mut count=0;
+        for (i,v) in self.chapter.verses.iter().enumerate().skip(first) {
+            if d.starts[i]>=last_y { break; }
+            let top=head+(d.starts[i]-self.scroll)*z+offset_y;
+            let bottom=head+(d.ends[i]-self.scroll)*z+offset_y;
+            if bottom>head && top<self.layout.height {
+                let top=top.max(head);
+                let bottom=bottom.min(self.layout.height);
+                let mask = d.local_widths[i].map(|w|w>0.);
+                if let Some(item)=self.visible.get_mut(count).filter(|item| item.index==i && item.reference==v.reference && item.paired) {
+                    item.top=top;
+                    item.bottom=bottom;
+                } else {
+                    self.visible.truncate(count);
+                    self.visible.push(VisibleVerse{index:i,reference:v.reference.clone(),top,bottom,
+                        text:format!("{}. {}",v.reference,texts_for_access(v,mask)),paired:true});
+                }
+                count+=1;
+            }
+        }
+        self.visible.truncate(count);
     }
 }
 fn texts_for_access(v:&Verse,mask:[bool;3])->String {[(0,v.hebrew.as_str()),(1,v.plain.as_str()),(2,v.english.as_deref().unwrap_or(""))].into_iter().filter(|(i,t)|mask[*i]&&!t.is_empty()).map(|(_,t)|t).collect::<Vec<_>>().join(". ")}

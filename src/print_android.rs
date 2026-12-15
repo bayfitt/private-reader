@@ -19,6 +19,7 @@ struct Job {
     cancel: AtomicBool,
     sources: Mutex<Vec<PathBuf>>,
     snapshots: Mutex<HashMap<u64, Snapshot>>,
+    remote_sources: Mutex<Vec<print::remote::SourceRef>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -78,6 +79,114 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_addLibrary(
     })();reply(&env,r)
 }
 #[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_addRemoteSection(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    metadata: JString,
+    section: jint,
+    from: jint,
+    to: jint,
+    he: JString,
+    en: JString,
+) -> jstring {
+    let result = (|| {
+        let job = job(id)?;
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err("Canceled".into());
+        }
+        if section < 0 || from < 1 || to < 0 {
+            return Err("Invalid remote print section or paragraph range".into());
+        }
+        let metadata = text(&mut env, &metadata)?;
+        let he = text(&mut env, &he)?;
+        let en = text(&mut env, &en)?;
+        let source = print::remote::source_from_metadata_json(
+            &metadata,
+            section as usize,
+            (!he.is_empty()).then_some(he.as_str()),
+            (!en.is_empty()).then_some(en.as_str()),
+            from as u32,
+            to as u32,
+        )?;
+        let mut sources = job.remote_sources.lock().unwrap();
+        if sources.len() >= print::remote::MAX_SECTIONS {
+            return Err("Remote print exceeds the section limit; use local printing".into());
+        }
+        sources.push(source);
+        Ok(serde_json::json!({"ok":true}))
+    })();
+    reply(&env, result)
+}
+#[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_remoteRequest(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    settings: JString,
+    mode: JString,
+    pages: JString,
+) -> jstring {
+    let result = (|| {
+        let job = job(id)?;
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err("Canceled".into());
+        }
+        let settings: Settings = serde_json::from_str(&text(&mut env, &settings)?)
+            .map_err(|_| "Invalid print settings")?;
+        let mode = serde_json::from_value(serde_json::Value::String(text(&mut env, &mode)?))
+            .map_err(|_| "Invalid remote print mode")?;
+        let pages: Option<Vec<usize>> = serde_json::from_str(&text(&mut env, &pages)?)
+            .map_err(|_| "Invalid selected page list")?;
+        let sources = job.remote_sources.lock().unwrap().clone();
+        let bytes = print::remote::encode_request(mode, settings, sources, pages)?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    })();
+    reply(&env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_remoteResponse(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    response: JByteArray,
+    mode: JString,
+    pdf_name: JString,
+) -> jstring {
+    let result = (|| {
+        let job = job(id)?;
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err("Canceled".into());
+        }
+        let bytes = env.convert_byte_array(response).map_err(|_| "Invalid remote print response")?;
+        let mode: print::remote::Mode = serde_json::from_value(
+            serde_json::Value::String(text(&mut env, &mode)?),
+        ).map_err(|_| "Invalid remote print response mode")?;
+        match print::remote::parse_http_response(&bytes, mode)? {
+            print::remote::RenderResponse::Metadata(metadata) => {
+                if !text(&mut env, &pdf_name)?.is_empty() {
+                    return Err("Metadata response cannot contain a PDF name".into());
+                }
+                serde_json::to_value(metadata).map_err(|e| e.to_string())
+            }
+            print::remote::RenderResponse::Pdf(body) => {
+                let name = text(&mut env, &pdf_name)?;
+                if name.is_empty() || name.len() > 96 || name == "." || name == ".."
+                    || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                {
+                    return Err("Invalid remote PDF file name".into());
+                }
+                let path = job.root.join(name);
+                fs::write(&path, &body).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({"kind":"pdf","bytes":body.len()}))
+            }
+        }
+    })();
+    reply(&env, result)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_create(
     mut env: JNIEnv,
     _: JClass,
@@ -98,6 +207,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_PrintBridge_create(
             cancel: AtomicBool::new(false),
             sources: Mutex::new(vec![]),
             snapshots: Mutex::new(HashMap::new()),
+            remote_sources: Mutex::new(vec![]),
         }),
     );
     n as jlong

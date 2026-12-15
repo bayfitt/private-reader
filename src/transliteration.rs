@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) fn is_trope(c: char) -> bool {
-    matches!(c, '\u{0591}'..='\u{05ae}' | '\u{05bd}')
+    matches!(c, '\u{0591}'..='\u{05af}' | '\u{05bd}')
 }
 
 pub(crate) fn fill(verse: &mut Verse) {
@@ -26,6 +26,18 @@ pub(crate) fn fill(verse: &mut Verse) {
     // cannot show which Latin words belong to which source token.
     let proved = verse.h_words.iter().map(String::as_str).eq(words.iter().copied())
         && verse.l_plain.len() == words.len();
+    verse.h_words = words.iter().map(|word| (*word).to_owned()).collect();
+    verse.section_label = (!section_labels.is_empty()).then(|| section_labels.join(" "));
+    // Eligibility is persisted with the verified segment. Missing or stale
+    // metadata is fail-closed; this read path never rescans Hebrew.
+    if verse.vowel_eligibility != Some('1') {
+        verse.plain.clear();
+        verse.display.clear();
+        verse.l_plain.clear();
+        verse.l_display.clear();
+        verse.unavailable = None;
+        return;
+    }
     let mut plain = Vec::with_capacity(words.len());
     let mut marked = Vec::with_capacity(words.len());
     for (i, word) in words.iter().enumerate() {
@@ -46,11 +58,20 @@ pub(crate) fn fill(verse: &mut Verse) {
         .map(String::as_str).collect::<Vec<_>>().join(" ");
     verse.plain = joined(&plain);
     verse.display = joined(&marked);
-    verse.h_words = words.into_iter().map(str::to_owned).collect();
-    verse.section_label = (!section_labels.is_empty()).then(|| section_labels.join(" "));
     verse.unavailable = verse.plain.is_empty().then(|| "No transliteration reading".into());
     verse.l_plain = plain;
     verse.l_display = marked;
+}
+
+/// Remove stored output unless this exact source segment has persisted v1
+/// eligibility. This is deliberately a constant-time marker check.
+pub(crate) fn clear_if_uneligible(verse: &mut Verse) {
+    if verse.vowel_eligibility != Some('1') {
+        verse.plain.clear();
+        verse.display.clear();
+        verse.l_plain.clear();
+        verse.l_display.clear();
+    }
 }
 
 fn display(source: &str, plain: &str) -> String {
@@ -85,9 +106,10 @@ fn display(source: &str, plain: &str) -> String {
         .collect()
 }
 
-/// An uncommon combination can be absent from the frozen composite-glyph
-/// table. Place its exact source mark on the projected Latin grapheme using the
-/// existing Hebrew outline, while preserving the Latin font and advance.
+/// The 345 historical Reader composites already contain mirrored outlines.
+/// Other clusters use the same English face's private zero-advance marks.
+/// A custom code point can otherwise be treated as a separate text cluster,
+/// so retain the original source offsets and the base letter's advance here.
 pub(crate) fn shape_marks(
     fonts: &crate::Fonts,
     text: &str,
@@ -111,16 +133,16 @@ pub(crate) fn shape_marks(
         }
     }
     let mut shape = fonts.shape(&base, font, size, false)?;
-    let mark_font = if font == 3 { 4 } else { 0 };
+    let mark_font = font;
     let face = &fonts.0[mark_font].face;
     let mut overlays = Vec::new();
     for (anchor, source, mark, level) in marks {
         let Some(letter) = shape.glyphs.iter().find(|g| g.cluster as usize == anchor) else {
             continue;
         };
-        let Some(id) = face.glyph_index(mark) else {
-            continue;
-        };
+        let private = char::from_u32(0xea00 + mark as u32 - 0x0591)
+            .ok_or("Invalid English cantillation mark")?;
+        let id = face.glyph_index(private).ok_or("Missing English cantillation outline")?;
         let body = fonts.0[letter.font]
             .raster()?
             .metrics_indexed(letter.gid, size);

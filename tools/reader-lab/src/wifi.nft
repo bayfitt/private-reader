@@ -1,0 +1,17 @@
+# Applied by the isolated AVD controller before it accepts its uplink.
+table inet reader_lab {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        iifname "phone0" ip saddr { 198.51.100.1, 162.159.207.0, 192.0.2.5 } meta l4proto udp counter accept
+        iifname "readerwan" ct state established,related counter accept
+    }
+    chain output {
+        type filter hook output priority filter; policy drop;
+        oifname "lo" accept
+        oifname "phone0" ip daddr { 198.51.100.1, 162.159.207.0, 192.0.2.5 } meta l4proto udp counter accept
+        ip daddr { 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 } counter reject
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } counter reject
+        oifname "readerwan" ip protocol { udp, tcp } counter accept
+    }
+}

@@ -1,0 +1,15 @@
+diff --git a/kernel/libs/aster-bigtcp/src/iface/poll.rs b/kernel/libs/aster-bigtcp/src/iface/poll.rs
+index 95e0aac..8ab5775 100644
+--- a/kernel/libs/aster-bigtcp/src/iface/poll.rs
++++ b/kernel/libs/aster-bigtcp/src/iface/poll.rs
+@@ -364,7 +364,9 @@ impl<E: Ext> PollContext<'_, E> {
+                 return None;
+             }
+         };
+-        let written_len = builder.append_writer().write(&mut ip_buffer);
++        // A device may return a buffer larger than the requested payload.
++        // Limit the quote itself so the ICMP length agrees with the bytes committed.
++        let written_len = builder.append_writer().write(ip_buffer.limit(quote_len));
+         debug_assert_eq!(written_len, quote_len);
+         builder.commit(written_len);
+ 

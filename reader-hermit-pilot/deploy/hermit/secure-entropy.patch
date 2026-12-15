@@ -1,0 +1,54 @@
+--- a/src/syscalls/entropy.rs
++++ b/src/syscalls/entropy.rs
+@@ -1,6 +1,7 @@
+ use core::mem::MaybeUninit;
+ use core::slice;
+ 
++use crate::io;
+ use hermit_sync::TicketMutex;
+ 
+ use crate::arch::kernel::processor;
+@@ -31,18 +32,17 @@
+ 	};
+ 	let buf = init_buf::init_buf(buf);
+ 
+-	entropy::read(buf, flags)
+-		.unwrap_or_else(|_| {
+-			warn!("Unable to read entropy! Fallback to a naive implementation!");
+-			for byte in &mut *buf {
+-				*byte = (generate_park_miller_lehmer_random_number() & 0xff)
+-					.try_into()
+-					.unwrap();
+-			}
+-			buf.len()
+-		})
+-		.try_into()
+-		.unwrap()
++	entropy_result(entropy::read(buf, flags))
++}
++
++fn entropy_result(result: io::Result<usize>) -> isize {
++	match result {
++		Ok(written) => written.try_into().unwrap(),
++		Err(_) => {
++			warn!("Unable to read secure entropy; refusing to return insecure bytes.");
++			-i32::from(Errno::Nosys) as isize
++		}
++	}
+ }
+ 
+ /// Fill `len` bytes in `buf` with cryptographically secure random data.
+@@ -121,3 +121,13 @@
+ 
+ 	*PARK_MILLER_LEHMER_SEED.lock() = seed;
+ }
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[test]
++	fn missing_secure_entropy_returns_nosys() {
++		assert_eq!(entropy_result(Err(Errno::Nosys)), -i32::from(Errno::Nosys) as isize);
++	}
++}

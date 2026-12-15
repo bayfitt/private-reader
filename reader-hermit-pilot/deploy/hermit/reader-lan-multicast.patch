@@ -1,0 +1,21 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -179,5 +179,5 @@
+ 
+ ## Enables UDP support.
+-udp = ["net", "smoltcp", "smoltcp/socket-udp"]
++udp = ["net", "smoltcp", "smoltcp/socket-udp", "smoltcp/multicast"]
+ 
+ ## Enables DHCPv4 support.
+--- a/src/executor/device.rs
++++ b/src/executor/device.rs
+@@ -136,4 +136,9 @@
+ 
+ 		let mut iface = Interface::new(config, &mut device, crate::executor::network::now());
++
++		#[cfg(feature = "udp")]
++		if let Err(error) = iface.join_multicast_group(core::net::Ipv4Addr::new(239, 255, 33, 1)) {
++			warn!("Unable to join the Reader LAN discovery group: {error:?}");
++		}
+ 		#[cfg_attr(all(not(feature = "dhcpv4"), not(feature = "dns")), expect(unused_mut))]
+ 		let mut sockets = SocketSet::new(vec![]);

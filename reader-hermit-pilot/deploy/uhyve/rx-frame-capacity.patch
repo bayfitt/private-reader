@@ -1,0 +1,14 @@
+diff --git a/src/virtio/net.rs b/src/virtio/net.rs
+index 2c9411a..e89fb56 100644
+--- a/src/virtio/net.rs
++++ b/src/virtio/net.rs
+@@ -35,7 +35,8 @@ use crate::{
+ };
+ 
+ const VIRTIO_NET_HEADER_SZ: usize = mem::size_of::<virtio_net_hdr_v1>();
+-const RX_FRAME_CAPACITY: usize = UHYVE_NET_MTU + VIRTIO_NET_HEADER_SZ;
++const ETHERNET_HEADER_SZ: usize = 14;
++const RX_FRAME_CAPACITY: usize = UHYVE_NET_MTU + ETHERNET_HEADER_SZ + VIRTIO_NET_HEADER_SZ;
+ 
+ // maximum blocking time for a network read
+ const UHYVE_NET_READ_TIMEOUT: u16 = 250;

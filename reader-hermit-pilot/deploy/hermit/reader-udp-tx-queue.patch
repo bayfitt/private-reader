@@ -1,0 +1,5 @@
+--- a/src/executor/network.rs
++++ b/src/executor/network.rs
+@@ -361 +361 @@
+-			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 0x10000]);
++			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 0x10000]);

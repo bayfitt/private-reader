@@ -1,0 +1,24 @@
+[workspace]
+members = ["reader-snapshot", "hermit-hub"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+incremental = false
+
+[patch.crates-io]
+boringtun = { path = "patches/boringtun-hermit/boringtun-0.7.1" }
+ring = { path = "patches/ring-hermit/ring-0.17.14" }

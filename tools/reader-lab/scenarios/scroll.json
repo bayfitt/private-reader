@@ -1,0 +1,9 @@
+{
+  "name":"scroll", "resume":true,
+  "steps":[
+    {"action":"swipe","from":[0.75,0.76],"to":[0.75,0.34],"ms":450},
+    {"action":"wait","ms":900},
+    {"action":"swipe","from":[0.75,0.34],"to":[0.75,0.76],"ms":450},
+    {"action":"wait","ms":900}
+  ]
+}

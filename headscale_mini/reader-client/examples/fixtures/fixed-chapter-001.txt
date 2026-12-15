@@ -1,0 +1,5 @@
+Reader E2E fixture chapter 001
+
+This synthetic text verifies that a fixed response can cross the authenticated
+WireGuard session after the real onion registration and X-Wing PSK exchange.
+It is transport test data, not published book content.

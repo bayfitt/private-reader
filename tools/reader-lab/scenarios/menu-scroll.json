@@ -1,0 +1,18 @@
+{
+  "name": "menu-scroll",
+  "limits": {
+    "p95_slack_ms": 8,
+    "max_pss_kib": 262144,
+    "max_changed_ratio": 0.005
+  },
+  "steps": [
+    {"action": "wait_for", "selector": {"description": "Signed Reader invitation text"}, "timeout_ms": 10000},
+    {"action": "wait_for", "selector": {"text": "Paste invitation"}, "timeout_ms": 8000},
+    {"action": "swipe", "from": [0.12, 0.22], "to": [0.12, 0.89], "ms": 220},
+    {"action": "wait", "ms": 700},
+    {"action": "swipe", "from": [0.12, 0.21], "to": [0.12, 0.89], "ms": 220},
+    {"action": "wait", "ms": 700},
+    {"action": "swipe", "from": [0.12, 0.2], "to": [0.12, 0.89], "ms": 220},
+    {"action": "wait", "ms": 1300}
+  ]
+}

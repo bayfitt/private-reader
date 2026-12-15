@@ -10,12 +10,16 @@ pub(super) struct Unit {
 pub(super) struct Line {
     pub end: usize,
     pub english_end: usize,
+    pub transliteration_continuation: bool,
     pub text: Vec<Placed>,
 }
 
 pub(super) fn units(verse: &Verse) -> Option<Vec<Unit>> {
     if verse.h_words.is_empty()
         || verse.h_words.len() != verse.l_display.len()
+        // Empty placeholders preserve token indices but supply no printable
+        // Latin. Let the independent paths reclaim this column.
+        || verse.l_display.iter().all(|word| word.trim().is_empty())
     {
         return None;
     }
@@ -51,7 +55,9 @@ struct Candidate {
     end: usize,
     hebrew: Shape,
     latin: Shape,
-    scale: f32,
+    hebrew_scale: f32,
+    latin_scale: f32,
+    hebrew_fits_without_compression: bool,
 }
 
 pub(super) fn wrap(
@@ -244,6 +250,9 @@ pub(super) fn plan(
 ) -> Result<(Vec<Line>, Option<f32>)> {
     let minimum_english_scale = fixed_scale.unwrap_or_else(||
         settings.compression_limit.map_or(0., |limit| 1. - limit.min(65) as f32 / 100.));
+    let minimum_transliteration_scale = settings
+        .transliteration_compression_limit
+        .map(|limit| 1. - limit.min(65) as f32 / 100.);
     let capacity = config.column();
     let mut candidates = Vec::new();
     for start in 0..units.len() {
@@ -257,17 +266,23 @@ pub(super) fn plan(
             let hebrew_shape = fonts.shape(&hebrew, config.hebrew_font, config.size, true)?;
             let latin_shape = fonts.shape(&latin, config.font(), config.size, false)?;
             let measure = |s: &Shape| s.width().max(s.advance).max(0.01);
-            let scale = (capacity / measure(&hebrew_shape).max(measure(&latin_shape))).min(1.);
-            if scale < 1. && end != start {
+            let hebrew_scale = (capacity / measure(&hebrew_shape)).min(1.);
+            let required_latin_scale = (capacity / measure(&latin_shape)).min(1.);
+            let latin_fits_with_limit = minimum_transliteration_scale
+                .map_or(true, |minimum| required_latin_scale >= minimum);
+            if (hebrew_scale < 1. || !latin_fits_with_limit) && end != start {
                 break;
             }
             spans.push(Candidate {
                 end: end + 1,
                 hebrew: hebrew_shape,
                 latin: latin_shape,
-                scale,
+                hebrew_scale,
+                latin_scale: minimum_transliteration_scale
+                    .map_or(required_latin_scale, |minimum| required_latin_scale.max(minimum)),
+                hebrew_fits_without_compression: hebrew_scale >= 1.,
             });
-            if scale < 1. {
+            if hebrew_scale < 1. || !latin_fits_with_limit {
                 break;
             }
         }
@@ -296,7 +311,7 @@ pub(super) fn plan(
         cursor = candidate.end;
     }
     // Each print column owns a fixed share of the printable page frame.
-    // Keep Hebrew and Latin at natural width inside those frames.
+    // Hebrew and transliteration apply their compression rules independently.
     let latin_left = config.left(1);
     let english_left = config.left(2);
     let english_width = config.column();
@@ -320,23 +335,45 @@ pub(super) fn plan(
     let mut english_offset = parts.last().map_or(0, |(end, _, _)| *end);
     let mut result = Vec::new();
     for (candidate, (english_end, english_shape, _)) in selected.into_iter().zip(parts) {
+        let filled = if candidate.end < units.len() && candidate.hebrew_fits_without_compression {
+            crate::reading::fill_hebrew_line(&candidate.hebrew, capacity)
+        } else {
+            None
+        };
+        let hebrew = filled.as_ref().unwrap_or(&candidate.hebrew);
         let mut text = vec![
             Placed {
-                shape: candidate.hebrew.clone(),
-                x: config.column() - candidate.hebrew.hi * candidate.scale,
+                shape: hebrew.clone(),
+                x: config.column() - hebrew.hi * candidate.hebrew_scale,
                 baseline: config.size * 1.2,
-                scale_x: candidate.scale,
+                scale_x: candidate.hebrew_scale,
                 color: config.ink(),
             },
         ];
-        if !candidate.latin.glyphs.is_empty() {
+        let latin_lines = if candidate.latin.glyphs.is_empty() {
+            Vec::new()
+        } else if settings.transliteration_compression_limit.is_some() {
+            wrap(
+                &candidate.latin.text,
+                config.font(),
+                false,
+                fonts,
+                config,
+                capacity / candidate.latin_scale.max(0.01),
+            )?
+        } else {
+            vec![candidate.latin.clone()]
+        };
+        let mut continuation_latin = Vec::new();
+        if let Some(latin) = latin_lines.first() {
             text.push(Placed {
-                shape: candidate.latin.clone(),
-                x: latin_left - candidate.latin.lo * candidate.scale,
+                shape: latin.clone(),
+                x: latin_left - latin.lo * candidate.latin_scale,
                 baseline: config.size * 1.2,
-                scale_x: candidate.scale,
+                scale_x: candidate.latin_scale,
                 color: config.ink(),
             });
+            continuation_latin.extend(latin_lines.into_iter().skip(1));
         }
         if let Some(shape) = english_shape {
             text.push(Placed {
@@ -350,8 +387,23 @@ pub(super) fn plan(
         result.push(Line {
             end: candidate.end,
             english_end,
+            transliteration_continuation: false,
             text,
         });
+        for latin in continuation_latin {
+            result.push(Line {
+                end: candidate.end,
+                english_end,
+                transliteration_continuation: true,
+                text: vec![Placed {
+                    x: latin_left - latin.lo * candidate.latin_scale,
+                    shape: latin,
+                    baseline: config.size * 1.2,
+                    scale_x: candidate.latin_scale,
+                    color: config.ink(),
+                }],
+            });
+        }
     }
     while settings.english_hyphenation && english_offset < english.len() {
         check(cancel)?;
@@ -365,6 +417,7 @@ pub(super) fn plan(
         english_offset += consumed;
         result.push(Line {
             end: units.len(), english_end: english_offset,
+            transliteration_continuation: false,
             text: vec![Placed {
                 x: english_left - shape.lo * scale, baseline: config.size * 1.2,
                 scale_x: scale, color: config.ink(), shape,
@@ -377,6 +430,7 @@ pub(super) fn plan(
             result.push(Line {
                 end: units.len(),
                 english_end: english_offset,
+                transliteration_continuation: false,
                 text: vec![Placed {
                     x: english_left - shape.lo * scale, baseline: config.size * 1.2,
                     scale_x: scale, color: config.ink(), shape,

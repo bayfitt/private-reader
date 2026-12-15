@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Local or CI entry point. Run without sudo, from any directory.
+set -euo pipefail
+umask 077
+repo=$(dirname "$(dirname "$(realpath "$0")")")
+if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && $2 != --cold && $2 != --resume ) ]]; then
+    echo 'Usage: deploy/asterinas-image OUTPUT_DIRECTORY [--cold | --resume]' >&2
+    exit 2
+fi
+out=$(realpath -m "$1")
+if [[ "$out/" == "$repo/"* || ( -e "$out" && ${2:-} != --resume ) ]]; then
+    echo "Use a new directory outside the flake" >&2
+    exit 2
+fi
+for tool in iets snix-store reader-snix-export cargo python3 readelf; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+[[ -r /dev/kvm && -w /dev/kvm ]] || { echo "Missing access to KVM" >&2; exit 1; }
+# Keep temporary files and both Rust target directories off the root disk.
+cache="$(dirname "$out")/.reader-build"
+mkdir -p "$cache/tmp"
+export TMPDIR="$cache/tmp"
+export IETS_CACHE_DIR="$cache/iets"
+export CARGO_TARGET_DIR="$cache/cargo"
+export IETS_NIX_FALLBACK=never
+shift
+exec cargo run --quiet --locked --manifest-path "$repo/tools/asterinas-image/Cargo.toml" -- "$out" "$@"

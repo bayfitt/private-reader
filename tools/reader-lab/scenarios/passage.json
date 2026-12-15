@@ -1,0 +1,9 @@
+{
+  "name": "passage",
+  "limits": {"max_pss_kib": 393216, "p95_slack_ms": 10, "max_changed_ratio": 0.005},
+  "steps": [
+    {"action": "wait_for", "selector": {"text": "Offline · saved catalog available"}, "timeout_ms": 15000},
+    {"action": "tap", "selector": {"text": "LAST READING"}},
+    {"action": "wait", "ms": 1600}
+  ]
+}

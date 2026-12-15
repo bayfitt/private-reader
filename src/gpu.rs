@@ -30,6 +30,7 @@ mod egl {
         fn eglMakeCurrent(d: P, draw: P, read: P, ctx: P) -> u32;
         fn eglSwapInterval(d: P, i: i32) -> u32;
         fn eglSwapBuffers(d: P, s: P) -> u32;
+        pub(super) fn eglGetProcAddress(name: *const c_char) -> Option<unsafe extern "C" fn()>;
         fn eglDestroySurface(d: P, s: P) -> u32;
         fn eglDestroyContext(d: P, c: P) -> u32;
         fn eglTerminate(d: P) -> u32;
@@ -39,6 +40,7 @@ mod egl {
     #[cfg_attr(not(target_os = "android"), link(name = "GLESv2"))]
     unsafe extern "C" {
         pub(super) fn glGetString(p: u32) -> *const u8;
+        pub(super) fn glGetStringi(p: u32, index: u32) -> *const u8;
         pub(super) fn glGetIntegerv(p: u32, v: *mut i32);
         pub(super) fn glGetError() -> u32;
         pub(super) fn glCreateShader(t: u32) -> u32;
@@ -56,6 +58,7 @@ mod egl {
         pub(super) fn glUseProgram(p: u32);
         pub(super) fn glGetUniformLocation(p: u32, n: *const c_char) -> i32;
         pub(super) fn glUniform2f(l: i32, x: f32, y: f32);
+        pub(super) fn glUniform4f(l: i32, x: f32, y: f32, z: f32, w: f32);
         pub(super) fn glUniform1i(l: i32, x: i32);
         pub(super) fn glGenTextures(n: i32, v: *mut u32);
         pub(super) fn glDeleteTextures(n: i32, v: *const u32);
@@ -342,16 +345,37 @@ fn quad(out: &mut Vec<f32>, xy: [f32; 4], uv: [f32; 4], color: [f32; 4]) {
     }
 }
 pub fn vertices(scene: &Scene, fonts: &Fonts, atlas: &mut Atlas) -> Result<(Vec<f32>, bool)> {
+    let (out, dirty, _) = build_vertices(scene, fonts, atlas, false)?;
+    Ok((out, dirty))
+}
+
+fn build_vertices(
+    scene: &Scene,
+    fonts: &Fonts,
+    atlas: &mut Atlas,
+    retained: bool,
+) -> Result<(Vec<f32>, bool, usize)> {
     let mut out = Vec::new();
     let mut dirty = false;
+    let mut moving = 0;
     let side = atlas.side as f32;
-    for (rect, color) in &scene.rects {
-        quad(&mut out, *rect, [0.5 / side, 0.5 / side, 0., 0.], *color)
-    }
-    for (items, clip_top, transform) in [
-        (&scene.text, scene.clip_top, scene.body_transform),
-        (&scene.overlay, 0., None),
+    for (body, items, clip_top, transform) in [
+        (
+            true,
+            &scene.text,
+            if retained { f32::MIN } else { scene.clip_top },
+            scene.body_transform,
+        ),
+        (false, &scene.overlay, 0., None),
     ] {
+        // For a moving page the opaque header covers the body, including
+        // glyphs entering from above. Headings always stay in screen space.
+        // Non-retained scenes keep their normal highlight/clip ordering.
+        if body != retained {
+            for (rect, color) in &scene.rects {
+                quad(&mut out, *rect, [0.5 / side, 0.5 / side, 0., 0.], *color)
+            }
+        }
         let [zoom, pan_x, pan_y, head] = transform.unwrap_or([1., 0., 0., 0.]);
         for placed in items {
             for glyph in &placed.shape.glyphs {
@@ -386,16 +410,25 @@ pub fn vertices(scene: &Scene, fonts: &Fonts, atlas: &mut Atlas) -> Result<(Vec<
                 )
             }
         }
+        if body && retained {
+            moving = out.len() / 8;
+        }
     }
-    Ok((out, dirty))
+    Ok((out, dirty, moving))
 }
+#[cfg(not(target_os = "windows"))]
+#[path = "gpu/timer.rs"]
+mod timer;
+
 #[cfg(not(target_os = "windows"))]
 mod gles {
     use super::egl::*;
+    use super::timer::TimerQueries;
     use super::*;
     use std::{
         ffi::{c_void, CStr},
         ptr,
+        time::Instant,
     };
 
     pub struct Gpu {
@@ -404,9 +437,15 @@ mod gles {
         vao: u32,
         vbo: u32,
         view: i32,
+        motion: i32,
+        // Total vertices, body vertices and paper in the current VBO.
+        retained: Option<(usize, usize, [f32; 4])>,
         pub atlas: Atlas,
         pub renderer: String,
         pub version: String,
+        timer: TimerQueries,
+        upload_bytes: u64,
+        atlas_resets: u64,
     }
     impl Gpu {
         pub fn new() -> Result<Self> {
@@ -423,7 +462,23 @@ mod gles {
                 if !version.starts_with("OpenGL ES 3") {
                     return Err(format!("GLES3 required; reported {version}"));
                 }
-                let vs=shader(0x8b31,"#version 300 es\nlayout(location=0) in vec2 pos;layout(location=1) in vec2 uv;layout(location=2) in vec4 color;uniform vec2 view;out vec2 tex;out vec4 ink;void main(){gl_Position=vec4(pos.x*2.0/view.x-1.0,1.0-pos.y*2.0/view.y,0.0,1.0);tex=uv;ink=color;}")?;
+                let vs = shader(
+                    0x8b31,
+                    "#version 300 es
+layout(location=0) in vec2 pos;
+layout(location=1) in vec2 uv;
+layout(location=2) in vec4 color;
+uniform vec2 view;
+uniform vec4 motion;
+out vec2 tex;
+out vec4 ink;
+void main() {
+    vec2 p = gl_VertexID < int(motion.w) ? pos * motion.z + motion.xy : pos;
+    gl_Position=vec4(p.x*2.0/view.x-1.0,1.0-p.y*2.0/view.y,0.0,1.0);
+    tex=uv;
+    ink=color;
+}",
+                )?;
                 let fs=shader(0x8b30,"#version 300 es\nprecision highp float;in vec2 tex;in vec4 ink;uniform sampler2D atlas;out vec4 frag;void main(){frag=vec4(ink.rgb,ink.a*texture(atlas,tex).r);}")?;
                 let program = glCreateProgram();
                 glAttachShader(program, vs);
@@ -477,24 +532,49 @@ mod gles {
                 }
                 glUseProgram(program);
                 let view = glGetUniformLocation(program, c"view".as_ptr());
+                let motion = glGetUniformLocation(program, c"motion".as_ptr());
                 glUniform1i(glGetUniformLocation(program, c"atlas".as_ptr()), 0);
                 let error = glGetError();
                 if error != 0 {
                     return Err(format!("GLES init error {error:x}"));
                 }
+                let timer = TimerQueries::new();
                 Ok(Self {
                     program,
                     texture,
                     vao,
                     vbo,
                     view,
+                    motion,
+                    retained: None,
                     atlas,
                     renderer: get(0x1f01),
                     version,
+                    timer,
+                    upload_bytes: (side as u64).saturating_mul(side as u64),
+                    atlas_resets: 0,
                 })
             }
         }
+        /// Whether this GLES context exposes a usable disjoint timer query.
+        pub fn timer_supported(&self) -> bool {
+            self.timer.supported()
+        }
+        /// Takes the latest completed GPU elapsed-time sample, if one was polled.
+        /// Samples are collected only during draws, at most once per second.
+        pub fn take_gpu_ns(&mut self) -> Option<u64> {
+            self.timer.take_latest()
+        }
+        /// Bytes submitted to GL for atlas storage/uploads and streamed vertices.
+        pub fn upload_bytes(&self) -> u64 {
+            self.upload_bytes
+        }
+        /// Number of atlas clears/rebuilds since this GLES context was created.
+        pub fn atlas_resets(&self) -> u64 {
+            self.atlas_resets
+        }
         pub fn clear_atlas(&mut self) {
+            self.retained = None;
             self.atlas = Atlas::new(self.atlas.side);
             unsafe {
                 glBindTexture(0x0de1, self.texture);
@@ -510,6 +590,9 @@ mod gles {
                     self.atlas.pixels.as_ptr() as _,
                 );
             }
+            let bytes = (self.atlas.side as u64).saturating_mul(self.atlas.side as u64);
+            self.upload_bytes = self.upload_bytes.saturating_add(bytes);
+            self.atlas_resets = self.atlas_resets.saturating_add(1);
             self.atlas.take_dirty();
         }
         pub fn draw(
@@ -519,26 +602,63 @@ mod gles {
             width: i32,
             height: i32,
         ) -> Result<usize> {
-            let (verts, dirty) = match vertices(scene, fonts, &mut self.atlas) {
-                Err(error) if error.starts_with("GPU atlas capacity reached") => {
-                    // Rebuild only visible glyphs; accumulated chapter glyphs at a
-                    // large zoom must not force a surface/context recreation.
-                    self.clear_atlas();
-                    vertices(scene, fonts, &mut self.atlas)?
+            self.submit(Some(scene), fonts, width, height, None)
+        }
+        #[cfg(any(test, target_os = "android"))]
+        pub(crate) fn draw_page(
+            &mut self,
+            scene: Option<&Scene>,
+            fonts: &Fonts,
+            width: i32,
+            height: i32,
+            motion: [f32; 3],
+        ) -> Result<usize> {
+            self.submit(scene, fonts, width, height, Some(motion))
+        }
+        fn submit(
+            &mut self,
+            scene: Option<&Scene>,
+            fonts: &Fonts,
+            width: i32,
+            height: i32,
+            motion: Option<[f32; 3]>,
+        ) -> Result<usize> {
+            let mut data = None;
+            let mut dirty = false;
+            let retain = motion.is_some();
+            let (count, moving, paper) = if let Some(scene) = scene {
+                self.retained = None;
+                let (verts, changed, moving) =
+                    match build_vertices(scene, fonts, &mut self.atlas, retain) {
+                        Err(error) if error.starts_with("GPU atlas capacity reached") => {
+                            // Rebuild only visible glyphs; accumulated chapter glyphs at a
+                            // large zoom must not force a surface/context recreation.
+                            self.clear_atlas();
+                            build_vertices(scene, fonts, &mut self.atlas, retain)?
+                        }
+                        result => result?,
+                    };
+                let count = verts.len() / 8;
+                if count > 1 << 24 {
+                    return Err("GLES glyph buffer too large".into());
                 }
-                result => result?,
+                data = Some(verts);
+                dirty = changed;
+                (count, moving, scene.background)
+            } else {
+                self.retained
+                    .ok_or("GLES glyph buffer no longer available")?
             };
+            let [dx, dy, scale] = motion.unwrap_or([0., 0., 1.]);
+            self.timer.poll_completed();
+            let sample_timer = self.timer.begin_if_due(Instant::now());
             unsafe {
                 glViewport(0, 0, width, height);
-                glClearColor(
-                    scene.background[0],
-                    scene.background[1],
-                    scene.background[2],
-                    1.,
-                );
+                glClearColor(paper[0], paper[1], paper[2], 1.);
                 glClear(0x4000);
                 glUseProgram(self.program);
                 glUniform2f(self.view, width as f32, height as f32);
+                glUniform4f(self.motion, dx, dy, scale, moving as f32);
                 glActiveTexture(0x84c0);
                 glBindTexture(0x0de1, self.texture);
                 if dirty {
@@ -555,21 +675,30 @@ mod gles {
                             0x1401,
                             self.atlas.pixels.as_ptr().add(y * self.atlas.side + x) as _,
                         );
+                        self.upload_bytes = self
+                            .upload_bytes
+                            .saturating_add((w as u64).saturating_mul(h as u64));
                         glPixelStorei(0x0cf2, 0);
                     }
                 }
                 glBindVertexArray(self.vao);
-                glBindBuffer(0x8892, self.vbo);
-                glBufferData(0x8892, (verts.len() * 4) as _, verts.as_ptr() as _, 0x88e0);
+                if let Some(verts) = data {
+                    glBindBuffer(0x8892, self.vbo);
+                    glBufferData(0x8892, (verts.len() * 4) as _, verts.as_ptr() as _, 0x88e8);
+                    self.upload_bytes = self.upload_bytes.saturating_add(verts.len() as u64 * 4);
+                }
                 glEnable(0x0be2);
                 glBlendFunc(0x0302, 0x0303);
-                glDrawArrays(0x0004, 0, (verts.len() / 8) as i32);
+                glDrawArrays(0x0004, 0, count as i32);
                 let err = glGetError();
+                self.timer.end_sample(sample_timer);
                 if err != 0 {
+                    self.retained = None;
                     return Err(format!("GLES draw error {err:x}"));
                 }
             }
-            Ok(verts.len() / 8)
+            self.retained = retain.then_some((count, moving, paper));
+            Ok(count)
         }
         pub fn read_rgba(&self, w: i32, h: i32) -> Result<Vec<u8>> {
             let mut bytes = vec![0u8; w as usize * h as usize * 4];

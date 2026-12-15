@@ -86,7 +86,77 @@ fn page_break_preserves_whole_verse_fitting_without_size_override() {
 }
 
 #[test]
-fn missing_transliteration_reserves_blank_space_without_fallback_or_warning() {
+fn genesis_tov_and_hebrew_page_numbers_use_the_same_sr_face_in_both_styles() {
+    let chapter = parse_chapter(
+        include_bytes!("fixtures/genesis-1.json"),
+        entry("Genesis", 1).unwrap(),
+    ).unwrap();
+    let verse = &chapter.verses[3];
+    let tov = "ט\u{0591}וֹב";
+    assert!(verse.hebrew.contains(tov));
+    for serif in [false, true] {
+        let settings = Settings { serif, columns: [true; 3], ..Settings::default() };
+        let (root, _, pages) = print(std::slice::from_ref(verse), settings, "genesis-tov-sr");
+        let text: Vec<_> = pages.iter().flat_map(|p| &p.text).collect();
+        for part in [tov, "עמוד"] {
+            let shape = &text.iter().find(|p| p.shape.text.contains(part)).unwrap().shape;
+            assert_eq!(shape.font, DEFAULT_HEBREW_FONT);
+            assert_eq!(fonts().0[shape.font].id, "ezra-sil-sr");
+            assert!(shape.glyphs.iter().all(|g| g.font == DEFAULT_HEBREW_FONT && g.gid != 0));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn default_print_fills_hebrew_without_stretching_letters_or_vowels() {
+    let settings = Settings {
+        columns: [true, false, true],
+        ..Settings::default()
+    };
+    assert_eq!(settings.margins(1), (24., 24.));
+    assert_eq!(settings.margins(2), (24., 24.));
+    let bound = Settings { gutter: 18., ..settings.clone() };
+    assert_eq!(bound.margins(1), (42., 24.));
+    assert_eq!(bound.margins(2), (24., 42.));
+    let verse = Verse {
+        hebrew: "אָמַר מֹשֶׁה בֶּן הָרַב ".repeat(11).trim_end().into(),
+        english: Some("A parallel English text.".into()),
+        ..Verse::default()
+    };
+    let (root, snapshot, pages) = print(&[verse], settings, "hebrew-fill");
+    let config = snapshot.settings.layout(1);
+    let lines: Vec<_> = pages[0].text.iter().filter(|p| {
+        p.shape.font == config.hebrew_font && p.shape.size == config.size
+    }).collect();
+    assert!(lines.len() > 2);
+    let mut expanded = 0;
+    for (i, placed) in lines.iter().enumerate() {
+        let shaped = &placed.shape;
+        let source = fonts().shape(&shaped.text, shaped.font, shaped.size, true).unwrap();
+        assert_eq!(placed.scale_x, 1.);
+        assert!(placed.x + shaped.lo >= pages[0].left - 0.01);
+        assert!((placed.x + shaped.hi - pages[0].left - config.column()).abs() < 0.01);
+        if i + 1 == lines.len() {
+            assert!((shaped.width() - source.width()).abs() < 0.01);
+        } else if shaped.width() > source.width() + 0.01 {
+            expanded += 1;
+        }
+        assert_eq!(shaped.glyphs.len(), source.glyphs.len());
+        let mut cluster_offsets = std::collections::BTreeMap::new();
+        for (a, b) in shaped.glyphs.iter().zip(&source.glyphs) {
+            assert_eq!((a.gid, a.cluster, a.y), (b.gid, b.cluster, b.y));
+            let shift = a.x - b.x;
+            let expected = cluster_offsets.entry(a.cluster).or_insert(shift);
+            assert!((shift - *expected).abs() < 0.001);
+        }
+    }
+    assert!(expanded > 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_transliteration_reclaims_width_without_fallback_or_warning() {
     let mut verse = chapter().verses[18].clone();
     verse.hebrew = "א".into();
     verse.h_words.clear();
@@ -109,7 +179,7 @@ fn missing_transliteration_reserves_blank_space_without_fallback_or_warning() {
                 "missing-sans"
             },
         );
-        let hebrew_font = if serif { 4 } else { 0 };
+        let hebrew_font = DEFAULT_HEBREW_FONT;
         let english_font = if serif { 5 } else { 1 };
         let body: Vec<_> = pages
             .iter()
@@ -133,12 +203,15 @@ fn missing_transliteration_reserves_blank_space_without_fallback_or_warning() {
         assert_eq!(english, verse.english.clone().unwrap());
         for page in &pages {
             let config = snapshot.settings.layout(page.number);
+            let mut visible = config;
+            visible.columns = [true, false, true];
+            assert!(visible.column() > config.column());
             for placed in page.text.iter().filter(|placed| placed.shape.size >= 17.9) {
                 if placed.shape.font == hebrew_font {
-                    assert!((placed.x + placed.shape.hi - page.left - config.column()).abs() < 0.01);
+                    assert!((placed.x + placed.shape.hi - page.left - visible.column()).abs() < 0.01);
                     assert!(placed.x + placed.shape.lo >= page.left - 0.01);
                 } else {
-                    assert!(placed.x + placed.shape.lo >= page.left + config.left(2) - 0.01);
+                    assert!(placed.x + placed.shape.lo >= page.left + visible.left(2) - 0.01);
                 }
             }
         }
@@ -200,7 +273,7 @@ fn paired_verse_uses_right_edge_and_balances_english_at_matching_endpoints() {
             settings,
             if serif { "paired-serif" } else { "paired-sans" },
         );
-        let hebrew_font = if serif { 4 } else { 0 };
+        let hebrew_font = DEFAULT_HEBREW_FONT;
         let latin_font = if serif { 3 } else { 2 };
         let english_font = if serif { 5 } else { 1 };
         let page = &pages[0];
@@ -286,7 +359,7 @@ fn narrow_paired_missing_and_both_bindings_keep_every_attested_source() {
             let (root, snapshot, pages) =
                 print(verses, settings, &format!("narrow-{right_bound}-{serif}"));
             assert!(pages.len() >= 2);
-            let hebrew_font = if serif { 4 } else { 0 };
+            let hebrew_font = DEFAULT_HEBREW_FONT;
             let latin_font = if serif { 3 } else { 2 };
             let english_font = if serif { 5 } else { 1 };
             let mut actual_english = String::new();
@@ -348,7 +421,7 @@ fn real_proverbs_17_retains_honest_maqaf_pairs_both_fonts() {
             },
             &format!("verse17-{serif}"),
         );
-        let hebrew_font = if serif { 4 } else { 0 };
+        let hebrew_font = DEFAULT_HEBREW_FONT;
         let latin_font = if serif { 3 } else { 2 };
         let hebrew = pages
             .iter()

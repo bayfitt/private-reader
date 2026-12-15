@@ -1,0 +1,10 @@
+--- a/build.rs
++++ b/build.rs
+@@ -247,6 +247,7 @@
+     "freebsd",
+     "fuchsia",
+     "haiku",
++    "hermit",
+     "hurd",
+     "illumos",
+     "netbsd",

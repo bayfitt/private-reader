@@ -1,0 +1,268 @@
+diff --git a/kernel/core/src/fs/file/file_handle.rs b/kernel/core/src/fs/file/file_handle.rs
+index ac1149a..63ac2d2 100644
+--- a/kernel/core/src/fs/file/file_handle.rs
++++ b/kernel/core/src/fs/file/file_handle.rs
+@@ -64,6 +64,20 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
+         Err(errno!(EINVAL, "write is not supported for this file type"))
+     }
+ 
++    /// Apply an optional per-write append override without changing the shared
++    /// file description. Only inode handles interpret the append flag.
++    fn write_with_flags(
++        &self,
++        offset: Option<usize>,
++        reader: &mut VmReader,
++        append: Option<bool>,
++    ) -> Result<usize> {
++        match offset {
++            Some(pos) => self.write_at(pos, reader),
++            None => self.write(reader),
++        }
++    }
++
+     /// Read at the given file offset.
+     ///
+     /// The file must be seekable to support `read_at`.
+diff --git a/kernel/core/src/fs/file/inode_handle.rs b/kernel/core/src/fs/file/inode_handle.rs
+index ed69a9a..d9c37ff 100644
+--- a/kernel/core/src/fs/file/inode_handle.rs
++++ b/kernel/core/src/fs/file/inode_handle.rs
+@@ -386,6 +386,20 @@ impl FileLike for InodeHandle {
+     }
+ 
+     fn write(&self, reader: &mut VmReader) -> Result<usize> {
++        self.write_with_flags(None, reader, None)
++    }
++
++    fn write_with_flags(
++        &self,
++        offset: Option<usize>,
++        reader: &mut VmReader,
++        append: Option<bool>,
++    ) -> Result<usize> {
++        let (file_ops, is_offset_aware) = if offset.is_some() {
++            (self.file_ops_for_positional_io()?, true)
++        } else {
++            self.file_ops_and_is_offset_aware()
++        };
+         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
+             return Err(errno!(EBADF, "the file is not opened writable"));
+         }
+@@ -393,39 +407,51 @@ impl FileLike for InodeHandle {
+             clear_file_priv(self.path().dentry())?;
+         }
+ 
+-        let (file_ops, is_offset_aware) = self.file_ops_and_is_offset_aware();
+-        let status_flags = self.status_flags();
++        let mut status_flags = self.status_flags();
++        if let Some(append) = append {
++            status_flags.set(StatusFlags::O_APPEND, append);
++        }
+ 
+         if !is_offset_aware {
+             return file_ops.write_at(0, reader, status_flags);
+         }
+ 
+-        let mut offset = self.offset.lock();
++        match offset {
++            Some(mut offset) => {
++                // Per-open file operations receive `O_APPEND` themselves and
++                // select append semantics there. Inode operations need the
++                // offset adjusted here.
++                if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
++                    offset = self.path().size();
++                }
+ 
+-        if offset
+-            .checked_add(reader.remain())
+-            .is_none_or(|end| end > isize::MAX as usize)
+-        {
+-            return Err(errno!(
+-                EINVAL,
+-                "the write range exceeds the signed file offset limit"
+-            ));
+-        }
++                file_ops.write_at(offset, reader, status_flags)
++            }
++            None => {
++                let mut file_offset = self.offset.lock();
++                if file_offset
++                    .checked_add(reader.remain())
++                    .is_none_or(|end| end > isize::MAX as usize)
++                {
++                    return Err(errno!(
++                        EINVAL,
++                        "the write range exceeds the signed file offset limit"
++                    ));
++                }
+ 
+-        let mut write_offset = *offset;
+-        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
+-        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
+-            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
+-            // is writing to the file concurrently.
+-            write_offset = self.path().size();
+-        }
++                let mut write_offset = *file_offset;
++                if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
++                    write_offset = self.path().size();
++                }
+ 
+-        let len = file_ops.write_at(write_offset, reader, status_flags)?;
+-        if len > 0 {
+-            *offset = write_offset + len;
+-        }
++                let len = file_ops.write_at(write_offset, reader, status_flags)?;
++                if len > 0 {
++                    *file_offset = write_offset + len;
++                }
+ 
+-        Ok(len)
++                Ok(len)
++            }
++        }
+     }
+ 
+     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+@@ -439,26 +465,8 @@ impl FileLike for InodeHandle {
+         self.read_at_impl(file_ops, offset, writer, status_flags)
+     }
+ 
+-    fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {
+-        let file_ops = self.file_ops_for_positional_io()?;
+-        if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
+-            return Err(errno!(EBADF, "the file is not opened writable"));
+-        }
+-        if reader.remain() > 0 {
+-            clear_file_priv(self.path().dentry())?;
+-        }
+-
+-        let status_flags = self.status_flags();
+-
+-        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
+-        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
+-            // If the file has the `O_APPEND` flag, the offset is ignored.
+-            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
+-            // is writing to the file concurrently.
+-            offset = self.path().size();
+-        }
+-
+-        file_ops.write_at(offset, reader, status_flags)
++    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
++        self.write_with_flags(Some(offset), reader, None)
+     }
+ 
+     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+diff --git a/kernel/core/src/syscall/preadv.rs b/kernel/core/src/syscall/preadv.rs
+index 86090a3..c5057c6 100644
+--- a/kernel/core/src/syscall/preadv.rs
++++ b/kernel/core/src/syscall/preadv.rs
+@@ -56,7 +56,7 @@ pub(super) fn sys_preadv2(
+     let offset = offset_low.cast_signed();
+     let flags = match RWFFlag::from_bits(flags) {
+         Some(flags) => flags,
+-        None => return Err(errno!(EOPNOTSUPP, "unsupported flags")),
++        None => return Err(errno!(EINVAL, "unsupported flags")),
+     };
+     let res = if offset == -1 {
+         do_sys_readv(raw_fd, io_vec_ptr, io_vec_count, ctx)?
+@@ -187,5 +187,7 @@ bitflags! {
+         const RWF_HIPRI  = 0x00000002;
+         const RWF_SYNC   = 0x00000004;
+         const RWF_NOWAIT = 0x00000008;
++        const RWF_APPEND = 0x00000010;
++        const RWF_NOAPPEND = 0x00000020;
+     }
+ }
+diff --git a/kernel/core/src/syscall/pwritev.rs b/kernel/core/src/syscall/pwritev.rs
+index b5c27ae..4bdf83f 100644
+--- a/kernel/core/src/syscall/pwritev.rs
++++ b/kernel/core/src/syscall/pwritev.rs
+@@ -14,7 +14,7 @@ pub(super) fn sys_writev(
+     io_vec_count: usize,
+     ctx: &Context,
+ ) -> Result<SyscallReturn> {
+-    let res = do_sys_writev(raw_fd, io_vec_ptr, io_vec_count, ctx)?;
++    let res = do_sys_writev(raw_fd, io_vec_ptr, io_vec_count, RWFFlag::empty(), ctx)?;
+     Ok(SyscallReturn::Return(res as _))
+ }
+ 
+@@ -56,10 +56,13 @@ pub(super) fn sys_pwritev2(
+     let offset = offset_low.cast_signed();
+     let flags = match RWFFlag::from_bits(flags) {
+         Some(flags) => flags,
+-        None => return Err(errno!(EOPNOTSUPP, "unsupported flags")),
++        None => return Err(errno!(EINVAL, "unsupported flags")),
+     };
++    if flags.contains(RWFFlag::RWF_APPEND | RWFFlag::RWF_NOAPPEND) {
++        return Err(errno!(EINVAL, "conflicting append flags"));
++    }
+     let res = if offset == -1 {
+-        do_sys_writev(raw_fd, io_vec_ptr, io_vec_count, ctx)?
++        do_sys_writev(raw_fd, io_vec_ptr, io_vec_count, flags, ctx)?
+     } else {
+         do_sys_pwritev(raw_fd, io_vec_ptr, io_vec_count, offset, flags, ctx)?
+     };
+@@ -71,10 +74,10 @@ fn do_sys_pwritev(
+     io_vec_ptr: Vaddr,
+     io_vec_count: usize,
+     offset: i64,
+-    _flags: RWFFlag,
++    flags: RWFFlag,
+     ctx: &Context,
+ ) -> Result<usize> {
+-    // TODO: Implement flags support
++    // Only the per-operation append flags are implemented here.
+     debug!(
+         "raw_fd = {}, io_vec_ptr = 0x{:x}, io_vec_counter = 0x{:x}, offset = 0x{:x}",
+         raw_fd, io_vec_ptr, io_vec_count, offset
+@@ -95,7 +98,7 @@ fn do_sys_pwritev(
+     if reader_array.readers_mut().is_empty() {
+         let empty = [0u8; 0];
+         let mut reader = VmReader::from(empty.as_slice()).to_fallible();
+-        file.write_at(offset as usize, &mut reader)?;
++        file.write_with_flags(Some(offset as usize), &mut reader, flags.append())?;
+         return Ok(0);
+     }
+ 
+@@ -111,7 +114,7 @@ fn do_sys_pwritev(
+         // but the current implementation does not ensure atomicity.
+         // A suitable fix would be to add a `writev` method for the `FileLike` trait,
+         // allowing each subsystem to implement atomicity.
+-        match file.write_at(cur_offset, reader) {
++        match file.write_with_flags(Some(cur_offset), reader, flags.append()) {
+             Ok(write_len) => {
+                 total_len += write_len;
+                 cur_offset += write_len;
+@@ -135,6 +138,7 @@ fn do_sys_writev(
+     raw_fd: RawFileDesc,
+     io_vec_ptr: Vaddr,
+     io_vec_count: usize,
++    flags: RWFFlag,
+     ctx: &Context,
+ ) -> Result<usize> {
+     debug!(
+@@ -158,7 +162,7 @@ fn do_sys_writev(
+         // but the current implementation does not ensure atomicity.
+         // A suitable fix would be to add a `writev` method for the `FileLike` trait,
+         // allowing each subsystem to implement atomicity.
+-        match file.write(reader) {
++        match file.write_with_flags(None, reader, flags.append()) {
+             Ok(write_len) => total_len += write_len,
+             Err(_) if total_len > 0 => break,
+             Err(err) => return Err(err),
+@@ -182,5 +186,14 @@ bitflags! {
+         const RWF_HIPRI  = 0x00000002;
+         const RWF_SYNC   = 0x00000004;
+         const RWF_NOWAIT = 0x00000008;
++        const RWF_APPEND = 0x00000010;
++        const RWF_NOAPPEND = 0x00000020;
++    }
++}
++
++impl RWFFlag {
++    fn append(self) -> Option<bool> {
++        self.intersects(Self::RWF_APPEND | Self::RWF_NOAPPEND)
++            .then_some(self.contains(Self::RWF_APPEND))
+     }
+ }

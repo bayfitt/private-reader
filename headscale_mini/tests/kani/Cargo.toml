@@ -1,0 +1,19 @@
+[package]
+name = "headscale-kani"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dependencies]
+anyhow = "1"
+chacha20poly1305 = "0.10"
+control-proto = { path = "../../control-proto" }
+getrandom = "0.4"
+sha2 = "0.10"
+x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
+zeroize = "1"

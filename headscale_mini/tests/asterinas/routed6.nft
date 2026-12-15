@@ -1,0 +1,37 @@
+# Loaded only inside live-net.sh's disposable network namespace.
+# Routed IPv6: keep both original addresses and UDP ports. Track each end's
+# outbound permission independently. Only the first direction loses a packet.
+table ip6 reader6 {
+    set phone_ports {
+        type inet_service
+        flags dynamic,timeout
+        timeout 30s
+        size 4096
+    }
+    set hub_ports {
+        type inet_service
+        flags dynamic,timeout
+        timeout 30s
+        size 4096
+    }
+    counter hub_ok {}
+    counter phone_ok {}
+    counter hub_first_drop {}
+    counter phone_first_drop {}
+
+    chain hub_out {
+        update @hub_ports { udp dport timeout 30s }
+        udp dport @phone_ports counter name hub_ok accept
+        counter name hub_first_drop drop
+    }
+    chain phone_out {
+        update @phone_ports { udp sport timeout 30s }
+        udp sport @hub_ports counter name phone_ok accept
+        counter name phone_first_drop drop
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "lo" ip6 saddr 2001:db8:421::1 ip6 daddr 2001:db8:421::7 udp sport 51820 jump hub_out
+        iifname "lo" ip6 saddr 2001:db8:421::7 ip6 daddr 2001:db8:421::1 udp dport 51820 jump phone_out
+    }
+}

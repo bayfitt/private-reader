@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "reader-snapshot-exporter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+reader-snapshot = { path = "..", features = ["builder"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+url = "2"

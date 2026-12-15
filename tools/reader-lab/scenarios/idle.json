@@ -1,0 +1,7 @@
+{
+  "name": "idle",
+  "resume": true,
+  "steps": [
+    {"action": "wait", "ms": 10000}
+  ]
+}
