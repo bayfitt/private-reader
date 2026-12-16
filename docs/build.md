@@ -22,6 +22,8 @@ The signing directory contains your own `release.p12` and `release.password` fil
 
 The build links the native libraries with 16 KiB maximum page alignment and uses Android’s command-line tools for dexing, alignment, signing and verification. It checks that the APK has no bootstrap, rejects known legacy transport markers and writes a checksum and verification logs to the output directory. It refuses to overwrite an existing signed file.
 
+Before publishing an update, compare its package ID and signing certificate with the previous APK. Use a higher version code than the public release and any test APK that readers already installed. Verify an in-place upgrade with existing app data before moving the GitHub latest release link.
+
 ### Run host checks from the repository root
 
 ```sh

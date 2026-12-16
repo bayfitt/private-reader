@@ -22,11 +22,12 @@ final class ConnectionDiagnosticsFormatter {
     private static final Pattern ENROLLMENT_STATUS_EVENT = Pattern.compile(
             "Enrollment status · (enrolled|not enrolled|pending|expired|rejected|unknown)");
     private static final Pattern CONNECTION_STAGE_STARTED_EVENT = Pattern.compile(
-            "Connection stage · (?:cached UDP handshake started|Tor registration started|"
+            "Connection stage · (?:cached UDP handshake started|Tor registration started|Tor route refresh started|"
                     + "direct UDP handshake started|Tor relay authorization started)");
     private static final Pattern CONNECTION_STAGE_TIMED_EVENT = Pattern.compile(
             "Connection stage · (cached UDP handshake completed|cached UDP handshake unavailable|"
-                    + "Tor registration completed|Tor registration failed|"
+                    + "Tor registration completed|Tor registration failed|Tor route refresh completed|"
+                    + "Tor route refresh unavailable|Tor route refresh failed|"
                     + "direct UDP handshake completed|direct UDP handshake timed out|"
                     + "direct UDP handshake unavailable|Tor relay connected|Tor relay timed out|"
                     + "Tor relay authorization rejected|Tor relay unavailable|HTTP request failed) · "
@@ -50,11 +51,16 @@ final class ConnectionDiagnosticsFormatter {
 
     private static final String[] SAFE_NATIVE_TRACE_DETAILS = {
             "Network changed. Reconnect on next request",
+            "Tor wake · Enrollment", "Tor wake · LeaseMissing", "Tor wake · LeaseInvalid",
+            "Tor wake · LeaseExpired", "Tor wake · LegacyRouteRefresh",
+            "Tor wake · DirectTimeout", "Tor wake · DirectUnavailable",
+            "Tor wake · RelayAfterTimeout", "Tor wake · RelayAfterFailure", "Tor wake · ForcedForSmoke",
             "Cached UDP route unavailable · refreshing through Tor",
             "Direct UDP handshake timed out · switching to encrypted Tor WireGuard relay",
             "Direct UDP unavailable · switching to encrypted Tor WireGuard relay",
             "Smoke mode · public UDP skipped · opening encrypted Tor WireGuard relay",
-            "Starting Tor · restricted onion registration",
+            "Tor route refresh · device already enrolled", "Starting Tor · restricted onion registration",
+            "Starting Tor · signed authorization",
             "Cached lease · connecting WireGuard with Tor asleep",
             "Tor stopped · X-Wing lease verified · connecting WireGuard",
             "Cached WireGuard handshake complete",
@@ -77,7 +83,7 @@ final class ConnectionDiagnosticsFormatter {
             "Reader registration or direct connection failed",
             "Enrollment token removed from app state",
             "Tor WireGuard relay · same signed hub membership · Tor active",
-            "Direct read interrupted · retrying the signed lease",
+            "Direct WireGuard recovered on the same socket", "Direct read interrupted · retrying the signed lease",
             "WireGuard connected · library request failed"
     };
 
@@ -423,7 +429,8 @@ final class ConnectionDiagnosticsFormatter {
                         "Set a signed Tor address in Settings", "Connecting to private server",
                         "Requesting library data", "Requesting server PDF",
                         "Server unavailable", "Connected",
-                        "Starting Tor · restricted onion registration",
+                        "Tor route refresh · device already enrolled", "Starting Tor · restricted onion registration",
+            "Starting Tor · signed authorization",
                         "Cached lease · connecting WireGuard with Tor asleep",
                         "Direct UDP handshake timed out · switching to encrypted Tor WireGuard relay",
                         "Direct UDP unavailable · switching to encrypted Tor WireGuard relay",

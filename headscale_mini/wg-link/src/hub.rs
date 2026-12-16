@@ -13,12 +13,47 @@ const MAX_IPV4_PACKET: usize = 65_535;
 const MAX_WIREGUARD_OVERHEAD: usize = 32;
 const MIN_WIREGUARD_BUFFER: usize = 148;
 const HANDSHAKE_RATE_LIMIT: u64 = 10;
+// Match the receiver-index slot ring in the pinned BoringTun 0.7.1.
+const SESSION_SLOTS: usize = 8;
 
 struct PeerState {
     tunnel: Tunn,
     endpoint: Option<SocketAddr>,
     index: u32,
     assigned_ip: [u8; 4],
+    receivers: [Receiver; SESSION_SLOTS],
+    newest_epoch: u64,
+    route_epoch: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Receiver {
+    index: u32,
+    epoch: u64,
+}
+
+impl PeerState {
+    fn record_receiver(&mut self, index: u32) {
+        self.newest_epoch = self.newest_epoch.saturating_add(1);
+        self.receivers[index as usize % SESSION_SLOTS] = Receiver {
+            index,
+            epoch: self.newest_epoch,
+        };
+    }
+
+    fn receiver_epoch(&self, index: u32) -> Option<u64> {
+        let receiver = self.receivers[index as usize % SESSION_SLOTS];
+        (receiver.epoch != 0 && receiver.index == index).then_some(receiver.epoch)
+    }
+
+    fn confirm_endpoint(&mut self, index: u32, from: SocketAddr) {
+        if let Some(epoch) = self.receiver_epoch(index)
+            && epoch >= self.route_epoch
+        {
+            self.endpoint = Some(from);
+            self.route_epoch = epoch;
+        }
+    }
 }
 
 /// Userspace WireGuard responder for the single 100.64.0.1 hub.
@@ -107,7 +142,11 @@ impl Hub {
                 Err(TunnResult::Err(_)) => return Err(Error::WireGuard),
                 Err(_) => return Err(Error::WireGuard),
             };
-        let is_data = matches!(parsed, Packet::PacketData(_));
+        let (data_receiver, response_receiver) = match &parsed {
+            Packet::PacketData(packet) => (Some(packet.receiver_idx), None),
+            Packet::HandshakeResponse(packet) => (None, Some(packet.receiver_idx)),
+            _ => (None, None),
+        };
         let (node_key, is_init, created) = match parsed {
             Packet::HandshakeInit(init) => {
                 let private = StaticSecret::from(self.secret);
@@ -138,27 +177,46 @@ impl Hub {
             ),
         };
 
-        // Pass only the exact datagram approved by verify_packet above.
+        let peer = self.peers.get_mut(&node_key).ok_or(Error::PeerNotActive)?;
+        // The old Tor socket may deliver queued ACKs after UDP is confirmed.
+        // Discard packets claiming an older receiver index on a different
+        // path before they can affect the tunnel's current session.
+        if peer.endpoint != Some(from)
+            && data_receiver
+                .and_then(|index| peer.receiver_epoch(index))
+                .is_some_and(|epoch| epoch < peer.route_epoch)
+        {
+            return Ok(Action::Done);
+        }
+
         let mut output = vec![0u8; datagram.len().max(MIN_WIREGUARD_BUFFER)];
-        let result = self
-            .peers
-            .get_mut(&node_key)
-            .ok_or(Error::PeerNotActive)?
+        let result = peer
             .tunnel
             .decapsulate(Some(from.ip()), datagram, &mut output);
         match result {
             TunnResult::WriteToNetwork(packet) => {
-                // Cookie challenges do not authenticate an endpoint.
-                if matches!(
-                    Tunn::parse_incoming_packet(packet),
-                    Ok(Packet::HandshakeResponse(_) | Packet::PacketData(_))
-                ) {
-                    self.peers
-                        .get_mut(&node_key)
-                        .ok_or(Error::PeerNotActive)?
-                        .endpoint = Some(from);
-                } else if created {
-                    self.remove_peer(node_key);
+                match Tunn::parse_incoming_packet(packet) {
+                    Ok(Packet::HandshakeResponse(_)) => {
+                        // The response's sender index identifies our new receive key.
+                        let index = u32::from_le_bytes(
+                            packet[4..8].try_into().map_err(|_| Error::WireGuard)?,
+                        );
+                        peer.record_receiver(index);
+                        // A UDP candidate replaces an existing route after
+                        // it sends authenticated data confirming this key.
+                        if peer.endpoint.is_none() {
+                            peer.endpoint = Some(from);
+                        }
+                    }
+                    Ok(Packet::PacketData(_)) => {
+                        if let Some(index) = response_receiver {
+                            // The hub initiated this exchange and verified the reply.
+                            peer.record_receiver(index);
+                            peer.confirm_endpoint(index, from);
+                        }
+                    }
+                    _ if created => self.remove_peer(node_key),
+                    _ => {}
                 }
                 Ok(Action::SendToNetwork(Datagram {
                     endpoint: from,
@@ -168,21 +226,15 @@ impl Hub {
             TunnResult::WriteToTunnelV4(packet, source) => {
                 let (actual_source, destination) = ipv4_addresses(packet)?;
                 if actual_source != source.octets()
-                    || actual_source
-                        != self
-                            .peers
-                            .get(&node_key)
-                            .ok_or(Error::PeerNotActive)?
-                            .assigned_ip
+                    || actual_source != peer.assigned_ip
                     || destination != HUB_IP
                     || !allows_hub_traffic(peers, &node_key, actual_source, destination)
                 {
                     return Err(Error::PeerNotActive);
                 }
-                self.peers
-                    .get_mut(&node_key)
-                    .ok_or(Error::PeerNotActive)?
-                    .endpoint = Some(from);
+                if let Some(index) = data_receiver {
+                    peer.confirm_endpoint(index, from);
+                }
                 Ok(Action::DeliverIpv4(packet.to_vec()))
             }
             TunnResult::WriteToTunnelV6(_, _) => Err(Error::Ipv6Unsupported),
@@ -191,11 +243,8 @@ impl Hub {
                     self.remove_peer(node_key);
                     return Err(Error::WireGuard);
                 }
-                if is_data {
-                    self.peers
-                        .get_mut(&node_key)
-                        .ok_or(Error::PeerNotActive)?
-                        .endpoint = Some(from);
+                if let Some(index) = data_receiver {
+                    peer.confirm_endpoint(index, from);
                 }
                 Ok(Action::Done)
             }
@@ -395,6 +444,9 @@ impl Hub {
                 endpoint: None,
                 index,
                 assigned_ip: peer.ip,
+                receivers: [Receiver::default(); SESSION_SLOTS],
+                newest_epoch: 0,
+                route_epoch: 0,
             },
         );
         Ok(())
@@ -540,6 +592,90 @@ mod tests {
         assert_eq!(
             hub.receive_datagram(peer_endpoint, &keepalive.bytes, peers),
             Ok(Action::Done)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_udp_probe_does_not_redirect_a_live_tunnel() {
+        let (mut relay_client, mut hub, peers, remote) = setup();
+        let (mut udp_client, _, _) = setup_at(remote);
+        let relay = SocketAddr::from(([192, 0, 2, 1], 49199));
+        let probe = SocketAddr::from(([198, 51, 100, 1], 52222));
+        complete_handshake_from(&mut relay_client, &mut hub, &peers, remote, relay);
+
+        let next = udp_client.begin_handshake().unwrap();
+        let Action::SendToNetwork(reply) =
+            hub.receive_datagram(probe, &next.bytes, &peers).unwrap()
+        else {
+            panic!("no response to probe")
+        };
+        assert_eq!(reply.endpoint, probe);
+
+        // The UDP initiator has not sent its confirmation. An existing relay
+        // reply must still go to the relay peer using its established keys.
+        let passage = ipv4(HUB_IP, peers[0].ip, b"chapter over relay");
+        let relayed = hub.send_ipv4(&passage, &peers).unwrap();
+        assert_eq!(relayed.endpoint, relay);
+        assert_eq!(
+            relay_client.receive_datagram(remote, &relayed.bytes, &peers),
+            Ok(Action::DeliverIpv4(passage.clone()))
+        );
+
+        let Action::SendToNetwork(confirmation) = udp_client
+            .receive_datagram(remote, &reply.bytes, &peers)
+            .unwrap()
+        else {
+            panic!("no confirmation")
+        };
+        assert!(matches!(
+            hub.receive_datagram(probe, &confirmation.bytes, &peers),
+            Ok(Action::Done)
+        ));
+        let direct = hub.send_ipv4(&passage, &peers).unwrap();
+        assert_eq!(direct.endpoint, probe);
+        assert_eq!(
+            udp_client.receive_datagram(remote, &direct.bytes, &peers),
+            Ok(Action::DeliverIpv4(passage))
+        );
+    }
+
+    #[test]
+    fn delayed_relay_data_cannot_reclaim_a_confirmed_direct_route() {
+        let (mut relay_client, mut hub, peers, remote) = setup();
+        let (mut udp_client, _, _) = setup_at(remote);
+        let relay = SocketAddr::from(([192, 0, 2, 1], 49199));
+        let direct = SocketAddr::new("2001:db8::10".parse().unwrap(), 41000);
+        complete_handshake_from(&mut relay_client, &mut hub, &peers, remote, relay);
+        let request = ipv4(peers[0].ip, HUB_IP, b"buffered on the relay");
+        let delayed_packet = relay_client.send_ipv4(&request, &peers).unwrap();
+        let mut buffer = [0; MIN_WIREGUARD_BUFFER];
+        let TunnResult::WriteToNetwork(delayed_keepalive) =
+            relay_client.tunnel.encapsulate(&[], &mut buffer)
+        else {
+            panic!("missing keepalive");
+        };
+
+        complete_handshake_from(&mut udp_client, &mut hub, &peers, remote, direct);
+        hub.receive_datagram(relay, &delayed_packet.bytes, &peers)
+            .unwrap();
+        hub.receive_datagram(relay, delayed_keepalive, &peers)
+            .unwrap();
+
+        let passage = ipv4(HUB_IP, peers[0].ip, b"chapter after the route switch");
+        let reply = hub.send_ipv4(&passage, &peers).unwrap();
+        assert_eq!(reply.endpoint, direct);
+        assert_eq!(
+            udp_client.receive_datagram(remote, &reply.bytes, &peers),
+            Ok(Action::DeliverIpv4(passage.clone()))
+        );
+
+        // A fresh authenticated relay handshake can still take over when UDP fails.
+        complete_handshake_from(&mut relay_client, &mut hub, &peers, remote, relay);
+        let reply = hub.send_ipv4(&passage, &peers).unwrap();
+        assert_eq!(reply.endpoint, relay);
+        assert_eq!(
+            relay_client.receive_datagram(remote, &reply.bytes, &peers),
+            Ok(Action::DeliverIpv4(passage))
         );
     }
 

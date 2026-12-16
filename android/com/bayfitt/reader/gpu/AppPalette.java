@@ -40,6 +40,7 @@ final class AppPalette {
     final int background, panel, ink, quiet, track, marker, chapterMarker;
     private final int controlInk, sliderTrack;
     private final WeakHashMap<View,Boolean> styled = new WeakHashMap<>();
+    private static final WeakHashMap<SeekBar,Boolean> gradientTracks = new WeakHashMap<>();
 
     final JSONObject nativeColors;
 
@@ -189,6 +190,26 @@ final class AppPalette {
         return slider;
     }
 
+    static void gradientTrack(SeekBar slider, int[] colors) {
+        if (colors == null || colors.length < 2) return;
+        Context context = slider.getContext();
+        int radius = dp(context, 2);
+        GradientDrawable spectrum = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors);
+        spectrum.setCornerRadius(radius);
+        ColorDrawable transparent = new ColorDrawable(Color.TRANSPARENT);
+        LayerDrawable rail = new LayerDrawable(new Drawable[]{spectrum,
+                new ClipDrawable(transparent, Gravity.LEFT, ClipDrawable.HORIZONTAL)});
+        rail.setId(0, android.R.id.background);
+        rail.setId(1, android.R.id.progress);
+        rail.setLayerHeight(0, dp(context, 5));
+        rail.setLayerHeight(1, dp(context, 5));
+        rail.setLayerGravity(0, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        rail.setLayerGravity(1, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        slider.setProgressDrawable(rail);
+        slider.setSplitTrack(false);
+        gradientTracks.put(slider, Boolean.TRUE);
+    }
+
     void setWindow(Window window) {
         if (window == null) return;
         window.setStatusBarColor(background);
@@ -226,7 +247,13 @@ final class AppPalette {
                 text.setHintTextColor(quiet);
                 text.setLinkTextColor(ink);
                 text.setHighlightColor(track);
-                text.setCompoundDrawableTintList(inkTint);
+                if (!(view instanceof ClipboardActionButton)) text.setCompoundDrawableTintList(inkTint);
+            }
+            if (view instanceof ClipboardActionButton) {
+                int endpoint=light?Color.BLACK:Color.WHITE;
+                ((ClipboardActionButton)view).setIconColors(
+                    minimumContrast(0xff00bde9,panel,endpoint,3.0f),
+                    minimumContrast(0xffffa000,panel,endpoint,3.0f));
             }
             if (view instanceof Button && !(view instanceof CompoundButton)) {
                 view.setBackgroundTintList(ColorStateList.valueOf(panel));
@@ -241,8 +268,10 @@ final class AppPalette {
             }
             if (view instanceof SeekBar) {
                 SeekBar slider = (SeekBar)view;
-                slider.setProgressTintList(ColorStateList.valueOf(controlInk));
-                slider.setProgressBackgroundTintList(ColorStateList.valueOf(sliderTrack));
+                if (!gradientTracks.containsKey(slider)) {
+                    slider.setProgressTintList(ColorStateList.valueOf(controlInk));
+                    slider.setProgressBackgroundTintList(ColorStateList.valueOf(sliderTrack));
+                }
                 if (slider.getThumb() instanceof GradientDrawable) {
                     GradientDrawable thumb = (GradientDrawable)slider.getThumb();
                     thumb.setColor(controlInk);
@@ -263,6 +292,8 @@ final class AppPalette {
                 } else {
                     button.setButtonTintList(ColorStateList.valueOf(controlInk));
                 }
+            } else if (view instanceof SettingsCheckRow) {
+                ((SettingsCheckRow)view).setColors(ink, background);
             } else if (view instanceof CompoundButton) {
                 ((CompoundButton)view).setButtonTintList(inkTint);
             }

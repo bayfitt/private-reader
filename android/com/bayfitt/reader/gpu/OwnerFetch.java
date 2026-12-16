@@ -9,6 +9,7 @@ public final class OwnerFetch {
     public interface Control {
         boolean canceled();
         void opened(HttpURLConnection c);
+        default boolean prefetch() { return false; }
         default void measured(String unit, int done, int total, long bytes) {}
         default void measured(String unit, int done, int total, long bytes, long expected, long network) {
             measured(unit,done,total,bytes);

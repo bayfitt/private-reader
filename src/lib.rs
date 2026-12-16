@@ -496,6 +496,8 @@ impl Fonts {
                     if matches!(font, 3 | 4 | 5) { 5 } else { 1 },
                 ]
                 .into_iter()
+                // Source-script fonts follow the stable stock-font slots.
+                .chain(7..self.0.len())
                 .find(|i| self.0[*i].face.glyph_index(ch).is_some())
                 .ok_or_else(|| format!("No pinned font covers U+{:04X}", ch as u32))?
             };
@@ -522,9 +524,15 @@ impl Fonts {
         };
         for (id, span, at) in spans {
             // Font fallback must retain the direction of an embedded script.
-            let hebrew = span.chars().any(|c| ('\u{05d0}'..='\u{05f2}').contains(&c));
+            let right_script = span.chars().any(|c| {
+                ('\u{0590}'..='\u{05ff}').contains(&c)
+                    || ('\u{0600}'..='\u{08ff}').contains(&c)
+                    || ('\u{fb50}'..='\u{fdff}').contains(&c)
+                    || ('\u{fe70}'..='\u{feff}').contains(&c)
+                    || ('\u{1ee00}'..='\u{1eeff}').contains(&c)
+            });
             let left_script = span.chars().any(|c| c.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&c) || ('\u{0370}'..='\u{052f}').contains(&c) || ('\u{1e00}'..='\u{1eff}').contains(&c));
-            let direction = if hebrew && !left_script {true} else if left_script && !hebrew {false} else {rtl};
+            let direction = if right_script && !left_script {true} else if left_script && !right_script {false} else {rtl};
             let sh = self.shape_single(&span, id, size, direction)?;
             let x = result.advance;
             result.lo = result.lo.min(x + sh.lo);

@@ -51,13 +51,10 @@ final class ConnectionDiagnosticsView extends LinearLayout {
         LayoutParams logLayout = (LayoutParams) log.getLayoutParams();
         logLayout.topMargin = dp(6);
         log.setLayoutParams(logLayout);
-        copyLog = new Button(context);
-        copyLog.setText("Copy app log");
-        copyLog.setAllCaps(false);
+        copyLog = ClipboardActionButton.copy(context,"Copy app log",copyAction);
         copyLog.setMinHeight(dp(48));
         copyLog.setMinimumHeight(dp(48));
         copyLog.setContentDescription("Copy full app debug log");
-        copyLog.setOnClickListener(view -> copyAction.run());
         addView(copyLog, new LayoutParams(-1, -2));
         copyLog.setVisibility(GONE);
         if (compact) heading.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);

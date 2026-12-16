@@ -110,7 +110,8 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
             // still streaming. Don't label its transfer as another handshake.
             status.update(CONNECT, current, ReaderConnectionStatus.COMPLETE);
             status.update(ReaderConnectionStatus.Step.AUTHORIZE, "Approved", ReaderConnectionStatus.COMPLETE);
-        } else if (current.startsWith("Starting Tor") || current.startsWith("Cached lease")
+        } else if (current.startsWith("Starting Tor") || current.startsWith("Tor route refresh")
+                || current.startsWith("Cached lease")
                 || current.startsWith("Cached UDP")
                 || current.startsWith("Direct UDP") || current.startsWith("UDP rendezvous")
                 || current.startsWith("Tor stopped") || current.startsWith("Direct read interrupted")) {
@@ -140,7 +141,8 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
 
     private static native String configureNative(String directory, String bundle,
                                                   boolean explicitChange) throws IOException;
-    private static native byte[] requestNative(String hub, String target) throws IOException;
+    private static native byte[] requestNative(String hub, String target, boolean prefetch)
+            throws IOException;
     private static native byte[] requestNativePost(String hub, byte[] jsonBody) throws IOException;
     private static native String statusNative();
     private static native long bodyProgressNative();
@@ -408,7 +410,7 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         if (!origin.isDefaultSelection() && !selected.origin.cacheKey().equals(origin.cacheKey())) {
             throw new IOException("The signed Tor address changed");
         }
-        ReaderLocalConnection connection = new ReaderLocalConnection(this, selected, url);
+        ReaderLocalConnection connection = new ReaderLocalConnection(this, selected, url, control.prefetch());
         try {
             OwnerFetch.prepare(connection, "GET", accept, control);
             connection.setConnectTimeout((int) TimeUnit.SECONDS.toMillis(SETUP_TIMEOUT_SECONDS));
@@ -420,13 +422,6 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         }
     }
 
-    ReaderLocalConnection update(Settings selected, String path) throws IOException {
-        URL url = new URL(OwnerFetch.ORIGIN + "/__reader_updates/" + path);
-        ReaderLocalConnection connection = new ReaderLocalConnection(this, selected, url);
-        connection.setReadTimeout((int) TimeUnit.SECONDS.toMillis(SETUP_TIMEOUT_SECONDS));
-        return connection;
-    }
-
     byte[] request(Settings selected, String target, ReaderLocalConnection owner) throws IOException {
         awaitSetup();
         if (selected == null || selected.hubId.isEmpty()) {
@@ -435,6 +430,11 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         synchronized (nativeLock) {
             if (owner.canceled()) throw new IOException("Request canceled");
             if (settings != selected) throw new IOException("The signed Tor address changed");
+            if (owner.prefetch) {
+                // Adjacent pages can use a warm UDP tunnel. The native entry
+                // point cannot start a new dial or wake Tor for prefetch.
+                return requestNative(selected.hubId, target, true);
+            }
             // A cached catalog starts a background refresh. Avoid waking Arti
             // when Android has no default network. LAN and unvalidated Wi-Fi
             // can still be usable, so do not require Internet validation.
@@ -448,7 +448,7 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
             requesting = true;
             try {
                 downloading = owner;
-                byte[] response = requestNative(selected.hubId, target);
+                byte[] response = requestNative(selected.hubId, target, false);
                 if (response == null) throw new IOException("Private server returned no response");
                 if (settings != selected) throw new IOException("The signed Tor address changed");
                 refreshNativeStateLocked();
@@ -551,18 +551,9 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         if (observedNetworkState.equals(current)) return;
         observedNetworkState = current;
         diagnostics.observe("Android default network changed");
-        background.execute(() -> {
-            try {
-                loadNative();
-                synchronized (nativeLock) {
-                    networkChangeNative();
-                    refreshNativeStateLocked();
-                    refreshEnrollmentStateLocked();
-                }
-            } catch (IOException | RuntimeException error) {
-                diagnostics.event("Native network-change notification failed");
-            }
-        });
+        // JNI only advances an atomic epoch. Queuing behind a long HTTP
+        // call could invalidate the tunnel just recovered by that call.
+        if (nativeLoaded) networkChangeNative();
     }
 
     synchronized boolean setupPending() {

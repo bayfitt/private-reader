@@ -78,35 +78,29 @@ fn profile_rotation_rejects_wrong_site_downgrade_and_identity_change() -> Result
     let first = profile(hub);
     let signed = first.sign(&seed).unwrap();
     assert!(reader.rotate(&first.sign(&random()?).unwrap()).is_err());
-    assert!(
-        reader
-            .rotate(&profile([11; 32]).sign(&seed).unwrap())
-            .is_err()
-    );
-    assert!(
-        reader
-            .rotate(
-                &Bootstrap {
-                    expires: now()?,
-                    ..first
-                }
-                .sign(&seed)
-                .unwrap()
-            )
-            .is_err()
-    );
-    assert!(
-        reader
-            .rotate(
-                &Bootstrap {
-                    standby: Some(first.primary),
-                    ..first
-                }
-                .sign(&seed)
-                .unwrap()
-            )
-            .is_err()
-    );
+    assert!(reader
+        .rotate(&profile([11; 32]).sign(&seed).unwrap())
+        .is_err());
+    assert!(reader
+        .rotate(
+            &Bootstrap {
+                expires: now()?,
+                ..first
+            }
+            .sign(&seed)
+            .unwrap()
+        )
+        .is_err());
+    assert!(reader
+        .rotate(
+            &Bootstrap {
+                standby: Some(first.primary),
+                ..first
+            }
+            .sign(&seed)
+            .unwrap()
+        )
+        .is_err());
     reader.rotate(&signed)?;
     let node = reader.node_public();
     let descriptor = reader.discovery_descriptor();
@@ -202,7 +196,7 @@ async fn failover_validates_signatures_and_never_caches_a_failed_dial() -> Resul
             Stage::Connected(Route::Standby)
         ]
     );
-    let path = dir.0.join("lease.bin");
+    let path = dir.0.join("session.bin");
     let before = fs::read(&path)?;
     drop(reader);
     let restored = Reader::open(&dir.0, public(&root), hub)?;
@@ -272,6 +266,7 @@ async fn pinned_dial_uses_signed_endpoints_and_never_wakes_onion_for_cached_leas
                 saw_discovery = true;
                 Ok((
                     respond(&request, &[4; 32]),
+                    None,
                     Sockets::default(),
                     Paths::default(),
                 ))
@@ -293,6 +288,10 @@ async fn pinned_dial_uses_signed_endpoints_and_never_wakes_onion_for_cached_leas
     assert!(saw_discovery && saw_endpoints);
     assert!(reader.cached(profile).is_some());
 
+    // 0.7.9 stored only the legacy lease cache. Its signed 24-hour lease
+    // remains readable when no v0.7.10 atomic sidecar bundle exists.
+    fs::remove_file(dir.0.join("session.bin"))?;
+
     drop(reader);
     let restored = Reader::open(&dir.0, public(&root), hub)?;
     let mut stages = Vec::new();
@@ -305,7 +304,7 @@ async fn pinned_dial_uses_signed_endpoints_and_never_wakes_onion_for_cached_leas
                 coordinate: false,
                 force_tor: false,
             },
-            async |_, _, _, _, _| -> Result<(Vec<u8>, Sockets, Paths)> {
+            async |_, _, _, _, _| -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, Paths)> {
                 panic!("valid cached lease unexpectedly woke onion discovery")
             },
             async |lease, key, endpoints, _, _site| -> Result<()> {
@@ -355,6 +354,7 @@ async fn tor_only_smoke_path_skips_udp_but_still_verifies_and_caches_the_lease()
             async |_, _, request, _, _| {
                 Ok((
                     respond(&request, &[4; 32]),
+                    None,
                     Sockets::default(),
                     Paths::default(),
                 ))
@@ -385,7 +385,7 @@ async fn tor_only_smoke_path_skips_udp_but_still_verifies_and_caches_the_lease()
 }
 
 #[tokio::test]
-async fn cached_lease_uses_tor_when_refresh_is_unavailable() -> Result<()> {
+async fn cached_route_loss_uses_tor_without_reregistering() -> Result<()> {
     let dir = TestDir::new()?;
     let root = random()?;
     let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
@@ -407,6 +407,7 @@ async fn cached_lease_uses_tor_when_refresh_is_unavailable() -> Result<()> {
                 assert!(site == profile.primary);
                 Ok((
                     respond(&request, &[4; 32]),
+                    None,
                     Sockets::default(),
                     Paths::default(),
                 ))
@@ -420,11 +421,11 @@ async fn cached_lease_uses_tor_when_refresh_is_unavailable() -> Result<()> {
     drop(reader);
 
     let restored = Reader::open(&dir.0, public(&root), hub)?;
-    let mut refreshes = Vec::new();
+    let mut recoveries = 0;
     let mut fallbacks = 0;
     let mut stages = Vec::new();
     let (route, ()) = restored
-        .connect_pinned(
+        .connect_pinned_with_recovery(
             Pinned {
                 invite: None,
                 discovery,
@@ -432,8 +433,12 @@ async fn cached_lease_uses_tor_when_refresh_is_unavailable() -> Result<()> {
                 coordinate: true,
                 force_tor: false,
             },
-            async |_, site, _, _, _| {
-                refreshes.push(site);
+            async |_, _, _, _, _| -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, Paths)> {
+                panic!("cached route loss must not start registration")
+            },
+            async |_, site, _, _| {
+                assert!(site == profile.primary);
+                recoveries += 1;
                 anyhow::bail!("simulated rendezvous outage")
             },
             async |_, _, _, _, _| -> Result<()> { anyhow::bail!("cached UDP interrupted") },
@@ -449,8 +454,9 @@ async fn cached_lease_uses_tor_when_refresh_is_unavailable() -> Result<()> {
         .await?;
 
     assert_eq!(route, Route::TorFallback);
-    assert!(refreshes == [profile.primary, profile.standby.unwrap()]);
+    assert_eq!(recoveries, 1);
     assert_eq!(fallbacks, 1);
+    assert!(stages.contains(&Stage::Recovering(FallbackReason::DirectUnavailable)));
     assert!(stages.contains(&Stage::TorFallback(FallbackReason::DirectUnavailable)));
     assert!(stages.contains(&Stage::Connected(Route::TorFallback)));
     Ok(())
@@ -477,6 +483,7 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
             async |_, _, request, _, _| {
                 Ok((
                     respond(&request, &[4; 32]),
+                    None,
                     Sockets::default(),
                     Paths::default(),
                 ))
@@ -487,8 +494,9 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
         )
         .await?;
 
+    let mut fallback_calls = 0;
     let result = reader
-        .connect_pinned(
+        .connect_pinned_with_recovery(
             Pinned {
                 invite: None,
                 discovery,
@@ -496,11 +504,17 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
                 coordinate: true,
                 force_tor: false,
             },
-            async |_, site, request, _, _| {
+            async |_, _, _, _, _| -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, Paths)> {
+                panic!("cached route loss must not start registration")
+            },
+            async |reader, site, _, session| {
                 assert!(site == profile.primary);
-                let verified = reader_kem::VerifiedOffer::parse(&request).unwrap();
-                let request = verified.request();
-                let rejection = control_proto::InviteRejected {
+                let mut paths = Paths::default();
+                paths.add("192.0.2.1:3478".parse().unwrap()).unwrap();
+                let (request, _) = session
+                    .recovery_request(&reader.id.sign, paths, now()?)
+                    .map_err(|_| anyhow::anyhow!("recovery request failed"))?;
+                let rejection = control_proto::entitlement::ControlDenied {
                     hub: request.hub,
                     machine: request.machine,
                     node: request.node,
@@ -508,10 +522,11 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
                 }
                 .sign(&[4; 32])
                 .unwrap();
-                Ok((rejection, Sockets::default(), Paths::default()))
+                Ok((rejection, None, Sockets::default(), request))
             },
             async |_, _, _, _, _| -> Result<()> { anyhow::bail!("cached UDP interrupted") },
             async |_, _, _, _| -> Result<()> {
+                fallback_calls += 1;
                 anyhow::bail!("signed rejection must suppress cached Tor fallback")
             },
             |_| {},
@@ -523,6 +538,7 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
         result.unwrap_err().to_string(),
         "broker authorization rejected"
     );
+    assert_eq!(fallback_calls, 0);
     Ok(())
 }
 
@@ -549,6 +565,7 @@ async fn invalid_signed_lease_never_starts_tor_fallback() -> Result<()> {
                 // Neither signed site's response verifies against its pinned lease key.
                 Ok((
                     respond(&request, &[99; 32]),
+                    None,
                     Sockets::default(),
                     Paths::default(),
                 ))
@@ -607,7 +624,7 @@ async fn rejected_invitation_never_starts_tor_fallback() -> Result<()> {
                 }
                 .sign(&signer)
                 .unwrap();
-                Ok((rejection, Sockets::default(), Paths::default()))
+                Ok((rejection, None, Sockets::default(), Paths::default()))
             },
             async |_, _, _, _, _| -> Result<()> {
                 panic!("rejected invite reached the direct handshake")
@@ -621,18 +638,16 @@ async fn rejected_invitation_never_starts_tor_fallback() -> Result<()> {
         .await;
 
     assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("one-time invitation rejected")
-    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("one-time invitation rejected"));
     assert_eq!(fallback_calls, 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn expired_signed_profile_never_starts_tor_fallback() -> Result<()> {
+async fn expired_signed_profile_does_not_block_a_new_signed_lease() -> Result<()> {
     let dir = TestDir::new()?;
     let root = random()?;
     let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
@@ -646,31 +661,35 @@ async fn expired_signed_profile_never_starts_tor_fallback() -> Result<()> {
     let reader = Reader::open(&dir.0, public(&root), hub)?;
     let mut fallback_calls = 0;
 
-    let result = reader
+    let (route, ()) = reader
         .connect_pinned(
             Pinned {
-                invite: None,
+                invite: Some(random()?),
                 discovery: random()?,
                 hints: &[],
                 coordinate: false,
-                force_tor: true,
+                force_tor: false,
             },
-            async |_, _, _, _, _| -> Result<(Vec<u8>, Sockets, Paths)> {
-                panic!("expired profile reached discovery")
+            async |_, site, request, _, _| {
+                assert!(site == expired.primary);
+                Ok((
+                    respond(&request, &[4; 32]),
+                    None,
+                    Sockets::default(),
+                    Paths::default(),
+                ))
             },
-            async |_, _, _, _, _| -> Result<()> {
-                panic!("expired profile reached direct transport")
-            },
+            async |_, _, _, _, _| -> Result<()> { Ok(()) },
             async |_, _, _, _| -> Result<()> {
                 fallback_calls += 1;
-                anyhow::bail!("expired profile reached Tor fallback")
+                anyhow::bail!("signed lease unexpectedly used Tor fallback")
             },
             |_| {},
         )
-        .await;
-    assert!(result.is_err());
-    assert_eq!(result.unwrap_err().to_string(), "bootstrap expired");
+        .await?;
+    assert_eq!(route, Route::Primary);
     assert_eq!(fallback_calls, 0);
+    assert!(reader.cached(expired).is_some());
     Ok(())
 }
 
@@ -687,9 +706,8 @@ fn endpoint_validation_deduplicates_and_rejects_unsafe_addresses() -> Result<()>
 }
 
 #[tokio::test]
-async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_invite() -> Result<()>
-{
-    use control_proto::punch::{Routes, attach};
+async fn coordinated_cache_recovers_the_route_without_reregistering() -> Result<()> {
+    use control_proto::punch::{attach, Routes};
     let dir = TestDir::new()?;
     let root = random()?;
     let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
@@ -702,6 +720,7 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
     let mut paths = Paths::default();
     paths.add(reflected).unwrap();
     let mut exchanges = 0;
+    let mut recovery_attempts = 0;
     let mut dial_count = 0;
     let mut tor_attempts = 0;
     use reader_kem::Offer;
@@ -732,8 +751,46 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
         }
         .sign(&[4; 32])
         .unwrap();
-        Ok((attach(&reply, &proof).unwrap(), Sockets::default(), paths))
+        Ok((
+            attach(&reply, &proof).unwrap(),
+            None,
+            Sockets::default(),
+            paths,
+        ))
     };
+    let mut recovery =
+        async |reader: &Reader, site: Site, _: Key, session: &reader_kem::Session| {
+            assert!(site == cfg.primary);
+            recovery_attempts += 1;
+            let (request, signed_request) = session
+                .recovery_request(&reader.id.sign, paths, now()?)
+                .map_err(|_| anyhow::anyhow!("route recovery request failed"))?;
+            control_proto::entitlement::PathRecoveryRequest::parse(&signed_request).unwrap();
+            let issued = now()?;
+            let grant = control_proto::entitlement::PathGrant {
+                machine: request.machine,
+                node: request.node,
+                hub: request.hub,
+                lease_hash: request.lease_hash,
+                nonce: request.nonce,
+                issued,
+                expires: request.expires,
+                paths,
+            }
+            .sign(&[4; 32])
+            .unwrap();
+            let durable = control_proto::entitlement::DurableLease {
+                machine: request.machine,
+                node: request.node,
+                hub: request.hub,
+                lease_hash: request.lease_hash,
+                nonce: request.nonce,
+                issued,
+            }
+            .sign(&[4; 32])
+            .unwrap();
+            Ok((grant, Some(durable), Sockets::default(), request))
+        };
     let mut route =
         async |_: &reader_kem::Session, _, endpoints: Vec<SocketAddr>, _: Sockets, _| {
             assert_eq!(&endpoints[..2], &[reflected, hint]);
@@ -747,10 +804,10 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
     for (invite, expected) in [
         (Some(random()?), Route::Primary),
         (None, Route::Cached),
-        (None, Route::Primary),
+        (None, Route::Cached),
     ] {
         let (r, ()) = reader
-            .connect_pinned(
+            .connect_pinned_with_recovery(
                 Pinned {
                     invite,
                     discovery: secret,
@@ -759,6 +816,7 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
                     force_tor: false,
                 },
                 &mut broker,
+                &mut recovery,
                 &mut route,
                 async |_, _, _, _| -> Result<()> {
                     tor_attempts += 1;
@@ -769,13 +827,127 @@ async fn coordinated_cache_uses_udp_first_then_refreshes_once_without_reusing_in
             .await?;
         assert_eq!(r, expected);
     }
-    assert_eq!(exchanges, 2);
+    assert_eq!(exchanges, 1);
+    assert_eq!(recovery_attempts, 1);
     assert_eq!(dial_count, 4);
     assert_eq!(tor_attempts, 0);
     assert_eq!(
-        events.iter().filter(|s| **s == Stage::Refreshing).count(),
+        events
+            .iter()
+            .filter(|s| **s == Stage::Recovering(FallbackReason::DirectUnavailable))
+            .count(),
         1
     );
+    drop(reader);
+    let reopened = Reader::open(&dir.0, public(&root), hub)?;
+    assert!(reopened.cached(cfg).is_some_and(|lease| lease.is_durable()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_recovery_uses_the_site_that_signed_the_lease() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let mut reader = Reader::open(&dir.0, public(&root), hub)?;
+    let cfg = profile(hub);
+    let standby = cfg.standby.unwrap();
+    reader.rotate(&cfg.sign(&root).unwrap())?;
+    let discovery = random()?;
+
+    let (route, ()) = reader
+        .connect_pinned(
+            Pinned {
+                invite: Some(random()?),
+                discovery,
+                hints: &[],
+                coordinate: false,
+                force_tor: false,
+            },
+            async |_, site, request, _, _| {
+                let signer = if site == cfg.primary { [99; 32] } else { [6; 32] };
+                Ok((
+                    respond(&request, &signer),
+                    None,
+                    Sockets::default(),
+                    Paths::default(),
+                ))
+            },
+            async |_, _, _, _, site| {
+                assert_eq!(site, standby);
+                Ok(())
+            },
+            async |_, _, _, _| -> Result<()> { panic!("unexpected Tor fallback") },
+            |_| {},
+        )
+        .await?;
+    assert_eq!(route, Route::Standby);
+    drop(reader);
+
+    let restored = Reader::open(&dir.0, public(&root), hub)?;
+    let mut recovery_calls = 0;
+    let mut direct_calls = 0;
+    let (route, ()) = restored
+        .connect_pinned_with_recovery(
+            Pinned {
+                invite: None,
+                discovery,
+                hints: &[],
+                coordinate: true,
+                force_tor: false,
+            },
+            async |_, _, _, _, _| -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, Paths)> {
+                panic!("cached recovery must not re-register")
+            },
+            async |reader, site, _, session| {
+                assert_eq!(site, standby);
+                recovery_calls += 1;
+                let mut paths = Paths::default();
+                paths.add("198.51.100.7:53000".parse().unwrap()).unwrap();
+                let (request, _) = session
+                    .recovery_request(&reader.id.sign, paths, now()?)
+                    .map_err(|_| anyhow::anyhow!("route recovery request failed"))?;
+                let issued = now()?;
+                let grant = control_proto::entitlement::PathGrant {
+                    machine: request.machine,
+                    node: request.node,
+                    hub: request.hub,
+                    lease_hash: request.lease_hash,
+                    nonce: request.nonce,
+                    issued,
+                    expires: request.expires,
+                    paths,
+                }
+                .sign(&[6; 32])
+                .unwrap();
+                let durable = control_proto::entitlement::DurableLease {
+                    machine: request.machine,
+                    node: request.node,
+                    hub: request.hub,
+                    lease_hash: request.lease_hash,
+                    nonce: request.nonce,
+                    issued,
+                }
+                .sign(&[6; 32])
+                .unwrap();
+                Ok((grant, Some(durable), Sockets::default(), request))
+            },
+            async |_, _, _, _, site| {
+                assert_eq!(site, standby);
+                direct_calls += 1;
+                if direct_calls == 1 {
+                    anyhow::bail!("cached UDP interrupted")
+                }
+                Ok(())
+            },
+            async |_, _, _, _| -> Result<()> { panic!("route recovery should succeed") },
+            |_| {},
+        )
+        .await?;
+
+    assert_eq!(route, Route::Cached);
+    assert_eq!(recovery_calls, 1);
+    assert_eq!(direct_calls, 2);
     Ok(())
 }
 
@@ -836,7 +1008,7 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
             let reply = encode_binding_success(tx, observed).unwrap();
             stun.send_to(&reply, probe).await?;
             let mut echoes = 0;
-            while echoes < 2 {
+            while echoes < 5 {
                 let (n, from) = socket.recv_from(&mut buf).await?;
                 assert_eq!(
                     from, probe,
@@ -846,7 +1018,9 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
                     Action::SendToNetwork(response) => response,
                     Action::DeliverIpv4(mut ip) => {
                         ip[12..20].rotate_left(4);
-                        echoes += 1;
+                        if ip.len() == 24 {
+                            echoes += 1;
+                        }
                         hub.send_ipv4(&ip, &peers)?
                     }
                     Action::Done => continue,
@@ -876,7 +1050,7 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
                         let request = offer
                             .with_paths(&request, &reader.id.sign, sent, now()?)
                             .unwrap();
-                        Ok((respond_at(&request, &[4; 32], addr), sockets, sent))
+                        Ok((respond_at(&request, &[4; 32], addr), None, sockets, sent))
                     },
                     &mut dial,
                     async |_, _, _, _| panic!("unexpected relay"),
@@ -898,10 +1072,22 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
                 )
                 .await?;
             assert_eq!(route, Route::Cached);
-            probe(&mut resumed, b"back").await
+            probe(&mut resumed, b"back").await?;
+            resumed.recover_in_place(Duration::from_secs(2)).await?;
+            probe(&mut resumed, b"same").await?;
+            drop(resumed);
+            // Cancelling an unconfirmed probe must leave the next request
+            // able to take the signed port and complete a fresh handshake.
+            let pending = reopened.probe_udp(&[]).await?;
+            drop(pending);
+            let mut promoted = reopened.probe_udp(&[]).await?.activate().await?;
+            probe(&mut promoted, b"prom").await?;
+            probe(&mut promoted, b"oted").await
         };
+        // This fixture polls both ends inside a libtest thread. Keep the
+        // independent async state machines off the shared polling stack.
         timeout(Duration::from_secs(5), async {
-            tokio::try_join!(serve, client)
+            tokio::try_join!(Box::pin(serve), Box::pin(client))
         })
         .await??;
     }

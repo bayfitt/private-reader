@@ -84,9 +84,10 @@ impl Settings {
         if !self.columns.iter().any(|v| *v) {
             return Err("Enable at least one print column".into());
         }
+        // min/max can mask one NaN when orienting the paper.
         for n in [
-            w,
-            h,
+            self.width,
+            self.height,
             self.size,
             self.top,
             self.bottom,
@@ -732,6 +733,7 @@ pub fn pdf(
     fonts: &Fonts,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
+    snapshot.settings.validate()?;
     let pf: Vec<Font> = fonts
         .0
         .iter()
@@ -819,6 +821,132 @@ mod tests {
     fn fonts() -> &'static Fonts {
         static FONTS: OnceLock<Fonts> = OnceLock::new();
         FONTS.get_or_init(|| Fonts::load().unwrap())
+    }
+
+    #[test]
+    fn arabic_source_fallback_shapes_rtl_and_exports_to_pdf() {
+        const ARABIC: &str = "محمد";
+        let f = fonts();
+        let face = &f.0[7].face;
+        assert!(
+            face.glyph_index('م').is_some(),
+            "Noto Naskh fallback covers U+0645"
+        );
+
+        let ltr_request = f.shape(ARABIC, DEFAULT_HEBREW_FONT, 18., false).unwrap();
+        let rtl_request = f.shape(ARABIC, DEFAULT_HEBREW_FONT, 18., true).unwrap();
+        assert!(!ltr_request.glyphs.is_empty());
+        assert!(ltr_request.glyphs.iter().all(|glyph| glyph.font == 7));
+        let signature = |shape: &Shape| {
+            shape
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.font, glyph.gid, glyph.x.to_bits(), glyph.cluster))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            signature(&ltr_request),
+            signature(&rtl_request),
+            "Arabic retains RTL shaping inside a left-to-right source run"
+        );
+
+        let mut joined: Vec<_> = ltr_request.glyphs.iter().map(|glyph| glyph.gid).collect();
+        let mut isolated: Vec<_> = ARABIC
+            .chars()
+            .flat_map(|character| {
+                f.shape(&character.to_string(), DEFAULT_HEBREW_FONT, 18., false)
+                    .unwrap()
+                    .glyphs
+                    .into_iter()
+                    .map(|glyph| glyph.gid)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        joined.sort_unstable();
+        isolated.sort_unstable();
+        assert_ne!(joined, isolated, "Arabic joining substitutions are applied across the word");
+
+        let root = std::env::temp_dir().join(format!(
+            "reader-print-arabic-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings = Settings::default();
+        let page = Page {
+            number: 1,
+            width: 612.,
+            height: 792.,
+            left: 36.,
+            right: 36.,
+            size: 18.,
+            title: "Arabic source test".into(),
+            text: vec![Placed {
+                shape: ltr_request,
+                x: 36.,
+                baseline: 100.,
+                scale_x: 1.,
+                color: [0., 0., 0., 1.],
+            }],
+        };
+        write_page(&root, &page).unwrap();
+        let snapshot = Snapshot {
+            settings,
+            pages: 1,
+            verses: 1,
+            directory: root.clone(),
+            notices: vec![],
+        };
+        let bytes = pdf(&snapshot, &[1], f, &AtomicBool::new(false)).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(bytes.len() > 1024, "PDF contains the shaped Arabic source glyphs");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_reject_invalid_paper_margins_columns_and_overrides() {
+        let invalid = [
+            Settings {
+                size: 49.,
+                ..Default::default()
+            },
+            Settings {
+                width: f32::NAN,
+                ..Default::default()
+            },
+            Settings {
+                top: 700.,
+                bottom: 100.,
+                ..Default::default()
+            },
+            Settings {
+                columns: [false; 3],
+                ..Default::default()
+            },
+            Settings {
+                overrides: BTreeMap::from([(0, 12.)]),
+                ..Default::default()
+            },
+            Settings {
+                overrides: BTreeMap::from([(1, 7.)]),
+                ..Default::default()
+            },
+        ];
+        for settings in invalid {
+            assert!(settings.validate().is_err());
+        }
+        assert!(Settings::default().validate().is_ok());
+        let invalid_snapshot = Snapshot {
+            settings: Settings {
+                size: 49.,
+                ..Default::default()
+            },
+            pages: 1,
+            verses: 1,
+            directory: PathBuf::new(),
+            notices: vec![],
+        };
+        assert!(pdf(&invalid_snapshot, &[1], fonts(), &AtomicBool::new(false)).is_err());
     }
 
     #[test]

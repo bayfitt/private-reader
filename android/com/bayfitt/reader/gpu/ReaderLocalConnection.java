@@ -19,13 +19,20 @@ class ReaderLocalConnection extends HttpURLConnection {
     private final WireReaderAccess access;
     private final WireReaderAccess.Settings selected;
     private final String path;
+    final boolean prefetch;
     private final Map<String, String> requestHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Map<String, String> responseHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private volatile boolean closed;
     private InputStream input;
 
     ReaderLocalConnection(WireReaderAccess access, WireReaderAccess.Settings selected, URL url) {
+        this(access, selected, url, false);
+    }
+
+    ReaderLocalConnection(WireReaderAccess access, WireReaderAccess.Settings selected, URL url,
+                          boolean prefetch) {
         super(url);
+        this.prefetch = prefetch;
         this.access = access;
         this.selected = selected;
         this.path = url.getFile();

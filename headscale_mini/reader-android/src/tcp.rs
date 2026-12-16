@@ -179,10 +179,11 @@ async fn request_inner(
     let _clear_progress = ClearProgress;
     // Renew only between requests, on the existing path. No background task
     // and no HTTP bytes sent before a successful refresh (including print).
-    let start = Instant::now();
     if session.rekey_if_due(connect_timeout).await? {
         crate::transport::record_rekey();
     }
+    // A slow but successful rekey must not spend the new TCP SYN budget.
+    let start = Instant::now();
     let mut seed_bytes = [0u8; 8];
     getrandom::fill(&mut seed_bytes).context("secure randomness unavailable")?;
     let mut device = IpDevice::default();
@@ -266,15 +267,25 @@ async fn request_inner(
         } else {
             None
         } {
-            close_and_flush(
-                session,
-                &mut iface,
-                &mut device,
-                &mut sockets,
-                handle,
-                start,
-            )
-            .await?;
+            // A complete response has already been authenticated. A failed
+            // final ACK or FIN must not discard it and replay the request.
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    close_and_flush(
+                        session,
+                        &mut iface,
+                        &mut device,
+                        &mut sockets,
+                        handle,
+                        start
+                    ),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                session.mark_stale();
+            }
             return Ok(response);
         }
         if closed {

@@ -46,7 +46,14 @@ public final class ConnectionDiagnosticsFormatterTest {
                 + "\n+66ms Connection stage · direct UDP handshake started"
                 + "\n+68ms Connection stage · direct UDP handshake completed · 2 ms"
                 + "\n+73ms Enrollment status · enrolled"
-                + "\n+92ms WireGuard HTTP 200 · 222 bytes · 36 ms");
+                + "\n+92ms WireGuard HTTP 200 · 222 bytes · 36 ms"
+                + "\n+105ms Tor wake · DirectTimeout"
+                + "\n+207ms Tor wake · RelayAfterTimeout"
+                + "\n+315ms Tor wake · host=10.0.0.5");
+        check(diagnostics.contains("Tor wake · DirectTimeout")
+                && diagnostics.contains("Tor wake · RelayAfterTimeout"),
+                "a route refresh and a relay data path have distinct reasons");
+        check(!diagnostics.contains("10.0.0.5"), "Tor wake events reject raw network details");
         check(diagnostics.contains("Private Reader app log"), "app log header included");
         check(diagnostics.contains("App version: 0.6.9 (29)"), "app version included");
         check(diagnostics.contains("Server mode: paired private WireGuard"), "paired mode included");

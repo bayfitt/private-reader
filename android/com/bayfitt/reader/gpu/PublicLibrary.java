@@ -2,8 +2,11 @@ package com.bayfitt.reader.gpu;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.HashMap;
+import java.util.Set;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Public API content is bound to the selected HTTPS origin and its catalog handles. */
@@ -30,8 +33,11 @@ final class PublicLibrary {
         }
     }
 
-    static JSONObject root(ServerOrigin origin,OwnerFetch.Control control)throws Exception{
-        byte[] bytes=OwnerFetch.publicObject(origin,"/api/catalog.json",true,control);
+    private JSONObject root(ServerOrigin origin,OwnerFetch.Control control)throws Exception{
+        byte[] bytes;
+        if(cache==null)bytes=OwnerFetch.publicObject(origin,"/api/catalog.json",true,control);
+        else bytes=cache.get(rootCacheKey(origin),
+            ()->OwnerFetch.publicObject(origin,"/api/catalog.json",true,control),PublicLibrary::checkedRoot);
         return checkedRoot(bytes);
     }
 
@@ -141,6 +147,86 @@ final class PublicLibrary {
         sizes.bindCatalog(result,transfer.expected,bytes);
         return result;
     }
+
+    /** Resolve a bundled title through its verified shard hint. Browsing stays
+     * local, and opening a work never downloads the rest of the catalog. */
+    JSONObject work(ServerOrigin origin,String title,JSONObject hint,OwnerFetch.Control control)throws Exception{
+        JSONObject root=root(origin,control);
+        JSONArray shards=root.getJSONArray("catalog");
+        if(hint==null)throw new IOException("No bundled catalog shard hint is available for this work. Update Reader to refresh its index.");
+        JSONObject handle=hintedHandleOrPosition(shards,hint);
+        if(handle==null)throw new IOException("The selected server's catalog does not match this bundled shard hint. Update Reader or use the matching Reader server; no other shards were searched.");
+        sizes.prepare();
+        Transfer transfer=new Transfer(control,sizes.catalogBytes(new JSONArray().put(handle)));
+        transfer.report("catalog shard",0,1,0);
+        byte[] raw=object(origin,"catalog",handle,transfer,false);
+        JSONObject found=workIn(json(raw,"catalog").getJSONArray("works"),title);
+        if(found==null)throw new IOException("This work is absent from its verified catalog shard. No other shards were searched; update Reader or use the matching Reader server.");
+        transfer.report("book index",1,1,raw.length);
+        return found;
+    }
+
+    JSONArray extraWorks(ServerOrigin origin,JSONArray hints,Set<String> known,
+                         OwnerFetch.Control control)throws Exception{
+        JSONObject root=root(origin,control);
+        JSONArray catalog=root.getJSONArray("catalog"),handles=new JSONArray();
+        HashSet<String> seen=new HashSet<>();
+        for(int i=0;i<hints.length();i++){
+            JSONObject hint=hints.optJSONObject(i);
+            if(hint==null||!hint.optBoolean("extra"))continue;
+            JSONObject handle=hintedHandleOrPosition(catalog,hint);
+            if(handle==null)throw new IOException("The selected server's catalog does not match its bundled extra-shard hint. Update Reader or use the matching Reader server; no other shards were searched.");
+            if(seen.add(handle.getString("sha256")))handles.put(handle);
+        }
+        JSONArray additions=new JSONArray();
+        HashSet<String> knownTitles=new HashSet<>(known);
+        sizes.prepare();
+        Transfer transfer=new Transfer(control,sizes.catalogBytes(handles));
+        transfer.report("server index shards",0,handles.length(),0);
+        long bytes=0;
+        for(int i=0;i<handles.length();i++){
+            if(control.canceled())throw new IOException("Server index request canceled");
+            byte[] raw=object(origin,"catalog",handles.getJSONObject(i),transfer,false);
+            JSONArray rows=json(raw,"catalog").getJSONArray("works");
+            for(int n=0;n<rows.length();n++){
+                JSONObject candidate=rows.getJSONObject(n);
+                String title=candidate.optString("title");
+                if(!title.isEmpty()&&knownTitles.add(title))additions.put(candidate);
+            }
+            bytes+=raw.length;
+            transfer.report("server index shards",i+1,handles.length(),bytes);
+        }
+        return additions;
+    }
+
+    private static JSONObject hintedHandle(JSONArray shards,String sha){
+        if(sha==null||!sha.matches("[0-9a-f]{64}"))return null;
+        for(int i=0;i<shards.length();i++){
+            JSONObject handle=shards.optJSONObject(i);
+            if(handle!=null&&sha.equals(handle.optString("sha256")))return handle;
+        }
+        return null;
+    }
+
+    private static JSONObject hintedHandleOrPosition(JSONArray shards,JSONObject hint){
+        if(hint==null)return null;
+        String sha=hint.optString("sha256");
+        if(!sha.matches("[0-9a-f]{64}"))return null;
+        JSONObject exact=hintedHandle(shards,sha);
+        if(exact!=null)return exact;
+        int index=hint.optInt("_catalog_index",-1),count=hint.optInt("_catalog_count",-1);
+        if(count!=shards.length()||index<0||index>=shards.length())return null;
+        return shards.optJSONObject(index);
+    }
+
+    private static JSONObject workIn(JSONArray rows,String title)throws JSONException{
+        for(int i=0;i<rows.length();i++){
+            JSONObject candidate=rows.getJSONObject(i);
+            if(candidate.optString("title").equals(title))return candidate;
+        }
+        return null;
+    }
+
 
     JSONObject metadata(ServerOrigin origin,JSONObject work,OwnerFetch.Control control)throws Exception{
         sizes.prepare();

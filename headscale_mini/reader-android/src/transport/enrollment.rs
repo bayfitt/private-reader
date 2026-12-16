@@ -179,7 +179,6 @@ pub(crate) async fn enroll(
         "profile changed"
     );
     let now = now()?;
-    ensure!(fresh.profile.expires > now, "expired invitation");
     if let Some(t) = slot.as_mut() {
         // A previously minted APK may have stopped mid-registration.
         if t.pair.root == fresh.root

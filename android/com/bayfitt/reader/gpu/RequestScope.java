@@ -24,6 +24,7 @@ public final class RequestScope {
     public final class Ticket implements OwnerFetch.Control {
         public final int generation;
         public final ServerOrigin origin;
+        private final boolean prefetch;
         final long startedNanos=System.nanoTime();
         private volatile boolean canceled;
         private volatile HttpURLConnection connection;
@@ -35,15 +36,30 @@ public final class RequestScope {
             if(!canceled)progress=new Progress(unit,done,total,bytes,expected,network);
         }
         boolean owns(HttpURLConnection request){return !canceled&&request!=null&&connection==request;}
-        private Ticket(int generation,ServerOrigin origin){this.generation=generation;this.origin=origin;}
+        private Ticket(int generation, ServerOrigin origin, boolean prefetch) {
+            this.generation = generation;
+            this.origin = origin;
+            this.prefetch = prefetch;
+        }
         public boolean canceled(){return canceled;}
+        public boolean prefetch() { return prefetch; }
         public void opened(HttpURLConnection c){synchronized(RequestScope.this){if(canceled||current!=this)c.disconnect();else connection=c;}}
         public void finished(){synchronized(RequestScope.this){connection=null;}}
         private void cancel(){canceled=true;if(connection!=null){connection.disconnect();connection=null;}}
     }
     private int generation;
     private Ticket current;
-    public synchronized Ticket begin(ServerOrigin origin){if(current!=null)current.cancel();current=new Ticket(++generation,origin);return current;}
+    public synchronized Ticket begin(ServerOrigin origin) {
+        return start(origin, false);
+    }
+    synchronized Ticket beginPrefetch(ServerOrigin origin) {
+        return start(origin, true);
+    }
+    private Ticket start(ServerOrigin origin, boolean prefetch) {
+        if (current != null) current.cancel();
+        current = new Ticket(++generation, origin, prefetch);
+        return current;
+    }
     public synchronized int invalidate(){cancel();return ++generation;}
     public synchronized void cancel(){if(current!=null)current.cancel();current=null;}
     public synchronized boolean isCurrent(Ticket ticket){return ticket!=null&&ticket==current&&!ticket.canceled;}

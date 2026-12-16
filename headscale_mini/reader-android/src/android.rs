@@ -101,6 +101,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
     _class: JClass,
     hub: JString,
     target: JString,
+    prefetch: jboolean,
 ) -> jbyteArray {
     let result = (|| -> Result<Vec<u8>> {
         let hub: String = env.get_string(&hub)?.into();
@@ -109,6 +110,9 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
             .lock()
             .map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
         let t = guard.as_mut().context("Pair the Reader first")?;
+        if prefetch == JNI_TRUE {
+            return runtime()?.block_on(t.prefetch(&hub, &target));
+        }
         let result = runtime()?.block_on(t.request(&hub, &target));
         refresh_serial(Some(t));
         result
@@ -122,7 +126,12 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
             }
         },
         Err(_) => {
-            exception(&mut env, &transport::status());
+            let status = if prefetch == JNI_TRUE {
+                "Prefetch deferred until the passage is requested".to_owned()
+            } else {
+                transport::status()
+            };
+            exception(&mut env, &status);
             null_mut()
         }
     }

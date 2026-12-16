@@ -19,6 +19,10 @@ pub(crate) struct Counters {
     pub(crate) ephemeral: AtomicU64,
     pub(crate) initiations: AtomicU64,
     pub(crate) handshakes: AtomicU64,
+    pub(crate) verified: AtomicU64,
+    pub(crate) unverified: AtomicU64,
+    pub(crate) challenges: AtomicU64,
+    pub(crate) stale: AtomicU64,
     pub(crate) windows: AtomicU64,
     pub(crate) dropped: AtomicU64,
     pub(crate) sent: AtomicU64,
@@ -87,6 +91,11 @@ impl Counters {
             n(&self.initiations),
             n(&self.handshakes),
             n(&self.windows)
+        );
+        let _ = writeln!(
+            out,
+            "    Link checks · verified={} timed out={} · challenges sent={} · old datagrams discarded={}",
+            n(&self.verified),n(&self.unverified),n(&self.challenges),n(&self.stale)
         );
         let _ = writeln!(
             out,

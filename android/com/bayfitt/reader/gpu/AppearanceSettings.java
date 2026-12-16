@@ -3,6 +3,7 @@ package com.bayfitt.reader.gpu;
 import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.text.InputType;
 import android.text.format.DateFormat;
@@ -152,8 +153,10 @@ final class AppearanceSettings {
         final Runnable changed;
         final LinearLayout form;
         final TextView active;
-        final Switch bedtime;
-        final Switch schedule;
+        final SettingsCheckRow bedtime;
+        final SettingsCheckRow schedule;
+        private Control[] profileControls = new Control[0];
+        private final Runnable gradientRefresh = this::refreshGradients;
         Runnable finish = () -> {};
 
         Editor(MainActivity activity, AppearanceSettings state, SharedPreferences preferences,
@@ -165,14 +168,10 @@ final class AppearanceSettings {
             this.changed = changed;
             setOrientation(VERTICAL);
             addView(label("Appearance"));
-            schedule = new Switch(activity);
-            schedule.setText("Schedule appearance");
-            schedule.setChecked(state.enabled);
-            addView(schedule);
-            bedtime = new Switch(activity);
-            bedtime.setText("Schedule Bedtime");
-            bedtime.setChecked(state.bedtime);
-            addView(bedtime);
+            schedule = new SettingsCheckRow(activity,"Schedule appearance",state.enabled,null);
+            addView(schedule,new LayoutParams(-1,dp(56)));
+            bedtime = new SettingsCheckRow(activity,"Schedule Bedtime",state.bedtime,null);
+            addView(bedtime,new LayoutParams(-1,dp(56)));
             active = label("");
             addView(active);
             RadioGroup picker = radios(NAMES, state.selected, index -> {
@@ -277,18 +276,21 @@ final class AppearanceSettings {
                 profile.background = i == 1;
                 target.setText(targetLabel(profile));
                 changed.run();
+                scheduleGradientRefresh();
             }));
             LinearLayout presets = new LinearLayout(activity);
             presets.addView(action("Save preset", () -> namePreset(profile)), new LayoutParams(0, -2, 1));
             presets.addView(action("Saved presets", this::showPresets), new LayoutParams(0, -2, 1));
             form.addView(presets);
             Control hue = control("Hue", profile.hue / 360, v -> profile.hue = v * 360,
-                v -> String.format(Locale.ROOT, "%.1f", v * 360), v -> v / 360);
+                v -> String.format(Locale.ROOT, "%.1f", v * 360), v -> v / 360,0);
             Control white = control("Whiteness (%)", profile.white, v -> profile.white = v,
-                v -> String.format(Locale.ROOT, "%.1f", v * 100), v -> v / 100);
+                v -> String.format(Locale.ROOT, "%.1f", v * 100), v -> v / 100,1);
             Control temp = control("Color temperature (K)", profile.position, v -> profile.position = v,
-                v -> Integer.toString(kelvinAt(v)), AppearanceSettings::positionAt);
+                v -> Integer.toString(kelvinAt(v)), AppearanceSettings::positionAt,2);
+            profileControls = new Control[]{hue,white,temp};
             finish = () -> { hue.finish(); white.finish(); temp.finish(); };
+            refreshGradients();
         }
 
         private String targetLabel(Profile profile) {
@@ -381,10 +383,57 @@ final class AppearanceSettings {
         }
 
         private Control control(String name, double initial, DoubleConsumer update,
-                                DoubleFunction<String> format, DoubleUnaryOperator parse) {
-            Control control = new Control(name, initial, update, format, parse);
+                                DoubleFunction<String> format, DoubleUnaryOperator parse,int gradientAxis) {
+            Control control = new Control(name, initial, update, format, parse,gradientAxis);
             form.addView(control);
             return control;
+        }
+
+        private void scheduleGradientRefresh() {
+            removeCallbacks(gradientRefresh);
+            postDelayed(gradientRefresh,120);
+        }
+
+        private void refreshGradients() {
+            if(profileControls.length!=3)return;
+            Profile profile=state.profiles[state.selected];
+            for(Control control:profileControls) {
+                int[] colors=gradientColors(profile,control.gradientAxis);
+                AppPalette.gradientTrack(control.slider,colors);
+            }
+        }
+
+        private int[] gradientColors(Profile profile,int axis) {
+            int[] colors=new int[9];
+            try {
+                for(int i=0;i<colors.length;i++) {
+                    double value=i/(double)(colors.length-1);
+                    Profile sample=new Profile();
+                    sample.background=profile.background;
+                    sample.hue=profile.hue;
+                    sample.white=profile.white;
+                    sample.position=profile.position;
+                    if(axis==0)sample.hue=value*360;
+                    else if(axis==1)sample.white=value;
+                    else sample.position=value;
+                    JSONObject palette=new JSONObject(MainActivity.nativePalette(sample.json().toString()));
+                    JSONArray rgb=palette.optJSONArray(sample.background?"paper":"ink");
+                    colors[i]=Color.rgb((int)Math.round(255*rgb.optDouble(0)),
+                        (int)Math.round(255*rgb.optDouble(1)),(int)Math.round(255*rgb.optDouble(2)));
+                }
+                return colors;
+            } catch(Exception|LinkageError unavailable) {
+                for(int i=0;i<colors.length;i++) {
+                    float value=i/(float)(colors.length-1);
+                    if(axis==0)colors[i]=Color.HSVToColor(new float[]{value*360,1,1});
+                    else if(axis==1)colors[i]=Color.HSVToColor(new float[]{(float)profile.hue,1-value,1});
+                    else {
+                        float[] tint=ReaderSettings.temperature(kelvinAt(value));
+                        colors[i]=Color.rgb((int)(255*tint[0]),(int)(255*tint[1]),(int)(255*tint[2]));
+                    }
+                }
+                return colors;
+            }
         }
 
         private final class Control extends LinearLayout {
@@ -393,15 +442,17 @@ final class AppearanceSettings {
             final DoubleConsumer update;
             final DoubleFunction<String> format;
             final DoubleUnaryOperator parse;
+            final int gradientAxis;
             double position;
 
             Control(String name, double initial, DoubleConsumer update,
-                    DoubleFunction<String> format, DoubleUnaryOperator parse) {
+                    DoubleFunction<String> format, DoubleUnaryOperator parse,int gradientAxis) {
                 super(activity);
                 setOrientation(VERTICAL);
                 this.update = update;
                 this.format = format;
                 this.parse = parse;
+                this.gradientAxis=gradientAxis;
                 LinearLayout header = new LinearLayout(activity);
                 header.setBaselineAligned(false);
                 header.setGravity(Gravity.CENTER_VERTICAL);
@@ -428,7 +479,7 @@ final class AppearanceSettings {
                         if (user) apply(value / 10000.0);
                     }
                     public void onStartTrackingTouch(SeekBar view) {}
-                    public void onStopTrackingTouch(SeekBar view) {}
+                    public void onStopTrackingTouch(SeekBar view) { scheduleGradientRefresh(); }
                 });
                 number.setOnFocusChangeListener((view, focus) -> { if (!focus) finish(); });
                 number.setOnEditorActionListener((view, action, event) -> { finish(); return false; });
@@ -455,6 +506,7 @@ final class AppearanceSettings {
                 render(value);
                 update.accept(position);
                 changed.run();
+                scheduleGradientRefresh();
             }
 
             void finish() {

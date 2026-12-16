@@ -39,6 +39,37 @@ impl NetworkEpoch {
     }
 }
 
+// Application errors (e.g. malformed HTTP, unsupported inputs) must
+// never invalidate an otherwise healthy tunnel or trigger Tor.
+fn path_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some()
+        || matches!(
+            error.to_string().as_str(),
+            "virtual TCP connection timed out"
+                | "virtual TCP connection closed before a complete HTTP response"
+                | "virtual TCP response stalled"
+                | "virtual WireGuard receive failed"
+                | "WireGuard link check timed out"
+                | "WireGuard key refresh timed out"
+                | "Tor WireGuard relay closed"
+                | "Tor WireGuard relay backpressure timeout"
+                | "WireGuard handshake has not completed"
+                | "WireGuard packet was rejected"
+        )
+}
+#[test]
+fn only_transport_failure_can_trigger_new_dial() {
+    assert!(path_failure(&anyhow::anyhow!(
+        "virtual TCP connection timed out"
+    )));
+    assert!(path_failure(&anyhow::anyhow!(
+        "WireGuard link check timed out"
+    )));
+    assert!(!path_failure(&anyhow::anyhow!(
+        "HTTP response is too large"
+    )));
+    assert!(!path_failure(&anyhow::anyhow!("bad media type")));
+}
 fn retry_after_transport_error(had_session: bool, is_read: bool, network_changed: bool) -> bool {
     is_read && (had_session || network_changed)
 }
@@ -95,7 +126,11 @@ struct Traffic {
     connected: [u64; 3],
     retries: u64,
     rekeys: u64,
-    renewal: u64,
+    authorizations: u64,
+    recoveries: u64,
+    probes: u64,
+    failbacks: u64,
+    repaired: u64,
     refresh: u64,
     network: u64,
     expiry: u64,
@@ -126,6 +161,7 @@ impl Traffic {
         // Match only our small, typed vocabulary. Never record the error
         // string, which can contain a path, an endpoint or user input.
         let why = match error.to_string().as_str() {
+            "WireGuard link check timed out" => "encrypted link check timeout",
             "WireGuard key refresh timed out" => "WireGuard key refresh timeout",
             "Tor WireGuard relay closed" => "Tor relay closed",
             "Tor WireGuard relay backpressure timeout" => "Tor relay send timeout",
@@ -145,7 +181,7 @@ impl Traffic {
         let [catalog, texts, links, print, updates, other] = self.library;
         let [ipv6, ipv4, tor] = self.connected;
         let mut out = format!(
-            "WireGuard since transport start\n  App requests={} (catalog={catalog}, text={texts}, links={links}, print={print}, updates={updates}, other={other})\n  Started on existing tunnel={} · retries={}\n  In-place key refreshes={}\n  Tunnel connection attempts={} · established={} (IPv6={ipv6}, IPv4={ipv4}, Tor relay={tor}) · failed={}\n  Tor registration or renewal attempts={} · cached UDP refreshes={}\n  Tunnel discarded after network change={} · lease expiry={}\n  HTTP responses={} · payload bytes={}\n",
+            "WireGuard since transport start\n  App requests={} (catalog={catalog}, text={texts}, links={links}, print={print}, updates={updates}, other={other})\n  Started on existing tunnel={} · retries={}\n  In-place key refreshes={}\n  Tunnel connection attempts={} · established={} (IPv6={ipv6}, IPv4={ipv4}, Tor relay={tor}) · failed={}\n  Tor authorization attempts={} · legacy route refreshes={}\n  Tunnel discarded after network change={} · lease expiry={}\n  HTTP responses={} · payload bytes={}\n",
             self.library.iter().sum::<u64>(),
             self.reused,
             self.retries,
@@ -153,13 +189,15 @@ impl Traffic {
             self.dial,
             self.connected.iter().sum::<u64>(),
             self.failures,
-            self.renewal,
+            self.authorizations,
             self.refresh,
             self.network,
             self.expiry,
             self.responses,
             self.bytes
         );
+        out.push_str(&format!("  Route-only Tor assists={} · same-socket recoveries={} · direct probes={} · returned from relay={}\n",
+            self.recoveries,self.repaired,self.probes,self.failbacks));
         let [catalog, text, links, print, updates, other] = self.http_errors;
         out.push_str(&format!("  HTTP 4xx/5xx by purpose · catalog={catalog} text={text} links={links} print={print} updates={updates} other={other}\n"));
         match self.tunnel {
@@ -169,9 +207,16 @@ impl Traffic {
                     1 => "IPv4 UDP",
                     _ => "Tor relay",
                 };
-                let left = expires.saturating_sub(now().unwrap_or(expires));
+                let lease = if expires == u64::MAX {
+                    "valid until revoked".to_owned()
+                } else {
+                    format!(
+                        "legacy lease remaining={}s",
+                        expires.saturating_sub(now().unwrap_or(expires))
+                    )
+                };
                 out.push_str(&format!(
-                    "  Current session={path} · age={}s · lease remaining={left}s\n",
+                    "  Current session={path} · age={}s · {lease}\n",
                     start.elapsed().as_secs()
                 ));
             }
@@ -315,13 +360,62 @@ pub fn network_change() {
     NETWORK.fetch_add(1, Ordering::AcqRel);
     note("Network changed. Reconnect on next request", false);
 }
-fn stage(s: Stage) {
+#[derive(Clone, Copy, Debug)]
+enum TorWake {
+    Enrollment,
+    LeaseMissing,
+    LeaseInvalid,
+    LeaseExpired,
+    LegacyRouteRefresh,
+    DirectTimeout,
+    DirectUnavailable,
+    RelayAfterTimeout,
+    RelayAfterFailure,
+    ForcedForSmoke,
+}
+impl TorWake {
+    fn discover(has_invite: bool, lease: CachedLeaseStatus) -> Self {
+        if has_invite {
+            return Self::Enrollment;
+        }
+        match lease {
+            CachedLeaseStatus::Valid => Self::LegacyRouteRefresh,
+            CachedLeaseStatus::Expired => Self::LeaseExpired,
+            CachedLeaseStatus::Missing => Self::LeaseMissing,
+            CachedLeaseStatus::Invalid => Self::LeaseInvalid,
+        }
+    }
+}
+
+fn stage(s: Stage, discovery_reason: TorWake) {
+    let reason = match s {
+        Stage::Discovering(_) => discovery_reason,
+        Stage::Refreshing => TorWake::LegacyRouteRefresh,
+        Stage::Recovering(FallbackReason::DirectTimeout) => TorWake::DirectTimeout,
+        Stage::Recovering(_) => TorWake::DirectUnavailable,
+        Stage::TorFallback(FallbackReason::DirectTimeout) => TorWake::RelayAfterTimeout,
+        Stage::TorFallback(FallbackReason::DirectUnavailable) => TorWake::RelayAfterFailure,
+        Stage::TorFallback(FallbackReason::ForcedForSmoke) => TorWake::ForcedForSmoke,
+        _ => {
+            stage_status(s);
+            return;
+        }
+    };
+    note(&format!("Tor wake · {reason:?}"), false);
+    stage_status(s);
+}
+
+fn stage_status(s: Stage) {
     match &s {
-        Stage::Discovering(_) => count(|c| c.renewal += 1),
+        Stage::Discovering(_) => count(|c| c.authorizations += 1),
         Stage::Refreshing => count(|c| c.refresh += 1),
         _ => {}
     }
     match s {
+        Stage::Recovering(_) => {
+            count(|c| c.recoveries += 1);
+            note("Tor route refresh · device already enrolled", true);
+        }
         Stage::Refreshing => note(
             "Cached UDP route unavailable · refreshing through Tor",
             true,
@@ -342,7 +436,7 @@ fn stage(s: Stage) {
             &format!("UDP rendezvous · phone IPv6={v6} IPv4={v4} · hub confirmed={confirmed}"),
             true,
         ),
-        Stage::Discovering(_) => note("Starting Tor · restricted onion registration", true),
+        Stage::Discovering(_) => note("Starting Tor · signed authorization", true),
         Stage::Handshaking(Route::Cached) => {
             note("Cached lease · connecting WireGuard with Tor asleep", true)
         }
@@ -362,6 +456,7 @@ fn stage(s: Stage) {
 enum ConnectPhase {
     CachedUdp,
     Registration,
+    Recovery,
     DirectUdp,
     TorRelay,
 }
@@ -393,6 +488,11 @@ impl ConnectTiming {
                 "cached UDP handshake completed"
             }
             (ConnectPhase::CachedUdp, _) => "cached UDP handshake unavailable",
+            (ConnectPhase::Recovery, ConnectOutcome::Completed) => "Tor route refresh completed",
+            (ConnectPhase::Recovery, ConnectOutcome::Unavailable) => {
+                "Tor route refresh unavailable"
+            }
+            (ConnectPhase::Recovery, _) => "Tor route refresh failed",
             (ConnectPhase::Registration, ConnectOutcome::Completed) => "Tor registration completed",
             (ConnectPhase::Registration, _) => "Tor registration failed",
             (ConnectPhase::DirectUdp, ConnectOutcome::Completed) => {
@@ -411,7 +511,14 @@ impl ConnectTiming {
     }
     fn observe(&mut self, stage: Stage) {
         match stage {
+            Stage::Recovering(_) => {
+                self.finish(ConnectOutcome::Unavailable);
+                self.start(ConnectPhase::Recovery, "Tor route refresh started");
+            }
             Stage::Handshaking(Route::Cached) => {
+                if matches!(self.active, Some((ConnectPhase::Recovery, _))) {
+                    self.finish(ConnectOutcome::Completed);
+                }
                 self.start(ConnectPhase::CachedUdp, "cached UDP handshake started");
             }
             Stage::Discovering(_) => {
@@ -421,30 +528,24 @@ impl ConnectTiming {
                     .is_some_and(|(phase, _)| *phase == ConnectPhase::CachedUdp)
                 {
                     self.finish(ConnectOutcome::Unavailable);
-                } else if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|(phase, _)| *phase == ConnectPhase::Registration)
-                {
+                } else if self.active.as_ref().is_some_and(|(phase, _)| {
+                    matches!(phase, ConnectPhase::Registration | ConnectPhase::Recovery)
+                }) {
                     self.finish(ConnectOutcome::Failed);
                 }
                 self.start(ConnectPhase::Registration, "Tor registration started");
             }
             Stage::Rendezvous { .. } => {
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|(phase, _)| *phase == ConnectPhase::Registration)
-                {
+                if self.active.as_ref().is_some_and(|(phase, _)| {
+                    matches!(phase, ConnectPhase::Registration | ConnectPhase::Recovery)
+                }) {
                     self.finish(ConnectOutcome::Completed);
                 }
             }
             Stage::Handshaking(_) => {
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|(phase, _)| *phase == ConnectPhase::Registration)
-                {
+                if self.active.as_ref().is_some_and(|(phase, _)| {
+                    matches!(phase, ConnectPhase::Registration | ConnectPhase::Recovery)
+                }) {
                     self.finish(ConnectOutcome::Completed);
                 }
                 self.start(ConnectPhase::DirectUdp, "direct UDP handshake started");
@@ -467,6 +568,9 @@ impl ConnectTiming {
                             FallbackReason::ForcedForSmoke => ConnectOutcome::Unavailable,
                         };
                         self.finish(outcome);
+                    }
+                    Some(ConnectPhase::Recovery) => {
+                        self.finish(ConnectOutcome::Unavailable);
                     }
                     Some(ConnectPhase::Registration) => {
                         self.finish(ConnectOutcome::Completed);
@@ -508,7 +612,7 @@ impl ConnectTiming {
                 ConnectOutcome::TimedOut
             }
             Some(ConnectPhase::TorRelay) => ConnectOutcome::Unavailable,
-            Some(ConnectPhase::Registration) => ConnectOutcome::Failed,
+            Some(ConnectPhase::Registration | ConnectPhase::Recovery) => ConnectOutcome::Failed,
             Some(ConnectPhase::CachedUdp | ConnectPhase::DirectUdp) => ConnectOutcome::Unavailable,
             None => return,
         };
@@ -569,6 +673,7 @@ pub struct Transport {
     session: Option<DirectSession>,
     active_route: Option<Route>,
     network: NetworkEpoch,
+    next_probe: Option<Instant>,
 }
 
 impl Transport {
@@ -640,6 +745,7 @@ impl Transport {
             session: None,
             active_route: None,
             network: NetworkEpoch::new(NETWORK.load(Ordering::Acquire)),
+            next_probe: None,
         };
         if current.pair.profile.epoch > current.reader.profile_epoch() {
             current.reader.rotate(&current.pair.signed)?;
@@ -649,9 +755,7 @@ impl Transport {
                 "profile mismatch"
             );
         }
-        let enrollment = if current.pair.profile.expires <= now()? {
-            Enrollment::Expired
-        } else if current.pair.token.is_some() {
+        let enrollment = if current.pair.token.is_some() {
             Enrollment::Pending
         } else {
             match current.reader.cached_lease_status() {
@@ -688,6 +792,8 @@ impl Transport {
             ),
             false,
         );
+        let discovery_reason =
+            TorWake::discover(self.pair.token.is_some(), self.reader.cached_lease_status());
         let attempt = if force_tor {
             self.reader
                 .dial_rendezvous_tor_only(
@@ -696,7 +802,7 @@ impl Transport {
                     self.pair.endpoints(),
                     self.pair.servers,
                     |s| {
-                        stage(s);
+                        stage(s, discovery_reason);
                         timing.observe(s);
                     },
                 )
@@ -709,7 +815,7 @@ impl Transport {
                     self.pair.endpoints(),
                     self.pair.servers,
                     |s| {
-                        stage(s);
+                        stage(s, discovery_reason);
                         timing.observe(s);
                     },
                 )
@@ -723,7 +829,12 @@ impl Transport {
                 // credentials, paths or information about the selected passage.
                 let why = e.to_string();
                 timing.failed(&e);
-                if why == "one-time invitation rejected" {
+                if matches!(
+                    why.as_str(),
+                    "one-time invitation rejected"
+                        | "broker authorization rejected"
+                        | "Tor WireGuard relay authorization rejected"
+                ) {
                     set_enrollment(Enrollment::Rejected);
                 } else if why == "bootstrap expired" {
                     set_enrollment(Enrollment::Expired);
@@ -750,7 +861,8 @@ impl Transport {
                     "verified hub did not complete a direct WireGuard handshake" => {
                         "Registration verified · WireGuard handshake timed out"
                     }
-                    "Tor WireGuard relay authorization rejected" => {
+                    "broker authorization rejected"
+                    | "Tor WireGuard relay authorization rejected" => {
                         "The Reader hub no longer recognizes this device."
                     }
                     "Tor WireGuard relay unavailable" => "Tor WireGuard relay unavailable",
@@ -767,6 +879,8 @@ impl Transport {
                 bail!("{safe}")
             }
         };
+        self.next_probe =
+            (route == Route::TorFallback).then(|| Instant::now() + Duration::from_secs(3));
         self.active_route = Some(route);
         if self.pair.token.is_some() {
             self.pair.clear_token();
@@ -808,12 +922,84 @@ impl Transport {
         Ok(())
     }
 
+    // A direct probe lives only for this page read. A small grace period
+    // avoids repeatedly cancelling it on very fast relay responses.
+    async fn relayed_read(&mut self, target: &str) -> Result<tcp::Response> {
+        self.next_probe = Some(Instant::now() + Duration::from_secs(15));
+        count(|c| c.probes += 1);
+        let (response, pending) = {
+            let read = tcp::get(self.session.as_mut().context("no relay")?, target);
+            let probe = self.reader.probe_udp(self.pair.endpoints());
+            tokio::pin!(read, probe);
+            tokio::select! {
+                result = &mut read => {
+                    let route = tokio::time::timeout(Duration::from_millis(90), probe)
+                        .await.ok().and_then(Result::ok);
+                    (result, route)
+                },
+                route = &mut probe => (read.await, route.ok()),
+            }
+        };
+        if let Some(candidate) = pending {
+            let promoted =
+                tokio::time::timeout(Duration::from_millis(1500), candidate.activate()).await;
+            if let Ok(Ok(direct)) = promoted {
+                self.promote_direct(direct);
+            } else if let Some(relay) = self.session.as_mut() {
+                // The hub may have seen the direct confirmation even if its
+                // reply was lost. Reclaim the relay on the next real read.
+                relay.mark_stale();
+            }
+        }
+        response
+    }
+
+    fn promote_direct(&mut self, direct: DirectSession) {
+        let v4 = direct.endpoint().is_ipv4();
+        count(|c| {
+            c.failbacks += 1;
+            c.tunnel = Some((usize::from(v4), Instant::now(), direct.expires()));
+        });
+        self.session = Some(direct);
+        self.active_route = Some(Route::Cached);
+        self.next_probe = None;
+        note(
+            if v4 {
+                "Direct WireGuard · IPv4 UDP · cached lease · Tor off"
+            } else {
+                "Direct WireGuard · IPv6 UDP · cached lease · Tor off"
+            },
+            true,
+        );
+    }
+
     pub fn active_route(&self) -> Option<Route> {
         self.active_route
     }
 
     pub async fn request(&mut self, hub: &str, target: &str) -> Result<Vec<u8>> {
         self.request_with_tor_policy(hub, target, None, false).await
+    }
+
+    /// Prefetch may reuse an authenticated UDP session. It must neither open
+    /// a socket nor turn a speculative read into a connection retry.
+    pub async fn prefetch(&mut self, hub: &str, target: &str) -> Result<Vec<u8>> {
+        ensure!(hub == self.id(), "unrecognized Reader hub");
+        ensure!(
+            !self.network.changed_since(NETWORK.load(Ordering::Acquire)),
+            "network changed"
+        );
+        let now = now()?;
+        let session = self
+            .session
+            .as_mut()
+            .filter(|s| s.expires() > now && s.warm_udp())
+            .context("no warm direct WireGuard session")?;
+        let category = count(|c| c.request(target, true));
+        let started = Instant::now();
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), tcp::get(session, target)).await??;
+        format_response(response, category, started)
     }
 
     /// Send a bounded JSON request through the active encrypted WireGuard path.
@@ -908,10 +1094,13 @@ impl Transport {
         }
         let generation = NETWORK.load(Ordering::Acquire);
         let now = now()?;
-        if self.pair.profile.expires <= now
-            || self.session.as_ref().is_some_and(|s| s.expires() <= now)
-        {
+        if self.session.as_ref().is_some_and(|s| s.expires() <= now) {
             set_enrollment(Enrollment::Expired);
+        }
+        let changed = self.network.changed_since(generation);
+        if changed && self.active_route == Some(Route::TorFallback) {
+            self.next_probe = None;
+            self.network.observe(generation);
         }
         if self.network.changed_since(generation)
             || self.session.as_ref().is_some_and(|s| s.expires() <= now)
@@ -937,7 +1126,7 @@ impl Transport {
         });
         if !had_session {
             self.connect(force_tor).await?;
-            self.network.observe(NETWORK.load(Ordering::Acquire));
+            self.network.observe(generation);
         }
         let started = Instant::now();
         let mut response = match json_body {
@@ -948,6 +1137,16 @@ impl Transport {
                     body,
                 )
                 .await
+            }
+            None if !force_tor
+                && previous_route == Some(Route::TorFallback)
+                // The matching hub keeps the relay's endpoint until it sees
+                // a UDP confirmation. Legacy hubs can migrate on initiation.
+                && self.session.as_ref().is_some_and(|s| s.expires() == u64::MAX)
+                && (category == 1 || changed)
+                && self.next_probe.is_none_or(|t| Instant::now() >= t) =>
+            {
+                self.relayed_read(target).await
             }
             None => {
                 tcp::get_with_previous_route(
@@ -962,6 +1161,7 @@ impl Transport {
         // Retry idempotent reads once after a new authenticated handshake.
         // A print POST may already be rendering on the server. Never replay it.
         if let Err(error) = &response
+            && path_failure(error)
             && retry_after_transport_error(
                 had_session,
                 json_body.is_none(),
@@ -973,58 +1173,96 @@ impl Transport {
                 c.tunnel = None;
                 c.retries += 1;
             });
-            self.session = None;
-            note("Direct read interrupted · retrying the signed lease", true);
-            self.active_route = None;
-            if let Err(error) = self.connect(force_tor).await {
-                connection_stage("HTTP request failed", Some(started.elapsed()));
-                return Err(error);
+            // A failed key refresh already tried this socket. Retrying it
+            // again here would only delay a new direct route.
+            let attempted_rekey = error.to_string() == "WireGuard key refresh timed out"
+                || error.to_string() == "WireGuard link check timed out";
+            let mut repaired = false;
+            if !attempted_rekey
+                && !force_tor
+                && self.active_route != Some(Route::TorFallback)
+                && !self.network.changed_since(NETWORK.load(Ordering::Acquire))
+                && let Some(direct) = self.session.as_mut()
+                && direct
+                    .recover_in_place(Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                repaired = true;
+                count(|c| {
+                    c.repaired += 1;
+                    c.tunnel = Some((
+                        usize::from(direct.endpoint().is_ipv4()),
+                        Instant::now(),
+                        direct.expires(),
+                    ));
+                });
+                note("Direct WireGuard recovered on the same socket", false);
             }
-            self.network.observe(NETWORK.load(Ordering::Acquire));
+            if !repaired {
+                self.session = None;
+                note("Direct read interrupted · retrying the signed lease", true);
+                self.active_route = None;
+                let retry_generation = NETWORK.load(Ordering::Acquire);
+                if let Err(error) = self.connect(force_tor).await {
+                    connection_stage("HTTP request failed", Some(started.elapsed()));
+                    return Err(error);
+                }
+                self.network.observe(retry_generation);
+            }
             response = tcp::get(self.session.as_mut().context("no direct session")?, target).await;
         }
         let Ok(r) = response else {
             if let Err(error) = &response {
+                let failed = path_failure(error);
                 count(|c| {
                     c.read_failed(error);
-                    c.tunnel = None;
+                    if failed {
+                        c.tunnel = None;
+                    }
                 });
+                if failed {
+                    self.session = None;
+                    self.active_route = None;
+                }
             }
             connection_stage("HTTP request failed", Some(started.elapsed()));
-            self.session = None;
-            self.active_route = None;
             note("WireGuard connected · library request failed", true);
             bail!("Reader request failed")
         };
-        ensure!(
-            r.content_type.is_ascii() && !r.content_type.contains(['\r', '\n']),
-            "bad media type"
-        );
-        count(|c| {
-            c.last_reply = Some(Instant::now());
-            if r.status >= 400 {
-                c.http_errors[category] += 1;
-            }
-            c.responses += 1;
-            c.bytes = c.bytes.saturating_add(r.body.len() as u64);
-        });
-        note(
-            &format!(
-                "WireGuard HTTP {} · {} bytes · {} ms",
-                r.status,
-                r.body.len(),
-                started.elapsed().as_millis()
-            ),
-            false,
-        );
-        let reason = match r.status {
-            200 => "OK",
-            404 => "Not Found",
-            400 => "Bad Request",
-            _ => "Reader",
-        };
-        let mut raw=format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.status,r.content_type,r.body.len()).into_bytes();
-        raw.extend_from_slice(&r.body);
-        Ok(raw)
+        format_response(r, category, started)
     }
+}
+
+fn format_response(r: tcp::Response, category: usize, started: Instant) -> Result<Vec<u8>> {
+    ensure!(
+        r.content_type.is_ascii() && !r.content_type.contains(['\r', '\n']),
+        "bad media type"
+    );
+    count(|c| {
+        c.last_reply = Some(Instant::now());
+        if r.status >= 400 {
+            c.http_errors[category] += 1;
+        }
+        c.responses += 1;
+        c.bytes = c.bytes.saturating_add(r.body.len() as u64);
+    });
+    note(
+        &format!(
+            "WireGuard HTTP {} · {} bytes · {} ms",
+            r.status,
+            r.body.len(),
+            started.elapsed().as_millis()
+        ),
+        false,
+    );
+    let reason = match r.status {
+        200 => "OK",
+        404 => "Not Found",
+        400 => "Bad Request",
+        _ => "Reader",
+    };
+    let mut raw=format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.status,r.content_type,r.body.len()).into_bytes();
+    raw.extend_from_slice(&r.body);
+    Ok(raw)
 }

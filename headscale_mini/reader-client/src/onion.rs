@@ -1,6 +1,6 @@
 use anyhow::{anyhow, ensure, Result};
 use arti_client::{
-    config::{BoolOrAuto, TorClientConfigBuilder},
+    config::{BoolOrAuto, TorClientConfig, TorClientConfigBuilder},
     DormantMode, ErrorKind, HasKind, HsClientDescEncKey, HsId, KeystoreSelector, StreamPrefs,
     TorClient,
 };
@@ -112,15 +112,16 @@ pub(crate) async fn connect_relay(
     node: [u8; 32],
     hub: [u8; 32],
 ) -> Result<PacketStream> {
+    let (config, cache_lock) = arti_config(dir).await?;
     let (outbound, outbound_rx) = tokio::sync::mpsc::channel(8);
     let (inbound_tx, inbound) = tokio::sync::mpsc::channel(8);
     let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
-    let dir = dir.to_owned();
     let hostname = hostname.to_owned();
     std::thread::Builder::new()
         .name("reader-wireguard-onion".into())
         .spawn(move || {
+            let _cache_lock = cache_lock;
             let worker = (|| -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
@@ -130,12 +131,12 @@ pub(crate) async fn connect_relay(
                     tokio::select! {
                         _ = cancel_rx => Err(anyhow!("Tor WireGuard relay cancelled")),
                         result = run_relay_client(
-                            &dir, &hostname, discovery_secret, sign, machine, node, hub,
+                            config, &hostname, discovery_secret, sign, machine, node, hub,
                             outbound_rx, inbound_tx, ready_tx,
                         ) => result,
                     }
                 });
-                runtime.shutdown_timeout(Duration::from_secs(1));
+                drop(runtime);
                 result
             })();
             if let Err(error) = worker {
@@ -158,7 +159,7 @@ pub(crate) async fn connect_relay(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_client(
-    dir: &Path,
+    config: TorClientConfig,
     hostname: &str,
     discovery_secret: [u8; 32],
     sign: [u8; 32],
@@ -172,12 +173,6 @@ async fn run_relay_client(
     let hsid: HsId = hostname
         .parse()
         .map_err(|_| anyhow!("invalid v3 onion hostname"))?;
-    let base = secure_base(dir)?;
-    let state_dir = private_subdir(&base, "arti-state")?;
-    let cache_dir = private_subdir(&base, "arti-cache")?;
-    let config = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir)
-        .build()
-        .map_err(|_| anyhow!("invalid Arti storage configuration"))?;
     let client = match tokio::time::timeout(
         Duration::from_secs(65),
         TorClient::create_bootstrapped(config),
@@ -354,17 +349,33 @@ pub async fn exchange_ready(
     new_invite: bool,
     prepare: impl AsyncFnOnce() -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    exchange_ready_frames(dir, hostname, discovery_secret, new_invite, prepare)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+/// Read the normal protocol response and an optional independent entitlement
+/// frame. Older brokers close after the first frame, and older clients close
+/// without consuming the trailer, so the original response remains compatible.
+pub async fn exchange_ready_frames(
+    dir: &Path,
+    hostname: &str,
+    discovery_secret: [u8; 32],
+    new_invite: bool,
+    prepare: impl AsyncFnOnce() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let (config, cache_lock) = arti_config(dir).await?;
     let (ready, begin) = tokio::sync::oneshot::channel();
-    let dir = dir.to_owned();
     let hostname = hostname.to_owned();
 
     // Arti's background tasks can retain the directory lock after TorClient drops.
-    // Give this one exchange its own runtime. Cancellation closes the receiver
-    // and tears down the runtime, including detached circuits and timers.
+    // Give this exchange its own runtime and hold the cache lock until all
+    // Arti tasks have dropped. Cancellation also tears down this runtime.
     let (mut send, recv) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("reader-bootstrap".into())
         .spawn(move || {
+            let _cache_lock = cache_lock;
             let result = (|| {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
@@ -373,12 +384,13 @@ pub async fn exchange_ready(
                 let result = rt.block_on(async {
                     tokio::select! {
                         _=send.closed()=>Err(anyhow!("bootstrap cancelled")),
-                        response=one_shot(&dir,&hostname,discovery_secret,new_invite,ready)=>response
+                        response=one_shot(config,&hostname,discovery_secret,new_invite,ready)=>response
                     }
                 });
-                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                drop(rt);
                 result
             })();
+            drop(_cache_lock);
             let _ = send.send(result);
         })?;
     if let Ok(submit) = begin.await {
@@ -392,22 +404,16 @@ pub async fn exchange_ready(
         .map_err(|_| anyhow!("bootstrap worker stopped"))?
 }
 async fn one_shot(
-    dir: &Path,
+    config: TorClientConfig,
     hostname: &str,
     discovery_secret: [u8; 32],
     new_invite: bool,
     ready: Ready,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let hsid: HsId = hostname
         .parse()
         .map_err(|_| anyhow!("invalid v3 onion hostname"))?;
 
-    let base = secure_base(dir)?;
-    let state_dir = private_subdir(&base, "arti-state")?;
-    let cache_dir = private_subdir(&base, "arti-cache")?;
-    let config = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir)
-        .build()
-        .map_err(|_| anyhow!("invalid Arti storage configuration"))?;
     let client = TorClient::create_bootstrapped(config)
         .await
         .map_err(|e| anyhow!("Tor bootstrap failed ({:?})", e.kind()))?;
@@ -477,13 +483,57 @@ async fn one_shot(
         );
         let mut response = vec![0u8; response_len];
         stream.read_exact(&mut response).await?;
-        Ok(response)
+        let entitlement = read_optional_frame(&mut stream).await;
+        Ok((response, entitlement))
     }
     .await;
     client.set_dormant(DormantMode::Soft);
     drop(client);
 
     result
+}
+
+async fn read_optional_frame(stream: &mut arti_client::DataStream) -> Option<Vec<u8>> {
+    let length = tokio::time::timeout(Duration::from_millis(500), stream.read_u16())
+        .await
+        .ok()?
+        .ok()? as usize;
+    if !(69..=MAX_FRAME).contains(&length) {
+        return None;
+    }
+    let mut frame = vec![0u8; length];
+    tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut frame))
+        .await
+        .ok()?
+        .ok()?;
+    Some(frame)
+}
+
+async fn arti_config(dir: &Path) -> Result<(TorClientConfig, fs::File)> {
+    let base = secure_base(dir)?;
+    let state_dir = private_subdir(&base, "arti-state")?;
+    let cache_dir = private_subdir(&base, "arti-cache")?;
+    let cache_lock =
+        fs::File::open(&cache_dir).map_err(|_| anyhow!("unable to lock private Arti cache"))?;
+    // redb grants exclusive access to the directory cache. A cancelled
+    // bootstrap or relay can still be shutting down as the next one starts.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match cache_lock.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(_) => return Err(anyhow!("unable to lock private Arti cache")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("Tor directory cache is busy"))??;
+    let config = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir)
+        .build()
+        .map_err(|_| anyhow!("invalid Arti storage configuration"))?;
+    Ok((config, cache_lock))
 }
 
 fn secure_base(dir: &Path) -> Result<PathBuf> {

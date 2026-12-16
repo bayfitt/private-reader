@@ -9,6 +9,7 @@ final class LibraryRepository {
  final Assets assets;final JSONObject pins;private final TextCache cache;
  volatile Map<String,JSONObject> works=Collections.emptyMap();
  private final LinkedHashMap<String,JSONObject> legacyWorks=new LinkedHashMap<>();
+ private final LinkedHashMap<String,Integer> legacyOrdinals=new LinkedHashMap<>();
  private final PublicLibrary publicLibrary;
  final TextSizes sizes;
  // Only keep small, verified link replies for this catalog. Never retain failures
@@ -24,6 +25,7 @@ final class LibraryRepository {
   for(int i=0;i<source.length();i++){
    JSONObject work=source.getJSONObject(i);
    legacyWorks.put(work.getString("title"),work);
+   legacyOrdinals.put(work.getString("title"),i);
   }
   useCatalog(null);
  }
@@ -33,13 +35,75 @@ final class LibraryRepository {
   }
   JSONArray chosen=data==null?null:data.optJSONArray("publicWorks");
   if(chosen==null){
-   works=assets==null?Collections.emptyMap():Collections.unmodifiableMap(legacyWorks);
+   works=Collections.unmodifiableMap(new LinkedHashMap<>(legacyWorks));
    return;
   }
-  Map<String,JSONObject> next=new LinkedHashMap<>();
+  Map<String,JSONObject> next=new LinkedHashMap<>(legacyWorks);
   for(int i=0;i<chosen.length();i++){
    JSONObject work=chosen.getJSONObject(i);
    next.put(work.getString("title"),work);
+  }
+  works=Collections.unmodifiableMap(next);
+ }
+ JSONObject localCatalog()throws JSONException{
+  JSONArray toc=new JSONArray(),publicWorks=new JSONArray();
+  HashMap<String,JSONArray> contents=new HashMap<>();
+  for(JSONObject work:works.values()){
+   publicWorks.put(work);
+   JSONArray categories=work.optJSONArray("categories"),he=work.optJSONArray("heCategories");
+   if(categories==null||categories.length()==0)continue;
+   JSONArray parent=toc;
+   String path="";
+   for(int level=0;level<categories.length();level++){
+    String category=categories.optString(level);
+    path+="\n"+category;
+    JSONArray children=contents.get(path);
+    if(children==null){
+     children=new JSONArray();
+     parent.put(new JSONObject().put("category",category)
+      .put("heCategory",he==null?"":he.optString(level)).put("contents",children));
+     contents.put(path,children);
+    }
+    parent=children;
+   }
+   parent.put(work);
+  }
+  return new JSONObject().put("kind","local-catalog-v1").put("toc",toc).put("publicWorks",publicWorks);
+ }
+ JSONObject shardHint(String title)throws JSONException{
+  Integer ordinal=legacyOrdinals.get(title);
+  JSONArray hints=pins.optJSONArray("catalogShards");
+  if(ordinal==null||hints==null)return null;
+  for(int i=0;i<hints.length();i++){
+   JSONObject hint=hints.optJSONObject(i);
+   JSONArray ordinals=hint==null?null:hint.optJSONArray("works");
+   if(ordinals==null)continue;
+   for(int n=0;n<ordinals.length();n++)if(ordinals.optInt(n,-1)==ordinal)
+    return positionedShardHint(hint,i,hints.length());
+  }
+  return null;
+ }
+ JSONArray extraShardHints()throws JSONException{
+  JSONArray found=new JSONArray(),hints=pins.optJSONArray("catalogShards");
+  if(hints==null)return found;
+  for(int i=0;i<hints.length();i++){
+   JSONObject hint=hints.optJSONObject(i);
+   if(hint!=null&&hint.optBoolean("extra"))found.put(positionedShardHint(hint,i,hints.length()));
+  }
+  return found;
+ }
+ private static JSONObject positionedShardHint(JSONObject hint,int index,int count)throws JSONException{
+  return new JSONObject(hint.toString()).put("_catalog_index",index).put("_catalog_count",count);
+ }
+ JSONArray publicAdditions(ServerOrigin origin,OwnerFetch.Control control)throws Exception{
+  return publicLibrary.extraWorks(origin,extraShardHints(),works.keySet(),control);
+ }
+ synchronized void addPublicWorks(JSONArray additions)throws JSONException{
+  Map<String,JSONObject> next=new LinkedHashMap<>(works);
+  for(int i=0;i<additions.length();i++){
+   JSONObject work=additions.getJSONObject(i);
+   String title=work.getString("title");
+   if(!next.containsKey(title))next.put(title,work);
   }
   works=Collections.unmodifiableMap(next);
  }
@@ -60,7 +124,9 @@ final class LibraryRepository {
  long sectionBytes(JSONObject meta,int index){return sizes.sectionBytes(meta,index);}
  JSONObject metadata(String title)throws Exception{JSONObject work=legacyWorks.get(title);if(work==null)throw new IOException("Work is outside this server's verified catalog");return checked(LibraryBridge.metadata(assets.read(work.optString("default_edition_key",work.getString("key")))));}
  JSONObject publicMetadata(ServerOrigin origin,JSONObject work,OwnerFetch.Control control)throws Exception{
-  return publicLibrary.metadata(origin,work,control).put("origin",origin.cacheKey());
+  JSONObject routed=work;
+  if(!routed.has("work"))routed=publicLibrary.work(origin,work.getString("title"),shardHint(work.getString("title")),control);
+  return publicLibrary.metadata(origin,routed,control).put("origin",origin.cacheKey());
  }
  JSONObject metadata(ServerOrigin origin,String title,OwnerFetch.Control control)throws Exception{
   if(assets!=null)return metadata(title);

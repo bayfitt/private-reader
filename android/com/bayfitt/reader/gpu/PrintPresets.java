@@ -19,8 +19,10 @@ final class PrintPresets {
     void save(String rawName, JSONObject settings) throws Exception {
         String name=rawName.trim();
         if(name.isEmpty())throw new IllegalArgumentException("Enter a preset name");
+        JSONObject checked=new JSONObject(settings.toString());
+        PrintSettingsValidation.validate(checked);
         JSONObject stored=new JSONObject(read.get());
-        stored.put(name,settings);
+        stored.put(name,checked);
         write.accept(stored.toString());
     }
 
@@ -32,6 +34,8 @@ final class PrintPresets {
     }
 
     JSONObject load(String name) throws Exception {
-        return new JSONObject(read.get()).getJSONObject(name);
+        JSONObject stored=new JSONObject(read.get()).getJSONObject(name);
+        PrintSettingsValidation.validate(stored);
+        return new JSONObject(stored.toString());
     }
 }
