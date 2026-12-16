@@ -1571,7 +1571,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             GridView grid=new GridView(this);
-            grid.setNumColumns(3);
+            grid.setNumColumns(1);
             grid.setHorizontalSpacing(dp(8));
             grid.setVerticalSpacing(dp(8));
             grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
