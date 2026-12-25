@@ -8,9 +8,11 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+    time::Instant,
 };
 
 const PASSAGE: &str = "/api/v3/texts/Genesis%201%3A1?version=hebrew&version=english";
+const CATALOG: &str = "/api/catalog.json";
 const PRINT_ROUTE: &str = "/api/print/v1/render";
 const MAX_PRINT_REQUEST_BYTES: u64 = 20 * 1024;
 const MAX_PRINT_RESPONSE_BYTES: usize = 12_000_000;
@@ -160,6 +162,74 @@ fn parse_response(bytes: &[u8]) -> Result<(u16, &str, &[u8])> {
     Ok((status, content_type, body))
 }
 
+fn expected_body_sha256() -> Result<Option<String>> {
+    let value = match env::var("READER_SMOKE_EXPECTED_SHA256") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("expected response digest is not UTF-8")
+        }
+    };
+    ensure!(
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "expected response digest must be 64 hexadecimal characters"
+    );
+    Ok(Some(value.to_ascii_lowercase()))
+}
+
+fn read_target() -> Result<&'static str> {
+    match env::var("READER_SMOKE_RESOURCE") {
+        Err(env::VarError::NotPresent) => Ok(PASSAGE),
+        Ok(resource) if resource == "catalog" => Ok(CATALOG),
+        _ => anyhow::bail!("READER_SMOKE_RESOURCE must be catalog or unset"),
+    }
+}
+
+fn diagnostic_offset_ms(line: &str) -> Option<u128> {
+    line.strip_prefix('+')?.split_once("ms ")?.0.parse().ok()
+}
+
+fn enrollment_elapsed_ms(diagnostics: &str) -> Option<u128> {
+    let events = diagnostics
+        .lines()
+        .filter_map(|line| diagnostic_offset_ms(line).map(|offset| (offset, line)))
+        .collect::<Vec<_>>();
+    let started = events
+        .iter()
+        .rev()
+        .find(|(_, line)| line.contains("Tor registration started"))
+        .map(|(offset, _)| *offset)?;
+    events.iter().find_map(|(offset, line)| {
+        (*offset >= started && line.contains("Enrollment status · enrolled"))
+            .then(|| offset.checked_sub(started))
+            .flatten()
+    })
+}
+
+fn connection_stage_ms(diagnostics: &str, stage: &str) -> Option<u128> {
+    let marker = format!("Connection stage · {stage} · ");
+    diagnostics
+        .lines()
+        .filter_map(|line| line.split_once(&marker).map(|(_, elapsed)| elapsed))
+        .last()?
+        .strip_suffix(" ms")?
+        .parse()
+        .ok()
+}
+
+fn lease_kind(enrollment_before: &str, route: Route, diagnostics: &str) -> &'static str {
+    if enrollment_before == "pending"
+        || diagnostics.contains("X-Wing lease verified")
+        || diagnostics.contains("sealed lease saved")
+    {
+        "fresh"
+    } else if route == Route::Cached || diagnostics.contains("Cached lease") {
+        "cached"
+    } else {
+        "unknown"
+    }
+}
+
 fn write_private_output(path: &Path, body: &[u8]) -> Result<()> {
     ensure!(
         (1..=MAX_PRINT_RESPONSE_BYTES).contains(&body.len()),
@@ -205,6 +275,7 @@ async fn main() -> Result<()> {
     let bootstrap_path = Path::new(&args[2]);
     let state_path = Path::new(&args[3]);
     let bootstrap = private_bootstrap(bootstrap_path)?;
+    let expected_sha256 = expected_body_sha256()?;
     private_state(state_path, mode)?;
     let print_request = if mode.is_print() {
         Some(private_print_request(Path::new(&args[4]))?)
@@ -236,6 +307,8 @@ async fn main() -> Result<()> {
         }
     }
 
+    let enrollment_before = reader_wire::transport::enrollment_status();
+    let first_read_started = Instant::now();
     let result = if let Some(body) = print_request.as_deref() {
         if mode == Mode::PrintTor {
             transport
@@ -245,55 +318,99 @@ async fn main() -> Result<()> {
             transport.post_json(&hub, PRINT_ROUTE, body).await
         }
     } else if mode == Mode::Tor {
-        transport.request_tor_for_smoke(&hub, PASSAGE).await
+        transport.request_tor_for_smoke(&hub, read_target()?).await
     } else {
-        transport.request(&hub, PASSAGE).await
+        transport.request(&hub, read_target()?).await
     };
-    print_safe_diagnostics();
-    let response = result?;
-    let (status, content_type, body) = parse_response(&response)?;
-    ensure!(
-        status == 200 && !body.is_empty(),
-        "Reader request was not successful"
-    );
-    if mode.is_print() {
-        match content_type.split(';').next().unwrap_or_default().trim() {
-            "application/pdf" => ensure!(body.starts_with(b"%PDF-"), "render response is not PDF"),
-            "application/json" => {
-                let _: serde_json::Value =
-                    serde_json::from_slice(body).context("render metadata response is not JSON")?;
-            }
-            _ => anyhow::bail!("render response has an unexpected media type"),
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            print_safe_diagnostics();
+            return Err(error);
         }
-        write_private_output(Path::new(&args[5]), body)?;
-    } else {
+    };
+    let client_diagnostics = reader_wire::transport::diagnostics();
+    let verified = (|| -> Result<_> {
+        let (status, content_type, body) = parse_response(&response)?;
         ensure!(
-            content_type.split(';').next().unwrap_or_default().trim() == "application/json",
-            "passage response is not JSON"
+            status == 200 && !body.is_empty(),
+            "Reader request was not successful"
         );
-        let _: serde_json::Value =
-            serde_json::from_slice(body).context("passage response is not JSON")?;
-    }
-    let route = transport
-        .active_route()
-        .context("transport did not report an active route")?;
-    match mode {
-        Mode::Direct | Mode::PrintDirect => {
+        if mode.is_print() {
+            match content_type.split(';').next().unwrap_or_default().trim() {
+                "application/pdf" => {
+                    ensure!(body.starts_with(b"%PDF-"), "render response is not PDF")
+                }
+                "application/json" => {
+                    let _: serde_json::Value = serde_json::from_slice(body)
+                        .context("render metadata response is not JSON")?;
+                }
+                _ => anyhow::bail!("render response has an unexpected media type"),
+            }
+            write_private_output(Path::new(&args[5]), body)?;
+        } else {
             ensure!(
+                content_type.split(';').next().unwrap_or_default().trim() == "application/json",
+                "passage response is not JSON"
+            );
+            let _: serde_json::Value =
+                serde_json::from_slice(body).context("passage response is not JSON")?;
+        }
+        let digest = hex::encode(Sha256::digest(body));
+        if let Some(expected) = expected_sha256.as_deref() {
+            ensure!(
+                digest == expected,
+                "response digest did not match expected value"
+            );
+        }
+        let route = transport
+            .active_route()
+            .context("transport did not report an active route")?;
+        match mode {
+            Mode::Direct | Mode::PrintDirect => ensure!(
                 route != Route::TorFallback,
                 "direct mode used the Tor fallback"
-            )
-        }
-        Mode::Tor | Mode::PrintTor | Mode::ExpectFallback => {
-            ensure!(
+            ),
+            Mode::Tor | Mode::PrintTor | Mode::ExpectFallback => ensure!(
                 route == Route::TorFallback,
                 "Tor mode did not use the relay"
-            )
+            ),
+            Mode::Replay => unreachable!(),
         }
-        Mode::Replay => unreachable!(),
-    }
-    verify_state_files(state_path)?;
-    let digest = Sha256::digest(body);
+        if enrollment_before == "pending" {
+            ensure!(
+                reader_wire::transport::enrollment_status() == "enrolled",
+                "one-time enrollment did not complete"
+            );
+        }
+        verify_state_files(state_path)?;
+        let first_read_ms = first_read_started.elapsed().as_millis();
+        Ok((
+            status,
+            content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            body.len(),
+            digest,
+            route,
+            first_read_ms,
+        ))
+    })();
+    print_safe_diagnostics();
+    let (status, content_type, body_bytes, digest, route, first_read_ms) = verified?;
+    let enrollment_ms = if enrollment_before == "pending" {
+        Some(
+            enrollment_elapsed_ms(&client_diagnostics)
+                .context("invitation enrollment timing was not recorded")?,
+        )
+    } else {
+        enrollment_elapsed_ms(&client_diagnostics)
+    };
+    let registration_ms = connection_stage_ms(&client_diagnostics, "Tor registration completed");
+    let lease = lease_kind(&enrollment_before, route, &client_diagnostics);
     let mode_name = match mode {
         Mode::Direct => "direct",
         Mode::Tor => "tor",
@@ -311,9 +428,17 @@ async fn main() -> Result<()> {
             "direct-wireguard"
         },
         status,
-        content_type.split(';').next().unwrap_or_default().trim(),
-        body.len(),
-        hex::encode(digest)
+        content_type,
+        body_bytes,
+        digest
+    );
+    println!(
+        "timing lease={} registration_ms={} enrollment_ms={} first_read_ms={} digest_asserted={}",
+        lease,
+        registration_ms.map_or_else(|| "not-performed".to_owned(), |ms| ms.to_string()),
+        enrollment_ms.map_or_else(|| "not-performed".to_owned(), |ms| ms.to_string()),
+        first_read_ms,
+        expected_sha256.is_some()
     );
     Ok(())
 }

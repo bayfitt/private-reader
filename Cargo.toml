@@ -53,3 +53,6 @@ incremental = false
 [profile.lab.package.private-reader-gpu]
 opt-level = 1
 incremental = true
+
+[patch.crates-io]
+krilla = { path = "vendor/krilla" }

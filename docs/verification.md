@@ -138,8 +138,8 @@ For the router matrix, use the [two-ISP lab](../tools/reader-lab/isp/README.md) 
     set -eu
     sdk="$HOME/.local/share/private-reader-android-emulator/sdk"
     test -x "$sdk/platform-tools/adb"
-    export HOME="$(mktemp -d)"
-    lab="$HOME/.local/share/private-reader-android-emulator"
+    export READER_LAB_ROOT="$(mktemp -d)"
+    lab="$READER_LAB_ROOT"
     mkdir -p "$lab/lab"
     chmod 700 "$lab/lab"
     ln -s "$sdk" "$lab/sdk"
@@ -154,3 +154,19 @@ For the router matrix, use the [two-ISP lab](../tools/reader-lab/isp/README.md) 
         -- "$replay" --two-isp "$wifi"
 )
 ```
+
+### Reader 0.7.10 idle replay
+
+The same client can keep its authenticated UDP socket open through a real idle interval, refresh transport keys on the next read, and verify an encrypted response. The fixture checks the source port, sends no packets while idle, and aborts if the client requests Tor. Use separate disposable loopback namespaces for parallel runs.
+
+```sh
+cd headscale_mini
+cargo build --locked -p reader-client --example cached_reopen
+export replay="$(realpath "${CARGO_TARGET_DIR:-target}/debug/examples/cached_reopen")"
+unshare --user --map-root-user --net -- sh -eu -c '
+    ip link set dev lo up
+    "$replay" --idle v6 120
+'
+```
+
+The fixture accepts either `v4` or `v6` and an idle interval from 1 to 1,800 seconds.

@@ -46,7 +46,14 @@ public final class ConnectionDiagnosticsFormatterTest {
                 + "\n+66ms Connection stage · direct UDP handshake started"
                 + "\n+68ms Connection stage · direct UDP handshake completed · 2 ms"
                 + "\n+73ms Enrollment status · enrolled"
-                + "\n+92ms WireGuard HTTP 200 · 222 bytes · 36 ms");
+                + "\n+92ms WireGuard HTTP 200 · 222 bytes · 36 ms"
+                + "\n+105ms Tor wake · DirectTimeout"
+                + "\n+207ms Tor wake · RelayAfterTimeout"
+                + "\n+315ms Tor wake · host=10.0.0.5");
+        check(diagnostics.contains("Tor wake · DirectTimeout")
+                && diagnostics.contains("Tor wake · RelayAfterTimeout"),
+                "a route refresh and a relay data path have distinct reasons");
+        check(!diagnostics.contains("10.0.0.5"), "Tor wake events reject raw network details");
         check(diagnostics.contains("Private Reader app log"), "app log header included");
         check(diagnostics.contains("App version: 0.6.9 (29)"), "app version included");
         check(diagnostics.contains("Server mode: paired private WireGuard"), "paired mode included");
@@ -102,6 +109,42 @@ public final class ConnectionDiagnosticsFormatterTest {
                 "current request statuses are preserved in recent events");
         check(routeAndRequestStatuses.contains("Enrollment status: unknown"),
                 "missing native enrollment status is explicitly unknown");
+
+        String routeRefreshEvents = ConnectionDiagnosticsFormatter.format(null, "time", "0.7.1", 35,
+                "paired private WireGuard", network("Wi-Fi", "", true, false), "", 35,
+                new String[]{"+10ms Signed relay configuration refreshed",
+                        "+11ms Signed relay configuration unavailable",
+                        "+12ms Signed relay configuration rejected"}, null);
+        check(routeRefreshEvents.contains("Signed relay configuration refreshed")
+                        && routeRefreshEvents.contains("Signed relay configuration unavailable")
+                        && routeRefreshEvents.contains("Signed relay configuration rejected"),
+                "route refresh outcomes are shown without exposing profile bytes");
+
+        String[] activeRouteStatuses = {
+                "Recovering the direct route over Nostr",
+                "Nostr could not restore the direct route",
+                "Connecting to an encrypted DERP relay",
+                "DERP relay unavailable",
+                "Tor route refresh · device already enrolled",
+                "Direct WireGuard · IPv4 UDP · cached lease · Tor off",
+                "Direct WireGuard · IPv6 UDP · new lease · Tor off",
+                "Tor WireGuard relay · same signed hub membership · Tor active",
+                "DERP WireGuard relay · cached hub membership · Tor off"
+        };
+        for (String route : activeRouteStatuses) {
+            String activeRoute = ConnectionDiagnosticsFormatter.format(
+                    snapshot(new String[]{route, "Waiting", "Waiting"},
+                                    new int[]{ReaderConnectionStatus.WORKING,
+                                            ReaderConnectionStatus.WAITING,
+                                            ReaderConnectionStatus.WAITING},
+                                    new long[]{1_250, 0, 0},
+                                    new String[]{"  0.1s  Connection · " + route}, false),
+                    "time", "0.7.1", 35, "paired private WireGuard",
+                    network("Wi-Fi", "", true, false), route, 35, null, null);
+            check(activeRoute.contains("Connection: " + route + " (working, 1.3 s)")
+                            && activeRoute.contains("Connection · " + route),
+                    "active route status and event remain visible: " + route);
+        }
 
         String cachedFailure = ConnectionDiagnosticsFormatter.format(
                 snapshot(labels, new int[]{ReaderConnectionStatus.COMPLETE,
@@ -162,19 +205,34 @@ public final class ConnectionDiagnosticsFormatterTest {
         String[] safeConnectionStages = {
                 "Connection stage · cached UDP handshake started",
                 "Connection stage · Tor registration started",
+                "Connection stage · Tor route refresh started",
                 "Connection stage · direct UDP handshake started",
                 "Connection stage · Tor relay authorization started",
+                "Connection stage · Nostr route recovery started",
+                "Connection stage · DERP WireGuard handshake started",
                 "Connection stage · cached UDP handshake completed · 27 ms",
                 "Connection stage · cached UDP handshake unavailable · 31 ms",
                 "Connection stage · Tor registration completed · 38 ms",
                 "Connection stage · Tor registration failed · 41 ms",
+                "Connection stage · Tor route refresh completed · 42 ms",
+                "Connection stage · Tor route refresh unavailable · 43 ms",
+                "Connection stage · Tor route refresh failed · 44 ms",
                 "Connection stage · direct UDP handshake completed · 45 ms",
                 "Connection stage · direct UDP handshake timed out · 49 ms",
                 "Connection stage · direct UDP handshake unavailable · 53 ms",
+                "Connection stage · WireGuard key refresh completed · 105 ms",
+                "Connection stage · Existing WireGuard path check failed · 1801 ms",
+                "Connection stage · Nostr restored direct WireGuard · 18 ms",
+                "Connection stage · Nostr route recovery unavailable · 19 ms",
+                "Connection stage · DERP WireGuard handshake completed · 20 ms",
+                "Connection stage · DERP WireGuard handshake unavailable · 21 ms",
                 "Connection stage · Tor relay connected · 57 ms",
                 "Connection stage · Tor relay timed out · 61 ms",
                 "Connection stage · Tor relay authorization rejected · 65 ms",
                 "Connection stage · Tor relay unavailable · 69 ms",
+                "Connection stage · in-tunnel TCP connected · 10 ms",
+                "Connection stage · HTTP first response byte · 25 ms",
+                "Connection stage · HTTP response complete · 57 ms",
                 "Connection stage · HTTP request failed · 73 ms"
         };
         for (String stage : safeConnectionStages) {

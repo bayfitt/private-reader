@@ -9,6 +9,7 @@ final class ReaderSettings {
     static final int TEMPERATURE_STEPS = 10000;
     static final int DEFAULT_COLUMN_GAP = 10;
     static final int MAX_COLUMN_GAP = 32;
+    private static final int[] TEMPERATURE_MARKS = {MIN_KELVIN, 2300, 4000, MAX_KELVIN};
 
     private static final double RED_RECIPROCAL = 1.0 / MIN_KELVIN;
     private static final double WHITE_RECIPROCAL = 1.0 / MAX_KELVIN;
@@ -49,6 +50,22 @@ final class ReaderSettings {
     static int fromPreviousSlider(int progress) {
         if (progress >= 8500) return MAX_KELVIN;
         return kelvinAt(Math.round(progress * TEMPERATURE_STEPS / 8500f));
+    }
+
+    // Each third of the track covers one temperature band. The profile still stores
+    // reciprocal position, so adjusting the track leaves saved colors reproducible.
+    static int menuKelvinAt(double fraction) {
+        double scaled = Math.max(0, Math.min(1, fraction)) * 3;
+        int band = Math.min(2, (int) scaled);
+        return (int) Math.round(TEMPERATURE_MARKS[band] +
+                (scaled - band) * (TEMPERATURE_MARKS[band + 1] - TEMPERATURE_MARKS[band]));
+    }
+
+    static double menuTemperatureFraction(double kelvin) {
+        double bounded = Math.max(MIN_KELVIN, Math.min(MAX_KELVIN, kelvin));
+        int band = bounded <= TEMPERATURE_MARKS[1] ? 0 : bounded <= TEMPERATURE_MARKS[2] ? 1 : 2;
+        return (band + (bounded - TEMPERATURE_MARKS[band]) /
+                (TEMPERATURE_MARKS[band + 1] - TEMPERATURE_MARKS[band])) / 3;
     }
 
     static int clampColumnGap(int dp) {

@@ -22,6 +22,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import org.json.JSONObject;
+import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -39,7 +41,6 @@ import java.util.concurrent.Executors;
 final class ReaderUpdates {
     static final int PERIODIC=641, CHECK=642, DOWNLOAD=643, INSTALL=644, MANUAL_CHECK=645;
     private static final long IDLE=15*60_000L;
-    private static final long MAX_APK=256L*1024*1024;
     private static final ExecutorService worker=Executors.newSingleThreadExecutor();
     private static ReaderUpdates instance;
 
@@ -49,7 +50,6 @@ final class ReaderUpdates {
     }
 
     private final Context app;
-    private final WireReaderAccess access;
     private final SharedPreferences prefs;
     private final File apk;
     private final Handler ui=new Handler(Looper.getMainLooper());
@@ -65,7 +65,6 @@ final class ReaderUpdates {
 
     private ReaderUpdates(Context app) {
         this.app=app;
-        access=WireReaderAccess.forContext(app);
         prefs=app.getSharedPreferences("reader_updates",Context.MODE_PRIVATE);
         apk=new File(app.getFilesDir(),"reader-update.apk");
     }
@@ -95,9 +94,11 @@ final class ReaderUpdates {
     }
 
     private void schedule(int id,long delay) {
-        if(jobs().getPendingJob(id)==null) jobs().schedule(job(id)
-            .setRequiredNetworkType(id==DOWNLOAD?JobInfo.NETWORK_TYPE_UNMETERED:JobInfo.NETWORK_TYPE_ANY)
-            .setMinimumLatency(delay).build());
+        if(jobs().getPendingJob(id)!=null)return;
+        JobInfo.Builder task=job(id).setMinimumLatency(delay);
+        if(id==INSTALL)task.setRequiresDeviceIdle(delay>0);
+        else task.setRequiredNetworkType(id==DOWNLOAD?JobInfo.NETWORK_TYPE_UNMETERED:JobInfo.NETWORK_TYPE_ANY);
+        if(jobs().schedule(task.build())!=JobScheduler.RESULT_SUCCESS)changed("Android could not schedule the update. Tap Check for updates to retry.");
     }
 
     void foreground(boolean on) {
@@ -109,15 +110,8 @@ final class ReaderUpdates {
         }
     }
 
-    void addressChanged() {
-        jobs().cancel(DOWNLOAD);
-        jobs().cancel(INSTALL);
-        jobs().cancel(CHECK);
-        jobs().cancel(MANUAL_CHECK);
-        changed("");
-        prefs.edit().remove("last_attempt").remove("last_check").apply();
-        if(automatic()) schedule(CHECK,0);
-    }
+    // The public APK and its update schedule are independent of the private library.
+    void addressChanged() {}
 
     boolean automatic() {return prefs.getBoolean("automatic",false);}
 
@@ -132,7 +126,7 @@ final class ReaderUpdates {
         }
     }
 
-    void checkNow() {schedule(MANUAL_CHECK,0);}
+    void checkNow() {changed("Checking GitHub Releases…"); schedule(MANUAL_CHECK,0);}
 
     void observe(Runnable refresh) {observer=new WeakReference<>(refresh);refresh.run();}
 
@@ -178,8 +172,8 @@ final class ReaderUpdates {
     int progressPercent() {return ProgressUnits.percent(progressDone,progressTotal);}
 
     boolean available() {
-        try{return access.settings().hubId.equals(prefs.getString("origin",""))
-            && prefs.getInt("version",0)>installedVersion()&&!prefs.getBoolean("paused",true);}
+        try{return ReaderRelease.REPO.equals(prefs.getString("origin",""))
+            && ReaderRelease.version(prefs.getString("version_name",""))>ReaderRelease.version(installedName());}
         catch(Exception error){return false;}
     }
 
@@ -213,7 +207,9 @@ final class ReaderUpdates {
             }
             catch(Exception error){
                 if(!work.stopped()) {
-                    changed(id==DOWNLOAD?"Download interrupted. Waiting to retry.":"Update check unavailable");
+                    changed(id==DOWNLOAD?"Update download interrupted. Waiting for an unmetered connection to retry.":
+                        id==INSTALL?"Android could not install the verified update. Tap Install update to retry.":
+                        "GitHub Releases check failed. Check the connection and tap Check for updates.");
                     retry=id==DOWNLOAD;
                 } else changed("");
             }
@@ -225,27 +221,28 @@ final class ReaderUpdates {
         // PERIODIC and CHECK may both be queued at startup. One attempt is
         // sufficient, including a 404. A user-requested check is never gated.
         if((id==PERIODIC || id==CHECK) && (!automatic()||!checkDue()))return;
-        WireReaderAccess.Settings selected=access.settings();
-        if(selected.hubId.isEmpty()){changed("Set a signed Tor address to check for updates");return;}
+        if(id==INSTALL) {
+            boolean manual=prefs.getBoolean("install_now",false);
+            if(ready()&&(manual||automatic())) {
+                ReaderRelease saved=new ReaderRelease(new JSONObject(prefs.getString("asset","{}")));
+                install(saved,manual,work);
+            }
+            return;
+        }
+        if(id==DOWNLOAD && !automatic() && !prefs.getBoolean("manual",false))return;
         progressDone=0;
         progressTotal=1;
         progressVisible=true;
         status="Checking for updates… · 0 / 1 manifest · 0%";
         notifyObserver();
         prefs.edit().putLong("last_attempt",System.currentTimeMillis()).apply();
-        Release release=check(selected,work);
-        if(release.version<=installedVersion()||release.paused) {
-            changed(release.paused?"Updates paused by the server":"App is up to date");
-            return;
-        }
-        if(id==INSTALL) {
-            changed("");
-            boolean manual=prefs.getBoolean("install_now",false);
-            if(ready()&&(manual||automatic())) install(release,manual,work);
+        ReaderRelease release=check(work);
+        if(ReaderRelease.version(release.name)<=ReaderRelease.version(installedName())) {
+            changed("App is up to date");
             return;
         }
         if(id==DOWNLOAD && !ready()&&(automatic()||prefs.getBoolean("manual",false))) {
-            if(!download(selected,release,work))return;
+            if(!transfer(release,work))return;
         }
         if(ready()) {
             changed("Update ready to install");
@@ -256,85 +253,104 @@ final class ReaderUpdates {
         }
     }
 
-    private Release check(WireReaderAccess.Settings selected,Work work) throws Exception {
-        try(ReaderUpdatePipe pipe=new ReaderUpdatePipe(access,selected,"release",work)) {
-            if(pipe.code()!=200)throw new IOException("Update service unavailable");
+    private HttpsURLConnection open(String address,long offset,Work work) throws Exception {
+        URL url=new URL(address);
+        for(int hops=0;hops<=4;hops++) {
+            work.check();
+            if(!ReaderRelease.allowed(url))throw new IOException("Unexpected release host");
+            HttpsURLConnection conn=(HttpsURLConnection)url.openConnection();
+            work.open(conn);
+            boolean returned=false;
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent","Private-Reader-Android");
+                conn.setRequestProperty("Accept-Encoding","identity");
+                if(offset>0)conn.setRequestProperty("Range","bytes="+offset+"-");
+                int code=conn.getResponseCode();
+                if(code==301||code==302||code==303||code==307||code==308) {
+                    String next=conn.getHeaderField("Location");
+                    if(next==null)throw new IOException("Invalid release redirect");
+                    url=new URL(url,next);
+                    continue;
+                }
+                returned=true;
+                return conn;
+            } finally {if(!returned)conn.disconnect();}
+        }
+        throw new IOException("Too many release redirects");
+    }
+
+    private ReaderRelease check(Work work) throws Exception {
+        HttpsURLConnection pipe=open(ReaderRelease.LATEST,0,work);
+        try {
+            if(pipe.getResponseCode()!=200)throw new IOException("GitHub Releases unavailable");
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();
-            InputStream in=pipe.input();
-            byte[] buffer=new byte[1024];
-            for(int read;(read=in.read(buffer))!=-1;) {
-                if(bytes.size()+read>2048)throw new IOException("Invalid update metadata");
-                bytes.write(buffer,0,read);
+            try(InputStream in=pipe.getInputStream()) {
+                byte[] buffer=new byte[8192];
+                for(int n;(n=in.read(buffer))!=-1;) {
+                    work.check();
+                    if(bytes.size()+n>512*1024)throw new IOException("Invalid release metadata");
+                    bytes.write(buffer,0,n);
+                }
             }
-            Release release=new Release(new JSONObject(bytes.toString("UTF-8")));
-            if(access.settings()!=selected||work.stopped())throw new InterruptedException();
-            boolean same=selected.hubId.equals(prefs.getString("origin",""))
-                &&release.version==prefs.getInt("version",0)
+            JSONObject metadata=new JSONObject(bytes.toString("UTF-8"));
+            ReaderRelease release=new ReaderRelease(metadata);
+            work.check();
+            boolean same=ReaderRelease.REPO.equals(prefs.getString("origin",""))
+                &&release.name.equals(prefs.getString("version_name",""))
                 &&release.sha.equals(prefs.getString("digest",""));
             SharedPreferences.Editor saved=prefs.edit();
             if(!same) {
                 if(apk.exists()&&!apk.delete())throw new IOException("Could not clear replaced update");
-                saved.putBoolean("verified",false);
+                saved.putBoolean("verified",false).remove("install_now");
             }
-            saved.putString("origin",selected.hubId).putString("digest",release.sha)
-                .putInt("version",release.version).putBoolean("paused",release.paused)
+            // Retain only the fields needed to re-verify an offline install.
+            JSONObject asset=new JSONObject().put("state","uploaded").put("size",release.size)
+                .put("digest","sha256:"+release.sha).put("name","Private-Reader.apk")
+                .put("browser_download_url",release.url);
+            JSONObject cached=new JSONObject().put("tag_name",metadata.getString("tag_name"))
+                .put("draft",false).put("prerelease",false).put("assets",new org.json.JSONArray().put(asset));
+            saved.putString("origin",ReaderRelease.REPO).putString("digest",release.sha)
+                .putString("version_name",release.name).putString("asset",cached.toString())
                 .putLong("last_check",System.currentTimeMillis()).apply();
             return release;
-        }
+        } finally {pipe.disconnect();}
     }
 
-    private boolean download(WireReaderAccess.Settings selected,Release release,Work work) throws Exception {
-        for(int attempt=0;;attempt++) {
-            try{return transfer(selected,release,work);}
-            catch(IOException error) {
-                work.check();
-                if(attempt>=1||!unmetered()||access.settings()!=selected)throw error;
-                Thread.sleep(1500);
-            }
-        }
-    }
-
-    private boolean transfer(WireReaderAccess.Settings selected,Release release,Work work) throws Exception {
-        if(apk.length()!=release.size) {
-        String resource=release.version+"/"+release.sha;
-        for(;;) {
-            work.check();
-            if(!unmetered())throw new IOException("Waiting for an unmetered connection");
-            if(access.settings()!=selected)throw new InterruptedException();
-            try(ReaderUpdatePipe join=new ReaderUpdatePipe(access,selected,"join/"+resource,work)) {
-                int code=join.code();
-                if(code==200)break;
-                if(code!=202)throw new IOException("Update slot unavailable");
-                changed("Waiting in update queue · "+join.header("X-Queue-Position"));
-            }
-            Thread.sleep(6000);
-        }
-        long size=apk.length();
-        if(size>release.size && !apk.delete())throw new IOException("Could not reset update");
+    private boolean transfer(ReaderRelease release,Work work) throws Exception {
+        if(!unmetered())throw new IOException("Waiting for an unmetered connection");
+        if(apk.length()>release.size && !apk.delete())throw new IOException("Could not reset update");
         long offset=apk.length();
         if(offset<release.size) {
-            byteProgress("Downloading update",offset,release.size,true);
-            try(ReaderUpdatePipe download=new ReaderUpdatePipe(access,selected,"apk/"+resource+"/"+offset,work)) {
-                if(download.code()!=200 || !Long.toString(release.size-offset).equals(download.header("Content-Length")))
-                    throw new IOException("Incorrect update transfer length");
-                try(FileOutputStream out=new FileOutputStream(apk, true)) {
-                    byte[] block=new byte[32768];
-                    InputStream in=download.input();
-                    for(long remaining=release.size-offset;remaining>0;) {
+            HttpsURLConnection download=open(release.url,offset,work);
+            try {
+                int code=download.getResponseCode();
+                if(code==200)offset=0;
+                else if(code!=206||!("bytes "+offset+"-"+(release.size-1)+"/"+release.size)
+                    .equals(download.getHeaderField("Content-Range")))
+                    throw new IOException("Incorrect update range");
+                long length=download.getContentLengthLong();
+                if(length>=0 && length!=release.size-offset)throw new IOException("Incorrect update length");
+                byteProgress("Downloading update",offset,release.size,true);
+                try(InputStream in=download.getInputStream();FileOutputStream out=new FileOutputStream(apk,offset>0)) {
+                    byte[] block=new byte[65536];
+                    while(offset<release.size) {
                         work.check();
-                        if(!unmetered()||access.settings()!=selected)throw new IOException("Update connection changed");
-                        int count=in.read(block,0,(int)Math.min(remaining,block.length));
+                        if(!automatic()&&!prefs.getBoolean("manual",false))throw new InterruptedException();
+                        if(!unmetered())throw new IOException("Update connection changed");
+                        int count=in.read(block,0,(int)Math.min(release.size-offset,block.length));
                         if(count<0)throw new IOException("Incomplete update");
-                        if(count==0)continue;
                         out.write(block,0,count);
                         offset+=count;
-                        remaining-=count;
                         byteProgress("Downloading update",offset,release.size,false);
                     }
+                    if(in.read()!=-1)throw new IOException("Unexpected update bytes");
                     out.getFD().sync();
                 }
-            }
-        }
+            } finally {download.disconnect();}
         }
         if(!verify(release,work)) {
             if(!apk.delete()&&apk.exists())throw new IOException("Could not remove invalid APK");
@@ -343,7 +359,6 @@ final class ReaderUpdates {
             return false;
         }
         work.check();
-        if(access.settings()!=selected)throw new InterruptedException();
         prefs.edit().putBoolean("verified",true).putBoolean("manual",false).apply();
         return true;
     }
@@ -355,6 +370,10 @@ final class ReaderUpdates {
         return capabilities!=null&&capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
     }
 
+    private String installedName() throws PackageManager.NameNotFoundException {
+        return app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionName;
+    }
+
     private int installedVersion() throws PackageManager.NameNotFoundException {
         return app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionCode;
     }
@@ -364,7 +383,7 @@ final class ReaderUpdates {
         return info.signatures;
     }
 
-    private boolean verify(Release release,Work work) throws Exception {
+    private boolean verify(ReaderRelease release,Work work) throws Exception {
         if(apk.length()!=release.size)return false;
         MessageDigest digest=MessageDigest.getInstance("SHA-256");
         try(FileInputStream in=new FileInputStream(apk)) {
@@ -386,7 +405,7 @@ final class ReaderUpdates {
         PackageInfo candidate=manager.getPackageArchiveInfo(apk.getAbsolutePath(),flags);
         Signature[] installed=signers(manager.getPackageInfo(app.getPackageName(),flags));
         return candidate!=null&&app.getPackageName().equals(candidate.packageName)
-            &&candidate.versionCode==release.version&&candidate.versionCode>installedVersion()
+            &&release.name.equals(candidate.versionName)&&candidate.versionCode>installedVersion()
             &&installed!=null&&installed.length>0&&Arrays.equals(installed,signers(candidate));
     }
 
@@ -395,7 +414,7 @@ final class ReaderUpdates {
         return visible?IDLE:Math.max(0,IDLE-Math.max(0,elapsed));
     }
 
-    private void install(Release release,boolean manual,Work work) throws Exception {
+    private void install(ReaderRelease release,boolean manual,Work work) throws Exception {
         if(!manual&&(visible||remainingIdle()>0)){changed("Update ready to install");return;}
         PackageManager manager=app.getPackageManager();
         if(!manager.canRequestPackageInstalls()){changed("Allow update installation in Android");return;}
@@ -465,10 +484,10 @@ final class ReaderUpdates {
     }
 
     static final class Work {
-        private ReaderLocalConnection opened;
+        private HttpsURLConnection opened;
         private volatile boolean stopped;
         boolean stopped(){return stopped;}
-        synchronized void open(ReaderLocalConnection connection) {
+        synchronized void open(HttpsURLConnection connection) {
             opened=connection;
             if(stopped)connection.disconnect();
         }
@@ -476,28 +495,4 @@ final class ReaderUpdates {
         void check() throws InterruptedException {if(stopped||Thread.currentThread().isInterrupted())throw new InterruptedException();}
     }
 
-    private static final class ReaderUpdatePipe implements AutoCloseable {
-        final ReaderLocalConnection connection;
-        ReaderUpdatePipe(WireReaderAccess access,WireReaderAccess.Settings selected,String path,Work work)throws IOException {
-            connection=access.update(selected,path);
-            work.open(connection);
-        }
-        int code() throws IOException{return connection.getResponseCode();}
-        String header(String name){return connection.getHeaderField(name);}
-        InputStream input() throws IOException{return connection.getInputStream();}
-        @Override public void close(){connection.disconnect();}
-    }
-
-    private static final class Release {
-        final int version;
-        final long size;
-        final String name,sha;
-        final boolean paused;
-        Release(JSONObject value) throws Exception {
-            version=value.getInt("version_code");size=value.getLong("size");
-            name=value.getString("version_name");sha=value.getString("sha256");paused=value.getBoolean("paused");
-            if(version<1||size<1||size>MAX_APK||!sha.matches("[0-9a-f]{64}")||!name.matches("[0-9.]{1,32}"))
-                throw new IOException("Invalid update metadata");
-        }
-    }
 }

@@ -12,25 +12,54 @@ Use the public download above only for its matching site. A different operator m
 
 - The operator saves an encrypted pending invitation and serial before asking the broker to commit it. If an acknowledgment is lost, **Check again** uses the saved operation. Do not mint a second code to resolve an uncertain first request.
 - The broker authenticates the request, updates the durable registry and refreshes Arti’s restricted discovery configuration in the running process. The writable disk has one writer. Routine invitation changes do not edit a running VM’s disk from the host.
-- A code can register one device. After registration the device uses its own credentials and a renewable lease. Losing the local keys requires a replacement invitation. A shared APK update preserves them when installed in place.
+- A code registers one device. An enrolled device uses its own credentials and a signed authorization that remains valid until revoked. Install APK updates in place to preserve those credentials. The first connection after a legacy lease expires can verify the existing identity with the broker, using the same enrollment. Losing the local keys requires a replacement invitation.
 - Revocation blocks future enrollment or removes the active peer. Wait for **hub confirmation**. A pending revocation is not a verified cutoff. Other peers retain their tunnels.
 - The console associates a human-entered name with a serial, registration, renewals and coarse device activity. Protect that information. Existing copies, exports or screenshots cannot be recalled.
 
 ## Operations and recovery
 
-The [runtime](../headscale_mini/operator/src/bin/reader-runtime.rs) supervises the broker and the separate content path. Local management is authenticated with the installed operator key. Keep the dashboard socket private. Only the trusted proxy may supply identity headers. Keep backups, site configuration, the signing root, management seed, encrypted pending codes, invite vault key, service identity and state disk outside the repository and Nix store. Protect the Android signing key separately.
+### Current Asterinas deployment
 
-For an existing offline deployment, make a consistent backup during planned downtime and verify the backup hashes before migration. The [offline migration helper](../headscale_mini/operator/src/bin/reader-enable-live.rs) pins the management public key. Run it only against an offline copy under a private directory. It will not stop or start system services. Boot the candidate with its own matching root manifest pin, preserve existing identities and compare the catalog and signed status. If commissioning fails, stop the failed instance and roll back the matching binaries, pins and offline state together. Never start a backup with the same live service identity.
+The current deployed path supervises an Asterinas VM running the Tor broker.
+The VM reads a pinned PuzzleFS image. A small host bridge hands it UDP
+traffic, and a host-side PDF worker renders requests. Direct UDP is the
+preferred route; Tor can relay WireGuard traffic under the same enrollment
+when UDP is unavailable. These details describe the existing Asterinas
+deployment and its operator runtime, not the one-image Hermit guest. See the
+[Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
+for the candidate architecture, isolated rehearsal, cutover gates, and
+single-writer migration procedure. Keep Asterinas serving production until
+those gates are verified; the existence of a Hermit build target does not
+mean the deployed service has been switched.
 
-After new invitations or revocations have been accepted, rolling the registry back to an old backup can revive spent credentials. Reconcile later operations before resuming enrollment.
+Local management is authenticated with the installed operator key. Keep the dashboard socket private. Only the trusted proxy may supply identity headers. Keep backups, site configuration, the signing root, management seed, encrypted pending codes, invite vault key, service identity and state disk outside the repository and Nix store. Protect the Android signing key separately.
+
+On Debian, the operator keeps names, serials, event history, pending actions, invite epochs and encrypted invitation records in the private embedded Turso database `reader-operator.db` inside the operator base directory. It starts no database listener and connects to no remote database. The first successful open imports existing `names.json` and `invite-epoch.json` state, then removes those legacy files. Keep the separately protected `invite.vault` key file alongside the database in private backups. A pending offline change is journaled in the database and must be reconciled against the stopped guest before the service is switched to live mode.
+
+For an existing offline Asterinas deployment, make a consistent backup during
+planned downtime and verify the backup hashes before migration. The
+[offline migration helper](../headscale_mini/operator/src/bin/reader-enable-live.rs)
+pins the management public key. Run it only against an offline copy under a
+private directory; it does not stop or start system services. For a Hermit
+production cutover, follow the separate freeze, stop, state-transfer, verify,
+and rollback sequence in the Hermit guide. A parallel Hermit rehearsal must
+use disposable state and different onion and WireGuard identities. Never run
+two guests with the same live state or service identity.
+
+After new invitations or revocations have been accepted, rolling the registry
+back to an old backup can revive spent credentials. Preserve the current
+operator event history and reconcile every later invitation, spent serial,
+revocation, device enrollment, and route-profile update before resuming
+enrollment. If the changes cannot be reconciled, leave enrollment frozen and
+do not start a guest from the stale registry.
 
 ## What to check when reading stalls
 
 | Observation | Next check |
 | --- | --- |
 | An existing reader works but a new pass stalls | Allow time for Arti to publish the updated descriptor. Check the Tor publication indicator separately from the signed local management status. |
-| Reader shows Tor WireGuard relay | Direct UDP did not establish a usable route. Test a fresh passage and inspect the route in Access. A saved screen alone is inconclusive. |
-| The catalog opens with a broker outage | Check that a previously unopened passage loads. A valid cached lease still needs the Hermit hub and a usable direct route. |
+| Reader shows Tor WireGuard relay | The current WireGuard packets are traveling over Tor. Access shows route refreshes separately from relayed reads. Open a fresh passage to test direct UDP again. |
+| The catalog opens during a guest outage | The app can open its local cache. A previously uncached passage needs a running content hub and a usable transport. |
 | Access remains pending | Refresh the console and retry the pending action using the same serial. Check signed confirmation and the generation applied by the hub. |
 | User lost app data | Revoke the old serial and issue a new invitation. An APK download cannot restore device keys. |
 

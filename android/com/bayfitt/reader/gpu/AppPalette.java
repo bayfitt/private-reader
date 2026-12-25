@@ -14,6 +14,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.util.StateSet;
 import android.view.Gravity;
@@ -37,9 +38,10 @@ import org.json.JSONException;
 
 final class AppPalette {
     final boolean light;
-    final int background, panel, ink, quiet, track, marker, chapterMarker;
-    private final int controlInk, sliderTrack;
+    final int background, panel, ink, quiet, track, marker, chapterMarker, menuActionInk;
+    private final int controlInk, sliderTrack, menuPanel, menuStatus;
     private final WeakHashMap<View,Boolean> styled = new WeakHashMap<>();
+    private static final WeakHashMap<SeekBar,GradientDrawable> gradientTracks = new WeakHashMap<>();
 
     final JSONObject nativeColors;
 
@@ -60,6 +62,16 @@ final class AppPalette {
         track = mix(background, ink, 0.36f);
         controlInk = minimumContrast(ink, background, light ? Color.BLACK : Color.WHITE, 4.5f);
         sliderTrack = minimumContrast(mix(background, controlInk, 0.55f), background, controlInk, 3.2f);
+        int surfaceAccent = mix(ink, Color.rgb(255 - Color.red(marker),
+                255 - Color.green(marker), 255 - Color.blue(marker)), 0.20f);
+        int raised = mix(background, surfaceAccent, light ? 0.08f : 0.12f);
+        menuPanel = minimumContrast(raised, light ? Color.BLACK : Color.WHITE,
+                light ? Color.WHITE : Color.BLACK, 4.7f);
+        menuStatus = minimumContrast(mix(quiet, marker, 0.52f), background,
+                light ? Color.BLACK : Color.WHITE, 4.5f);
+        JSONArray actions = nativeColors.optJSONArray("menu_button");
+        menuActionInk = minimumContrast(actions == null ? 0xffffcc24 : rgb(actions), menuPanel,
+                light ? Color.BLACK : Color.WHITE, 4.6f);
     }
 
     private static int rgb(JSONArray rgb) {
@@ -189,6 +201,31 @@ final class AppPalette {
         return slider;
     }
 
+    static void gradientTrack(SeekBar slider, int[] colors) {
+        if (colors == null || colors.length < 2) return;
+        GradientDrawable previous = gradientTracks.get(slider);
+        if (previous != null) {
+            previous.setColors(colors);
+            return;
+        }
+        Context context = slider.getContext();
+        int radius = dp(context, 2);
+        GradientDrawable spectrum = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors);
+        spectrum.setCornerRadius(radius);
+        ColorDrawable transparent = new ColorDrawable(Color.TRANSPARENT);
+        LayerDrawable rail = new LayerDrawable(new Drawable[]{spectrum,
+                new ClipDrawable(transparent, Gravity.LEFT, ClipDrawable.HORIZONTAL)});
+        rail.setId(0, android.R.id.background);
+        rail.setId(1, android.R.id.progress);
+        rail.setLayerHeight(0, dp(context, 5));
+        rail.setLayerHeight(1, dp(context, 5));
+        rail.setLayerGravity(0, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        rail.setLayerGravity(1, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        slider.setProgressDrawable(rail);
+        slider.setSplitTrack(false);
+        gradientTracks.put(slider, spectrum);
+    }
+
     void setWindow(Window window) {
         if (window == null) return;
         window.setStatusBarColor(background);
@@ -205,31 +242,72 @@ final class AppPalette {
         apply(window.getDecorView());
     }
 
-    void dialog(Dialog dialog) {
+    void dialog(Dialog dialog, ReaderMenu menu) {
         Window window=dialog.getWindow();
         if(window==null)return;
         window.setBackgroundDrawable(new ColorDrawable(panel));
         View decor=window.getDecorView();
-        apply(decor);
-        decor.getViewTreeObserver().addOnGlobalLayoutListener(()->apply(decor));
+        apply(decor, menu);
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(()->apply(decor, menu));
+    }
+
+    private Drawable actionButton(Context context, int fill) {
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(fill);
+        surface.setCornerRadius(dp(context, 8));
+        if (!light) surface.setStroke(dp(context, 1), mix(fill, controlInk, 0.27f));
+        int ripple = (controlInk & 0x00ffffff) | 0x30000000;
+        return new RippleDrawable(ColorStateList.valueOf(ripple), surface, null);
     }
 
     void apply(View view) {
+        ReaderMenu menu = null;
+        for (View at = view; at != null;
+             at = at.getParent() instanceof View ? (View) at.getParent() : null) {
+            if (at instanceof ReaderMenu) {
+                menu = (ReaderMenu) at;
+                break;
+            }
+        }
+        apply(view, menu);
+    }
+
+    private void apply(View view, ReaderMenu menu) {
         if (view instanceof ReadingPreview) return;
-        boolean staleText=view instanceof TextView&&((TextView)view).getTextColors().getDefaultColor()!=ink;
+        if (view instanceof ReaderMenu) menu = (ReaderMenu) view;
+        if (menu != null && view.getVisibility() == View.GONE) return;
+        boolean action = view instanceof Button && !(view instanceof CompoundButton);
+        boolean menuAction = menu != null && action;
+        int textInk = view instanceof ReaderMenu.StatusValue ? menuStatus : menuAction ? menuActionInk : ink;
+        boolean staleText = view instanceof TextView
+                && ((TextView) view).getTextColors().getDefaultColor() != textInk;
         if (styled.put(view, Boolean.TRUE) == null||staleText) {
             ColorStateList inkTint=ColorStateList.valueOf(ink);
             if (view instanceof TextView) {
                 TextView text=(TextView)view;
                 text.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[0]},
-                        new int[]{quiet,ink}));
+                        new int[]{quiet,textInk}));
                 text.setHintTextColor(quiet);
                 text.setLinkTextColor(ink);
                 text.setHighlightColor(track);
-                text.setCompoundDrawableTintList(inkTint);
+                if (!(view instanceof ClipboardActionButton)) text.setCompoundDrawableTintList(inkTint);
             }
-            if (view instanceof Button && !(view instanceof CompoundButton)) {
-                view.setBackgroundTintList(ColorStateList.valueOf(panel));
+            if (view instanceof ClipboardActionButton) {
+                int endpoint=light?Color.BLACK:Color.WHITE;
+                ((ClipboardActionButton)view).setIconColors(
+                    minimumContrast(0xff00bde9,panel,endpoint,3.0f),
+                    minimumContrast(0xffffa000,panel,endpoint,3.0f));
+            }
+            if (action) {
+                view.setBackgroundTintList(null);
+                view.setBackground(actionButton(view.getContext(), menuAction ? menuPanel : panel));
+                view.setStateListAnimator(null);
+                view.setElevation(dp(view.getContext(), 1.5f));
+                if(Build.VERSION.SDK_INT>=28){
+                    int shadow=light?Color.BLACK:controlInk;
+                    view.setOutlineAmbientShadowColor(shadow);
+                    view.setOutlineSpotShadowColor(shadow);
+                }
             } else if (view instanceof EditText || view instanceof Spinner) {
                 view.setBackgroundTintList(inkTint);
             } else if (view.getBackground() instanceof ColorDrawable) {
@@ -241,8 +319,10 @@ final class AppPalette {
             }
             if (view instanceof SeekBar) {
                 SeekBar slider = (SeekBar)view;
-                slider.setProgressTintList(ColorStateList.valueOf(controlInk));
-                slider.setProgressBackgroundTintList(ColorStateList.valueOf(sliderTrack));
+                if (!gradientTracks.containsKey(slider)) {
+                    slider.setProgressTintList(ColorStateList.valueOf(controlInk));
+                    slider.setProgressBackgroundTintList(ColorStateList.valueOf(sliderTrack));
+                }
                 if (slider.getThumb() instanceof GradientDrawable) {
                     GradientDrawable thumb = (GradientDrawable)slider.getThumb();
                     thumb.setColor(controlInk);
@@ -263,6 +343,8 @@ final class AppPalette {
                 } else {
                     button.setButtonTintList(ColorStateList.valueOf(controlInk));
                 }
+            } else if (view instanceof SettingsCheckRow) {
+                ((SettingsCheckRow)view).setColors(ink, menu == null ? background : menuPanel);
             } else if (view instanceof CompoundButton) {
                 ((CompoundButton)view).setButtonTintList(inkTint);
             }
@@ -276,9 +358,10 @@ final class AppPalette {
                 view.setVerticalScrollbarTrackDrawable(new ColorDrawable(panel));
             }
         }
+        if (menu != null) menu.scaleControl(view);
         if(view instanceof ViewGroup) {
             ViewGroup container=(ViewGroup)view;
-            for(int i=0;i<container.getChildCount();i++)apply(container.getChildAt(i));
+            for(int i=0;i<container.getChildCount();i++)apply(container.getChildAt(i), menu);
         }
     }
 }

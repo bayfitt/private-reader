@@ -19,6 +19,10 @@ pub(crate) struct Counters {
     pub(crate) ephemeral: AtomicU64,
     pub(crate) initiations: AtomicU64,
     pub(crate) handshakes: AtomicU64,
+    pub(crate) verified: AtomicU64,
+    pub(crate) unverified: AtomicU64,
+    pub(crate) challenges: AtomicU64,
+    pub(crate) stale: AtomicU64,
     pub(crate) windows: AtomicU64,
     pub(crate) dropped: AtomicU64,
     pub(crate) sent: AtomicU64,
@@ -30,12 +34,16 @@ pub(crate) struct Counters {
     other_io: AtomicU64,
     last_errno: AtomicU64,
 }
-static STATS: std::sync::LazyLock<[Counters; 3]> = std::sync::LazyLock::new(Default::default);
+static STATS: std::sync::LazyLock<[Counters; 4]> = std::sync::LazyLock::new(Default::default);
 pub(crate) fn udp(address: SocketAddr) -> &'static Counters {
     &STATS[usize::from(address.is_ipv4())]
 }
 pub(crate) fn relay() -> &'static Counters {
     &STATS[2]
+}
+#[cfg(feature = "derp")]
+pub(crate) fn derp() -> &'static Counters {
+    &STATS[3]
 }
 impl Counters {
     pub(crate) fn io_error(&self, error: &io::Error) {
@@ -83,10 +91,15 @@ impl Counters {
         }
         let _ = writeln!(
             out,
-            "    Handshake initiations={} authenticated={} unanswered 2s windows={}",
+            "    Handshake initiations={} authenticated={} unanswered retry windows={}",
             n(&self.initiations),
             n(&self.handshakes),
             n(&self.windows)
+        );
+        let _ = writeln!(
+            out,
+            "    Link checks · verified={} timed out={} · challenges sent={} · old datagrams discarded={}",
+            n(&self.verified),n(&self.unverified),n(&self.challenges),n(&self.stale)
         );
         let _ = writeln!(
             out,
@@ -101,7 +114,7 @@ impl Counters {
 }
 
 /// Always available while the transport is busy. The counts measure encrypted
-/// WireGuard frames only, excluding IP headers, STUN and Tor protocol overhead.
+/// WireGuard frames only. IP headers and outer transport overhead are excluded.
 pub fn path_diagnostics() -> String {
     let mut out = String::from(
         "WireGuard paths since process start (includes handshake retries and key refreshes)\n",
@@ -109,6 +122,8 @@ pub fn path_diagnostics() -> String {
     STATS[0].append(&mut out, "IPv6 UDP", true);
     STATS[1].append(&mut out, "IPv4 UDP", true);
     relay().append(&mut out, "Tor relay", false);
+    #[cfg(feature = "derp")]
+    derp().append(&mut out, "DERP relay", false);
     out
 }
 
@@ -125,7 +140,7 @@ fn socket_diagnostics_classify_errors_without_recording_context() {
     let mut out = String::new();
     c.append(&mut out, "IPv6 UDP", true);
     assert!(out.contains("no route/address=1 refused=1 other=1 last errno=13"));
-    assert!(out.contains("authenticated=1 unanswered 2s windows=0"));
+    assert!(out.contains("authenticated=1 unanswered retry windows=0"));
     assert!(out.contains("lease port=1 OS fallback=2"));
     assert!(!out.contains("secret"));
 }

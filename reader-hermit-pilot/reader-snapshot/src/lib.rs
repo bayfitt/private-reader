@@ -4,6 +4,7 @@ use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fs::File;
 #[cfg(feature = "builder")]
 use std::fs::{self, OpenOptions};
@@ -248,21 +249,36 @@ pub struct ReadStats {
 struct CachedShard {
     index: u32,
     shard: Shard,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ShardCache {
+    shards: VecDeque<CachedShard>,
+    bytes: usize,
+    budget: usize,
 }
 
 /// Read-only lookup access to the eight shipped Reader snapshot tables.
 ///
-/// The archive is split into sorted, independently checked shards. Only one owned shard remains
-/// warm, and the Hermit reader bounds each file read to a single guest page.
+/// The archive is split into sorted, independently checked shards. Readers retain
+/// the last verified shard by default. Hermit also bounds each file read to one guest page.
 pub struct Snapshot {
     root: PathBuf,
+    manifest_id: String,
     manifest: Manifest,
-    cached_shard: Mutex<Option<CachedShard>>,
+    cache: Mutex<ShardCache>,
     stats: Mutex<ReadStats>,
 }
 
 impl Snapshot {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_cache_budget(root, 0)
+    }
+
+    /// Retain recently used, fully verified shards from an immutable snapshot.
+    /// The budget counts decoded allocations. At least one shard is retained.
+    pub fn open_with_cache_budget(root: impl AsRef<Path>, budget: usize) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let manifest_path = root.join(MANIFEST_FILE);
         let mut file = File::open(&manifest_path)
@@ -291,6 +307,7 @@ impl Snapshot {
         let payload = bytes
             .strip_prefix(MANIFEST_MAGIC)
             .context("unrecognized snapshot manifest format")?;
+        let manifest_id = blake3::hash(&bytes).to_hex().to_string();
         let (manifest, trailing): (Manifest, &[u8]) =
             postcard::take_from_bytes(payload).context("decode snapshot manifest")?;
         ensure!(trailing.is_empty(), "snapshot manifest has trailing bytes");
@@ -298,8 +315,12 @@ impl Snapshot {
 
         Ok(Self {
             root,
+            manifest_id,
             manifest,
-            cached_shard: Mutex::new(None),
+            cache: Mutex::new(ShardCache {
+                budget,
+                ..ShardCache::default()
+            }),
             stats: Mutex::new(ReadStats::default()),
         })
     }
@@ -348,10 +369,9 @@ impl Snapshot {
     }
 
     pub fn verify_all_shards(&self) -> Result<()> {
-        let mut cache = self
-            .cached_shard
-            .lock()
-            .expect("snapshot shard lock poisoned");
+        let mut cache = self.cache.lock().expect("snapshot shard lock poisoned");
+        cache.shards.clear();
+        cache.bytes = 0;
         for map in &self.manifest.maps {
             let map_id = MapId::from_u8(map.map_id).context("unknown snapshot map id")?;
             for metadata in &map.shards {
@@ -465,10 +485,7 @@ impl Snapshot {
         let first = map
             .shards
             .partition_point(|shard| shard.last_key.as_slice() < key);
-        let mut cache = self
-            .cached_shard
-            .lock()
-            .expect("snapshot shard lock poisoned");
+        let mut cache = self.cache.lock().expect("snapshot shard lock poisoned");
         let mut found = Vec::new();
         for metadata in map.shards[first..]
             .iter()
@@ -494,10 +511,7 @@ impl Snapshot {
         let first = map
             .shards
             .partition_point(|shard| shard.last_key.as_slice() < lower);
-        let mut cache = self
-            .cached_shard
-            .lock()
-            .expect("snapshot shard lock poisoned");
+        let mut cache = self.cache.lock().expect("snapshot shard lock poisoned");
         let mut found = Vec::new();
         for metadata in map.shards[first..]
             .iter()
@@ -522,20 +536,45 @@ impl Snapshot {
         &self,
         map_id: MapId,
         metadata: &ShardMeta,
-        cache: &'a mut Option<CachedShard>,
+        cache: &'a mut ShardCache,
     ) -> Result<&'a Shard> {
-        if cache
-            .as_ref()
-            .is_none_or(|cached| cached.index != metadata.index)
-        {
-            *cache = None;
+        let position = cache
+            .shards
+            .iter()
+            .position(|cached| cached.index == metadata.index);
+        let cached = if let Some(position) = position {
+            cache.shards.remove(position).expect("found snapshot shard")
+        } else {
+            if cache.budget == 0 {
+                // Keep the single-shard reader's peak allocation unchanged.
+                cache.shards.clear();
+                cache.bytes = 0;
+            }
             let shard = self.read_shard(map_id, metadata)?;
-            *cache = Some(CachedShard {
+            let bytes = shard.entries.iter().fold(
+                shard.entries.capacity() * std::mem::size_of::<Entry>(),
+                |total, entry| {
+                    total
+                        + entry.key.capacity()
+                        + entry.suffix.capacity()
+                        + entry.payload.capacity()
+                },
+            );
+            while cache.bytes.saturating_add(bytes) > cache.budget {
+                let Some(oldest) = cache.shards.pop_front() else {
+                    break;
+                };
+                cache.bytes -= oldest.bytes;
+            }
+            cache.bytes += bytes;
+            CachedShard {
                 index: metadata.index,
                 shard,
-            });
-        }
-        Ok(&cache.as_ref().expect("loaded snapshot shard").shard)
+                bytes,
+            }
+        };
+        cache.shards.push_back(cached);
+        Ok(&cache.shards.back().expect("loaded snapshot shard").shard)
     }
 
     fn read_shard(&self, map_id: MapId, metadata: &ShardMeta) -> Result<Shard> {
@@ -780,11 +819,46 @@ impl SnapshotBuilder {
     where
         I: IntoIterator<Item = Result<RawEntry>>,
     {
+        self.add_map_with_shard_target(map_id, self.max_shard_bytes, rows)
+    }
+
+    /// Group entries for interactive reads. Each shard keeps the existing
+    /// format limit, and a large entry can occupy a shard by itself.
+    pub fn add_map_for_random_reads<I>(&mut self, map_id: MapId, rows: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Result<RawEntry>>,
+    {
+        const KIB: u64 = 1024;
+        let target = match map_id {
+            MapId::Objects | MapId::ProofBucket => 512 * KIB,
+            MapId::EditionById => 1536 * KIB,
+            MapId::NativeMetadata => 256 * KIB,
+            _ => 128 * KIB,
+        };
+        self.add_map_with_shard_target(map_id, target.min(self.max_shard_bytes), rows)
+    }
+
+    /// Group small entries within a target size. An otherwise valid entry
+    /// larger than the target gets its own shard.
+    fn add_map_with_shard_target<I>(
+        &mut self,
+        map_id: MapId,
+        target_bytes: u64,
+        rows: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = Result<RawEntry>>,
+    {
+        ensure!(
+            (16..=self.max_shard_bytes).contains(&target_bytes),
+            "snapshot shard target exceeds format limits"
+        );
         let slot = map_id as usize;
         ensure!(!self.seen_maps[slot], "snapshot map was added twice");
         self.seen_maps[slot] = true;
         let max_bytes = self.max_shard_bytes as usize;
-        let flush_threshold = max_bytes.saturating_sub(SHARD_HEADROOM_BYTES.min(max_bytes / 8));
+        let target = target_bytes as usize;
+        let flush_threshold = target - SHARD_HEADROOM_BYTES.min(target / 8);
         let mut entries = Vec::new();
         let mut estimated_bytes = 0_usize;
         let mut prior: Option<(Vec<u8>, i64, Vec<u8>)> = None;
@@ -974,11 +1048,13 @@ mod tests {
         let path = scratch("roundtrip");
         let mut builder = SnapshotBuilder::with_max_shard_bytes(&path, 512).unwrap();
         builder
-            .add_map(
+            .add_map_with_shard_target(
                 MapId::Objects,
+                128,
                 vec![
                     Ok(RawEntry::new("/api/a", 3, [], b"gzip-a".to_vec())),
                     Ok(RawEntry::new("/api/b", 3, [], b"gzip-b".to_vec())),
+                    Ok(RawEntry::new("/api/larger", 300, [], vec![7; 200])),
                 ],
             )
             .unwrap();
@@ -1087,10 +1163,14 @@ mod tests {
             .unwrap();
         builder.finish().unwrap();
 
-        let snapshot = Snapshot::open(&path).unwrap();
+        let snapshot = Snapshot::open_with_cache_budget(&path, 16 * 1024).unwrap();
         assert_eq!(
             snapshot.object("/api/a").unwrap(),
             Some((3, b"gzip-a".to_vec()))
+        );
+        assert_eq!(
+            snapshot.object("/api/larger").unwrap(),
+            Some((300, vec![7; 200]))
         );
         assert_eq!(
             snapshot.alias("berakhot").unwrap().as_deref(),
@@ -1105,6 +1185,19 @@ mod tests {
             vec![(7, b"fields-seven".to_vec()), (8, b"fields-eight".to_vec())]
         );
         assert_eq!(snapshot.chapter(7).unwrap().unwrap(), b"chapter-seven-gzip");
+        let working_set = snapshot.read_stats();
+        assert_eq!(
+            snapshot.alias("berakhot").unwrap().as_deref(),
+            Some("Berakhot")
+        );
+        assert_eq!(snapshot.chapter(7).unwrap().unwrap(), b"chapter-seven-gzip");
+        assert_eq!(snapshot.read_stats(), working_set);
+
+        let eviction = Snapshot::open_with_cache_budget(&path, 1).unwrap();
+        eviction.alias("berakhot").unwrap();
+        eviction.chapter(7).unwrap();
+        eviction.alias("berakhot").unwrap();
+        assert_eq!(eviction.read_stats().shard_loads, 3);
         assert_eq!(
             snapshot.metadata("Berakhot 2a").unwrap(),
             Some((
@@ -1136,7 +1229,11 @@ mod tests {
             snapshot.proof_bucket("proof-key", 0, "b2").unwrap(),
             Some(b"gzip-proof-b".to_vec())
         );
-        assert_eq!(snapshot.shard_count(), 9);
+        assert_eq!(
+            snapshot.manifest.maps[MapId::Objects as usize].shards.len(),
+            3
+        );
+        assert_eq!(snapshot.shard_count(), 11);
         fs::remove_dir_all(path).unwrap();
     }
 

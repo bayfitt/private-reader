@@ -9,6 +9,8 @@ mod control;
 mod management;
 #[cfg(feature = "ts2021")]
 mod noise;
+#[cfg(feature = "nostr-backend")]
+mod nostr;
 #[cfg(feature = "arti-probe")]
 mod offline;
 mod onion;
@@ -99,11 +101,16 @@ async fn run(
         db: Mutex::new(db),
         updates,
     });
+    #[cfg(feature = "nostr-backend")]
+    let nostr = nostr::run(dir, app.clone());
+    #[cfg(not(feature = "nostr-backend"))]
+    let nostr = async { futures_util::future::pending::<Result<()>>().await };
     tokio::select! {
         _=recovery=>bail!("registry checkpoint unconfirmed, reopen durable state"),
         result=sync::run_with_jobs(sock,key,rx,jobs)=>result,
         result=management::run(dir,app.clone(),authorized)=>result,
         result=onion::run(dir,app.clone(),subscriptions)=>result,
+        result=nostr=>result,
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=async { if let Ok(mut s)=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){ s.recv().await; } }=>Ok(()),
     }
@@ -316,12 +323,25 @@ fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("unexpected preinstalled TLS provider"))?;
-    let guest = std::process::id() == 1;
+    let init = std::process::id() == 1;
+    let guest_child =
+        cfg!(feature = "asterinas") && std::env::args_os().skip(1).eq(["run-asterinas-guest"]);
+    if guest_child {
+        ensure!(
+            fs::read_to_string("/proc/cmdline")?
+                .split_ascii_whitespace()
+                .any(|arg| arg == "hsm.single_guest=1"),
+            "guest service requires hsm.single_guest=1"
+        );
+    }
+    let guest = init || guest_child;
     let result = start(guest);
     if guest {
         if let Err(e) = &result {
             eprintln!("headscale_mini: startup or service failure: {e}");
         }
+    }
+    if init {
         // PID 1 cannot exit normally. Flush the state disk before stopping.
         unsafe {
             libc::sync();

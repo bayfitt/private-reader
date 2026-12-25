@@ -2,6 +2,9 @@
 //! endpoint gossip or persistent mobile control stream.
 use crate::state::{node_key, Config, Key, Registry};
 use anyhow::{ensure, Result};
+use control_proto::entitlement::{
+    self as access, ControlDenied, DurableLease, PathGrant, PathRecoveryRequest,
+};
 use control_proto::punch::{self, Claim, Routes};
 #[cfg(test)]
 use control_proto::RegisterRequest;
@@ -9,6 +12,7 @@ use control_proto::{EndpointLease, InviteRejected, Message, MAX_FRAME, MAX_LEASE
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -62,6 +66,20 @@ where
     .map_err(|_| anyhow::anyhow!("handshake timeout"))?
 }
 
+async fn write_frame<S>(io: &mut S, frame: &[u8]) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    ensure!(
+        (1..=MAX_FRAME).contains(&frame.len()),
+        "invalid reply frame"
+    );
+    io.write_u16(u16::try_from(frame.len())?).await?;
+    io.write_all(frame).await?;
+    io.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 async fn read_bounded_frame<S>(io: &mut S) -> Result<Vec<u8>>
 where
@@ -79,7 +97,24 @@ pub struct Controller {
     pub updates: watch::Sender<(u64, Vec<peer_wire::Peer>)>,
 }
 
-type RegistrationReply = (Vec<u8>, Option<(Claim, EndpointLease)>);
+type RegistrationReply = (Vec<u8>, Option<(Claim, EndpointLease)>, Option<Vec<u8>>);
+
+static RECENT_CONTROL_NONCES: std::sync::OnceLock<Mutex<HashMap<(u8, [u8; 32]), u64>>> =
+    std::sync::OnceLock::new();
+
+fn accept_control_nonce(purpose: u8, nonce: Key, expires: u64, now: u64) -> bool {
+    let replay = RECENT_CONTROL_NONCES.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut replay) = replay.lock() else {
+        return false;
+    };
+    replay.retain(|_, until| *until > now);
+    let key = (purpose, nonce);
+    if replay.contains_key(&key) || replay.len() >= 4096 {
+        return false;
+    }
+    replay.insert(key, expires);
+    true
+}
 
 impl Controller {
     pub(crate) fn relay_authorized(&self, machine: Key, node: Key) -> Result<bool> {
@@ -92,7 +127,7 @@ impl Controller {
 
     #[cfg(test)]
     fn reply(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        self.register(bytes).map(|(raw, _)| raw)
+        self.register(bytes).map(|(raw, _, _)| raw)
     }
     fn register(&self, bytes: &[u8]) -> Result<RegistrationReply> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -132,7 +167,7 @@ impl Controller {
                     nonce: req.nonce,
                 }
                 .sign(&self.secret)
-                .map(|r| (r, None))
+                .map(|r| (r, None, None))
                 .map_err(|_| anyhow::anyhow!("invite rejection signing failed"));
             }
             Err(error) => return Err(error),
@@ -167,10 +202,130 @@ impl Controller {
                 .checked_add(MAX_LEASE)
                 .ok_or_else(|| anyhow::anyhow!("clock overflow"))?,
         };
+        let signed_lease = lease
+            .sign(&self.secret)
+            .map_err(|_| anyhow::anyhow!("lease signing failed"))?;
+        let durable = DurableLease {
+            machine: req.machine,
+            node: req.node,
+            hub: req.hub,
+            lease_hash: access::lease_hash(&signed_lease),
+            nonce: req.nonce,
+            issued,
+        }
+        .sign(&self.secret)
+        .map_err(|_| anyhow::anyhow!("durable entitlement signing failed"))?;
         let signed = offer
             .respond(lease, &self.secret, &self.psk_root)
             .map_err(|_| anyhow::anyhow!("lease signing failed"))?;
-        Ok((signed, claim.map(|c| (c, lease))))
+        Ok((signed, claim.map(|c| (c, lease)), Some(durable)))
+    }
+
+    pub(crate) async fn recover(&self, bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let request =
+            PathRecoveryRequest::parse(bytes).map_err(|_| anyhow::anyhow!("unauthenticated"))?;
+        request
+            .check(now)
+            .map_err(|_| anyhow::anyhow!("stale route recovery request"))?;
+        ensure!(request.hub == node_key(&self.config.hub_key)?, "wrong hub");
+        let enrolled = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry unavailable"))?
+            .contains_device(request.machine, request.node)?;
+        if !enrolled {
+            let denied = ControlDenied {
+                machine: request.machine,
+                node: request.node,
+                hub: request.hub,
+                nonce: request.nonce,
+            }
+            .sign(&self.secret)
+            .map_err(|_| anyhow::anyhow!("recovery refusal signing failed"))?;
+            return Ok((denied, None));
+        }
+        ensure!(
+            accept_control_nonce(
+                <PathRecoveryRequest as Message>::PURPOSE,
+                request.nonce,
+                request.expires,
+                now,
+            ),
+            "replayed route recovery request"
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = crate::rendezvous::Job {
+            node: request.node,
+            claim: Claim {
+                nonce: request.nonce,
+                expires: request.expires,
+                paths: request.paths,
+            },
+            reply: tx,
+        };
+        let routes = if self.traversal.try_send(job).is_ok() {
+            match tokio::time::timeout(Duration::from_millis(1400), rx).await {
+                Ok(Ok(paths)) => Some(paths),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(paths) = routes else {
+            // A registered device may retain its signed lease and use the
+            // restricted relay while the hub is temporarily unavailable.
+            let issued = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let durable = DurableLease {
+                machine: request.machine,
+                node: request.node,
+                hub: request.hub,
+                lease_hash: request.lease_hash,
+                nonce: request.nonce,
+                issued,
+            }
+            .sign(&self.secret)
+            .map_err(|_| anyhow::anyhow!("durable entitlement signing failed"))?;
+            return Ok((
+                control_proto::entitlement::RecoveryUnavailable {
+                    machine: request.machine,
+                    node: request.node,
+                    hub: request.hub,
+                    nonce: request.nonce,
+                }
+                .sign(&self.secret)
+                .map_err(|_| anyhow::anyhow!("route recovery status signing failed"))?,
+                Some(durable),
+            ));
+        };
+        let issued = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let grant = PathGrant {
+            machine: request.machine,
+            node: request.node,
+            hub: request.hub,
+            lease_hash: request.lease_hash,
+            nonce: request.nonce,
+            issued,
+            expires: request.expires.min(
+                issued
+                    .checked_add(access::PATH_LIFETIME)
+                    .ok_or_else(|| anyhow::anyhow!("clock overflow"))?,
+            ),
+            paths,
+        }
+        .sign(&self.secret)
+        .map_err(|_| anyhow::anyhow!("route grant signing failed"))?;
+        let durable = DurableLease {
+            machine: request.machine,
+            node: request.node,
+            hub: request.hub,
+            lease_hash: request.lease_hash,
+            nonce: request.nonce,
+            issued,
+        }
+        .sign(&self.secret)
+        .map_err(|_| anyhow::anyhow!("durable entitlement signing failed"))?;
+        Ok((grant, Some(durable)))
     }
 
     pub async fn serve<S>(self: Arc<Self>, mut io: S) -> Result<()>
@@ -182,7 +337,16 @@ impl Controller {
             let body = read_bounded_frame_until(&mut io, deadline).await?;
             let reply_permit = REPLY_LIMIT.acquire().await?;
             let app=self.clone();
-            let (mut out,request) = tokio::task::spawn_blocking(move || {
+            let purpose = body.get(4).copied();
+            if purpose == Some(<PathRecoveryRequest as Message>::PURPOSE) {
+                let (response, durable) = self.recover(&body).await?;
+                write_frame(&mut io, &response).await?;
+                if let Some(durable) = durable {
+                    write_frame(&mut io, &durable).await?;
+                }
+                return Ok::<(), anyhow::Error>(());
+            }
+            let (mut out, request, durable) = tokio::task::spawn_blocking(move || {
                 let _reply_permit = reply_permit;
                 app.register(&body)
             })
@@ -204,6 +368,10 @@ impl Controller {
             }
             io.write_u16(out.len() as u16).await?;
             io.write_all(&out).await?;
+            if let Some(durable) = durable {
+                io.write_u16(durable.len() as u16).await?;
+                io.write_all(&durable).await?;
+            }
             io.flush().await?;
             Ok::<(), anyhow::Error>(())
         })
@@ -335,8 +503,65 @@ mod test {
             .is_ok());
         assert!(!rx.has_changed()?);
 
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let mut paths = punch::Paths::default();
+        paths
+            .add("203.0.113.8:53000".parse()?)
+            .map_err(|_| anyhow::anyhow!("invalid test recovery path"))?;
+        let recovery = PathRecoveryRequest {
+            machine: request.machine,
+            node: request.node,
+            hub,
+            lease_hash: [19; 32],
+            nonce: random()?,
+            issued: now,
+            expires: now + access::PATH_LIFETIME,
+            paths,
+        };
+        let signed_recovery = recovery
+            .sign(&machine)
+            .map_err(|_| anyhow::anyhow!("recovery request signing failed"))?;
+        let (reply, entitlement) = app.recover(&signed_recovery).await?;
+        let unavailable =
+            control_proto::entitlement::RecoveryUnavailable::verify(&reply, &public(&secret))
+                .map_err(|_| anyhow::anyhow!("invalid recovery-unavailable signature"))?;
+        assert_eq!(unavailable.machine, request.machine);
+        assert_eq!(unavailable.node, request.node);
+        assert_eq!(unavailable.hub, hub);
+        assert_eq!(unavailable.nonce, recovery.nonce);
+        let durable = DurableLease::verify(
+            entitlement
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing entitlement"))?,
+            &public(&secret),
+        )
+        .map_err(|_| anyhow::anyhow!("invalid durable grant signature"))?;
+        assert_eq!(durable.machine, recovery.machine);
+        assert_eq!(durable.node, recovery.node);
+        assert_eq!(durable.hub, recovery.hub);
+        assert_eq!(durable.lease_hash, recovery.lease_hash);
+        assert_eq!(durable.nonce, recovery.nonce);
+        assert!(app.recover(&signed_recovery).await.is_err());
+        assert!(!rx.has_changed()?);
+
         let serial = app.db.lock().unwrap().list_serials()?[0].serial.clone();
         app.db.lock().unwrap().revoke_serial(&serial)?;
+        let revoked_now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let revoked_recovery = PathRecoveryRequest {
+            nonce: random()?,
+            issued: revoked_now,
+            expires: revoked_now + access::PATH_LIFETIME,
+            ..recovery
+        }
+        .sign(&machine)
+        .map_err(|_| anyhow::anyhow!("revoked recovery request signing failed"))?;
+        let (reply, entitlement) = app.recover(&revoked_recovery).await?;
+        let denied = ControlDenied::verify(&reply, &public(&secret))
+            .map_err(|_| anyhow::anyhow!("invalid recovery refusal signature"))?;
+        assert_eq!(denied.machine, recovery.machine);
+        assert_eq!(denied.node, recovery.node);
+        assert_eq!(denied.hub, recovery.hub);
+        assert!(entitlement.is_none());
         request.invite = Some(hex::decode(&auth[7..])?.try_into().unwrap());
         request.nonce = random()?;
         let (revoked_offer, revoked_request) = reader_kem::Offer::start(request, &machine).unwrap();

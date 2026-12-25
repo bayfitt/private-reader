@@ -36,7 +36,7 @@ def run(*cmd, cwd=None):
     return result.stdout.strip()
 
 
-def make_state(work, provisioned=None):
+def make_state(work, provisioned=None, *, hub_keys=None):
     # Use the pinned ext2 driver's supported feature set. Don't touch host devices.
     seed = work / "seed"
     seed.mkdir()
@@ -47,6 +47,8 @@ def make_state(work, provisioned=None):
                 "expected a disposable 64 MiB broker snapshot")
         shutil.copyfile(provisioned, seed / "reader.slots")
     os.chmod(seed / "reader.slots", 0o600)
+    if hub_keys is not None:
+        shutil.copytree(hub_keys, seed / "hub-keys")
     image = work / "state.ext2"
     with image.open("xb") as file:
         file.truncate(80 * 1024 * 1024)
@@ -108,7 +110,7 @@ def mkroot(image, init, pack, out, work):
     return pack_root(image, init, pack, out, work, closure_sha)
 
 
-def pack_root(image, init, pack, out, work, closure_sha, binary=None):
+def pack_root(image, init, pack, out, work, closure_sha, binary=None, *, hub=None):
     tree = work / "root"
     for sub in ["bin", "dev", "etc", "proc", "sys", "tmp", "run", "state", "var/lib"]:
         (tree / sub).mkdir(parents=True)
@@ -118,6 +120,12 @@ def pack_root(image, init, pack, out, work, closure_sha, binary=None):
     (tree / "etc/passwd").write_text("root:x:0:0::/state:/nonexistent\n")
     (tree / "etc/group").write_text("root:x:0:\n")
     (tree / "etc/read-test").write_bytes(bytes(i % 251 for i in range(131103)))
+    if hub is not None:
+        hub_binary, snapshot, snapshot_pin = hub
+        (tree / "sbin").mkdir()
+        shutil.copy(hub_binary, tree / "sbin/reader-hub")
+        shutil.copytree(snapshot, tree / "corpus")
+        (tree / "corpus-manifest.sha256").write_text(snapshot_pin + "\n")
     root = out / "rootfs.pzfs"
     run(pack, tree, root)
     # Changing timestamps between builds must have no effect on the image.

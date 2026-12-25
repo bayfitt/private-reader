@@ -247,10 +247,8 @@ impl Pairing {
         })
     }
     pub fn validate_new(&self, previous: Option<&Self>, now: u64) -> Result<()> {
-        ensure!(
-            self.token.is_some() && self.profile.expires > now,
-            "expired or incomplete invitation"
-        );
+        let _ = now;
+        ensure!(self.token.is_some(), "incomplete invitation");
         if let Some(prev) = previous {
             ensure!(
                 prev.root == self.root && prev.profile.hub == self.profile.hub,
@@ -358,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_rotation_keeps_the_original_hub() {
+    fn signed_rotation_keeps_the_original_hub_and_invite_is_single_use_not_time_limited() {
         let first = sample(7, 1);
         assert!(first.endpoints()[0].is_ipv6());
         let mut rotated = Pairing::parse(&sample(7, 2).uri().unwrap()).unwrap();
@@ -366,7 +364,7 @@ mod tests {
         assert!(first.validate_new(Some(&first), 41).is_err());
         assert!(first.validate_new(Some(&rotated), 41).is_err());
         assert!(sample(9, 3).validate_new(Some(&first), 41).is_err());
-        assert!(rotated.validate_new(Some(&first), 42).is_err());
+        assert!(rotated.validate_new(Some(&first), 42).is_ok());
         rotated.clear_token();
         let read = Pairing::parse(&String::from_utf8(rotated.json().unwrap()).unwrap()).unwrap();
         assert!(read.token.is_none() && read.validate_new(None, 1).is_err());

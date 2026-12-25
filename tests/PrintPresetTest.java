@@ -13,6 +13,17 @@ public final class PrintPresetTest {
         if(!test)throw new AssertionError(message);
     }
 
+    private static void rejectWithoutSaving(PrintPresets presets,AtomicReference<String> store,
+                                            JSONObject invalid) throws Exception {
+        String before=store.get();
+        try {
+            presets.save("A5 landscape",invalid);
+            throw new AssertionError("Invalid print settings must not be saved");
+        } catch (Exception expected) {
+            require(store.get().equals(before),"Invalid print settings must not replace a saved preset");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         AtomicReference<String> store=new AtomicReference<>("{}");
         PrintPresets presets=new PrintPresets(store::get,store::set);
@@ -27,6 +38,21 @@ public final class PrintPresetTest {
         String originalJson=original.toString();
         presets.save("  A5 landscape  ",original);
         original.put("size",48);
+        try {
+            presets.save("Invalid",new JSONObject(original.toString()).put("size",49));
+            throw new AssertionError("Invalid text sizes must not be saved as presets");
+        } catch (Exception expected) {}
+        JSONObject valid=new JSONObject(originalJson);
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("width","419.53"));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("paper",1.5));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("landscape","true"));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("columns",
+            new JSONArray().put(true).put(false).put("false")));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString())
+            .put("top",500).put("bottom",100));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("overrides",
+            new JSONObject().put("2","17")));
+        rejectWithoutSaving(presets,store,new JSONObject(valid.toString()).put("paper",4294967296L));
         presets.save("Letter",new JSONObject().put("width",612).put("size",18));
         PrintPresets reopened=new PrintPresets(store::get,store::set);
         require(reopened.names().equals(Arrays.asList("A5 landscape","Letter")),"Saved choices need to appear on reopening");
@@ -41,6 +67,11 @@ public final class PrintPresetTest {
         reopened.save("A5 landscape",loaded);
         require(reopened.names().size()==2,"Saving an existing name updates that choice");
         require(reopened.load("A5 landscape").getInt("size")==20,"Updated preset should persist");
+        AtomicReference<String> malformed=new AtomicReference<>("{\"broken\":{\"size\":49}}");
+        try {
+            new PrintPresets(malformed::get,malformed::set).load("broken");
+            throw new AssertionError("Invalid persisted presets must be rejected when loaded");
+        } catch (Exception expected) {}
         Files.write(Paths.get(args[0]),originalJson.getBytes(StandardCharsets.UTF_8));
         System.out.println("Saved, reopened, loaded all settings, replaced existing name, rejected blank name.");
     }

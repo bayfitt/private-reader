@@ -2,7 +2,7 @@
 //! controls systemd, edits a mounted filesystem, or replaces an identity.
 #![forbid(unsafe_code)]
 use anyhow::{Result, ensure};
-use reader_operator::{disk::Guest, live};
+use reader_operator::{console::has_pending_database_change, disk::Guest, live};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 fn main() -> Result<()> {
@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         .try_lock()
         .map_err(|_| anyhow::anyhow!("dashboard is still running"))?;
     ensure!(
-        !base.join("change.pending").try_exists()?,
+        !base.join("change.pending").try_exists()? && !has_pending_database_change(&base)?,
         "resolve the previous offline change first"
     );
     let guest = Guest::open(&base)?;

@@ -399,13 +399,43 @@ def debugfs_bmap(state: Path, index: int) -> int:
         fail("debugfs returned an invalid allocation map")
 
 
-def create_ext2_state(slots: Path, output: Path, work: Path) -> None:
-    """Build the exact ext2 layout used by tests/asterinas/puzzle-boot.py."""
+def create_ext2_state(slots: Path, output: Path, work: Path, *, hub_keys: Path | None = None) -> None:
+    """Build the ext2 state layout used by PuzzleFS guests.
+
+    By default this retains the broker-only layout. Single-guest bundles may
+    supply a private hub key tree, which is copied to /hub-keys in the image.
+    """
     seed = work / "seed"
     seed.mkdir(mode=0o700)
     slot_copy = seed / "reader.slots"
     shutil.copyfile(slots, slot_copy)
     os.chmod(slot_copy, 0o600)
+    if hub_keys is not None:
+        source = private_dir(hub_keys, "hub key tree")
+        for base, directories, files in os.walk(source, topdown=True, followlinks=False):
+            base_path = Path(base)
+            metadata = base_path.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_mode & 0o077:
+                fail("hub key tree directories must be private")
+            for name in directories:
+                child = base_path / name
+                child_metadata = child.lstat()
+                if not stat.S_ISDIR(child_metadata.st_mode) or child_metadata.st_mode & 0o077:
+                    fail("hub key tree contains an unsafe directory")
+            for name in files:
+                private_file(base_path / name, "hub key tree member")
+        shutil.copytree(source, seed / "hub-keys", symlinks=True)
+        for base, directories, files in os.walk(seed / "hub-keys", topdown=True, followlinks=False):
+            base_path = Path(base)
+            if not stat.S_ISDIR(base_path.lstat().st_mode):
+                fail("copied hub key tree contains an unsafe directory")
+            for name in directories:
+                child = base_path / name
+                metadata = child.lstat()
+                if not stat.S_ISDIR(metadata.st_mode) or metadata.st_mode & 0o077:
+                    fail("copied hub key tree contains an unsafe directory")
+            for name in files:
+                private_file(base_path / name, "copied hub key tree member")
     with output.open("xb") as image:
         image.truncate(STATE_IMAGE_SIZE)
         image.flush()
@@ -420,6 +450,8 @@ def create_ext2_state(slots: Path, output: Path, work: Path) -> None:
         fail("ext2 state snapshot is not fully allocated")
     run_quiet([str(E2TOOLS["e2fsck"]), "-fn", str(output.resolve(strict=True))])
     os.chmod(output, 0o600)
+    with output.open("rb") as image:
+        os.fsync(image.fileno())
 
 
 def nft_policy(instance: int, relays: list[tuple[str, int]], tap: str, uplink: str,

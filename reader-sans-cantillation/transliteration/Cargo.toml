@@ -8,8 +8,8 @@ license = "MIT"
 default-run = "sefaria-transliteration"
 
 [dependencies]
-serde = "=1.0.228"
-serde_json = "=1.0.149"
+serde = "^1.0.228"
+serde_json = "^1.0.149"
 unicode-normalization = "=0.1.25"
 
 [profile.release]

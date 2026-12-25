@@ -4,7 +4,6 @@
 use anyhow::{Context, Result, ensure};
 use reader_operator::{
     console::Console,
-    disk::save_json,
     sign::{Config, command},
 };
 use serde_json::Value;
@@ -64,7 +63,7 @@ fn issue(api: &Console, name: &str) -> Result<(String, Value)> {
 
 #[test]
 #[ignore = "requires READER_OPERATOR_LAB and the Android release tools"]
-fn isolated_issuance_and_interrupted_commit() -> Result<()> {
+fn isolated_issuance_and_turso_registry_persistence() -> Result<()> {
     let seed = env::var_os("READER_OPERATOR_LAB").context("missing offline lab seed")?;
     let dir = tempfile::Builder::new()
         .prefix(".issuer-")
@@ -80,7 +79,6 @@ fn isolated_issuance_and_interrupted_commit() -> Result<()> {
         "duplicate credentials"
     );
     api.change(Some(&one), "name", "Renamed")?;
-    let original = fs::read(base.join("names.json"))?;
     api.change(Some(&one), "revoke", "")?;
     ensure!(
         api.download(&one, true).is_err(),
@@ -89,9 +87,8 @@ fn isolated_issuance_and_interrupted_commit() -> Result<()> {
     let _ = api.download(&two, false)?;
     drop(api);
 
-    // Simulate a crash after the disk swap but before names.json was renamed.
-    fs::rename(base.join("names.json"), base.join("change.pending"))?;
-    fs::write(base.join("names.json"), &original)?;
+    // Reopening the console reads the private Turso database and reconciles it
+    // with the broker registry without a JSON index on disk.
     let api = Console::load(base)?;
     let state = api.state()?;
     let items = state["items"].as_array().context("missing items")?;
@@ -115,10 +112,6 @@ fn isolated_issuance_and_interrupted_commit() -> Result<()> {
     let package = api.download(&two, false)?;
     drop(api);
 
-    // An interrupted revoke before the disk swap cannot revoke a live record.
-    let mut proposed: Value = serde_json::from_slice(&fs::read(base.join("names.json"))?)?;
-    proposed[&two]["revoked"] = Value::from(1u64);
-    save_json(&base.join("change.pending"), &proposed)?;
     let api = Console::load(base)?;
     let _ = api.download(&two, false)?;
     fs::write(&package.file, b"corrupted")?;

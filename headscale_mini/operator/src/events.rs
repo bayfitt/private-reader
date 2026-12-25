@@ -101,9 +101,18 @@ struct Inner {
     path: PathBuf,
     health: Health,
     broker_active: bool,
+    single_guest: bool,
     last_ack: Option<Instant>,
 }
 impl Inner {
+    fn clear_broker_health(&mut self) {
+        self.last_ack = None;
+        self.health = Health {
+            catalog: self.health.catalog && !self.single_guest,
+            ..Health::default()
+        };
+    }
+
     fn expire_ack(&mut self, at: Instant) {
         if self
             .last_ack
@@ -152,7 +161,8 @@ impl Inner {
             if line.starts_with("headscale_mini: onion status ") {
                 h.onion = line.ends_with("reachable=true");
             }
-        } else {
+        }
+        if !broker || self.single_guest {
             if line.starts_with("reader-hub: verified snapshot shards=") {
                 h.catalog = true;
             }
@@ -160,7 +170,14 @@ impl Inner {
                 h.signed = false;
             }
         }
-        if let Some(event) = parse(line, broker) {
+        let event = parse(line, broker).or_else(|| {
+            if broker && self.single_guest {
+                parse(line, false)
+            } else {
+                None
+            }
+        });
+        if let Some(event) = event {
             let dst = self.path.join("activity.ndjson");
             if fs::metadata(&dst).is_ok_and(|f| f.len() >= 4 * 1024 * 1024) {
                 fs::rename(&dst, self.path.join("previous.ndjson"))?;
@@ -186,12 +203,13 @@ pub struct Watch {
     broker: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Watch {
-    pub fn new(base: &Path) -> Self {
+    pub fn new(base: &Path, single_guest: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 path: base.join("state"),
                 health: Health::default(),
                 broker_active: false,
+                single_guest,
                 last_ack: None,
             })),
             threads: Vec::new(),
@@ -289,12 +307,8 @@ impl Watch {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("log monitor failed"))?;
-        inner.last_ack = None;
-        inner.health = Health {
-            catalog: inner.health.catalog,
-            at: now(),
-            ..Health::default()
-        };
+        inner.clear_broker_health();
+        inner.health.at = now();
         crate::disk::save_json(&inner.path.join("health.json"), &inner.health)
     }
     pub fn broker_monitor_failed(&self) -> Result<bool> {
@@ -325,10 +339,7 @@ impl Watch {
         // child but before this heartbeat. Report it as offline here and let
         // the broker supervisor reap it without exiting the entire runtime.
         if lock.broker_active && self.broker.as_ref().is_none_or(|h| h.is_finished()) {
-            lock.health = Health {
-                catalog: lock.health.catalog,
-                ..Health::default()
-            };
+            lock.clear_broker_health();
         }
         lock.expire_ack(Instant::now());
         let h = &mut lock.health;
@@ -370,7 +381,7 @@ mod tests {
     #[test]
     fn tor_traffic_cannot_mask_a_lost_grant() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let watch = Watch::new(base.path());
+        let watch = Watch::new(base.path(), false);
         let mut inner = watch.inner.lock().unwrap();
         inner.observe(
             true,
@@ -393,7 +404,7 @@ mod tests {
     fn replacement_keeps_catalog_but_requires_fresh_grants() -> Result<()> {
         let base = tempfile::tempdir()?;
         fs::create_dir(base.path().join("state"))?;
-        let mut watch = Watch::new(base.path());
+        let mut watch = Watch::new(base.path(), false);
         {
             let mut inner = watch.inner.lock().unwrap();
             inner.observe(false, "reader-hub: verified snapshot shards=1")?;
@@ -421,7 +432,7 @@ mod tests {
     fn suspended_broker_logs_cannot_restore_readiness() -> Result<()> {
         let base = tempfile::tempdir()?;
         fs::create_dir(base.path().join("state"))?;
-        let mut watch = Watch::new(base.path());
+        let mut watch = Watch::new(base.path(), false);
         let mut command = Command::new("/bin/sh");
         command.args([
             "-c",
@@ -440,7 +451,7 @@ mod tests {
     fn exit_between_checks_clears_broker_only() -> Result<()> {
         let base = tempfile::tempdir()?;
         fs::create_dir(base.path().join("state"))?;
-        let mut watch = Watch::new(base.path());
+        let mut watch = Watch::new(base.path(), false);
         let mut command = Command::new("/usr/bin/true");
         watch.attach(&mut command, true)?;
         {
@@ -459,6 +470,35 @@ mod tests {
         let state = Health::current(base.path()).context("missing status")?;
         assert!(state.catalog && !state.signed && !state.ready());
         watch.retire_broker()?;
+        Ok(())
+    }
+    #[test]
+    fn combined_guest_reports_catalog_and_activity_until_its_monitor_stops() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        fs::create_dir(base.path().join("state"))?;
+        let mut watch = Watch::new(base.path(), true);
+        {
+            let mut inner = watch.inner.lock().unwrap();
+            for line in [
+                "reader-hub: verified snapshot shards=1",
+                "reader-hub: activity at=57 device=333333333333333333333333",
+                "headscale_mini: hub acknowledged generation 3, peers=1",
+                "headscale_mini: guest seccomp active before Tokio",
+                "headscale_mini: Tor bootstrap complete",
+                "headscale_mini: onion status Running reachable=true",
+            ] {
+                inner.observe(true, line)?;
+            }
+            assert!(inner.health.ready());
+        }
+        assert_eq!(recent(base.path())?[0].kind, "activity");
+        let mut command = Command::new("/usr/bin/true");
+        watch.attach(&mut command, true)?;
+        ensure!(command.status()?.success());
+        drop(command);
+        watch.retire_broker()?;
+        let health = Health::current(base.path()).context("missing status")?;
+        assert!(!health.catalog && !health.ready());
         Ok(())
     }
     #[test]

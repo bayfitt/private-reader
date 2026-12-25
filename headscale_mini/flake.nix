@@ -26,7 +26,7 @@
     source = withClients: pkgs.lib.fileset.toSource {
       root = ./.;
       fileset = pkgs.lib.fileset.unions ([
-        ./Cargo.toml ./Cargo.lock ./src ./vendor/tor-dirmgr ./peer-wire/Cargo.toml ./peer-wire/src
+        ./Cargo.toml ./Cargo.lock ./src ./vendor/tor-dirmgr ./vendor/dirs-sys ./peer-wire/Cargo.toml ./peer-wire/src
         ./control-proto/Cargo.toml ./control-proto/src ./reader-kem/Cargo.toml ./reader-kem/src
         ./reader-client/Cargo.toml ./wg-link/Cargo.toml
       ] ++ pkgs.lib.optionals withClients [

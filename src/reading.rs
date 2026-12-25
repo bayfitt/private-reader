@@ -13,6 +13,7 @@ pub struct Options {
     pub compression_limit: Option<u8>,
     pub transliteration_compression_limit: Option<u8>,
     pub english_hyphenation: bool,
+    pub track_scales: [f32; 3],
     pub palette: Option<crate::appearance::Palette>,
     /// 0 Compact, 1 Default, 2 Roomy. No effect on wrapping or glyph shaping.
     pub spacing: u8,
@@ -27,6 +28,7 @@ impl Default for Options {
             // Preserve natural-size transliteration in existing layouts.
             transliteration_compression_limit: Some(0),
             english_hyphenation: true,
+            track_scales: [1.; 3],
             palette: None,
             spacing: 1,
             color: [1., 0., 0.],
@@ -36,6 +38,12 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub(crate) fn track_size(&self, layout: Layout, track: usize) -> f32 {
+        let scale = self.track_scales[track];
+        let scale = if scale.is_finite() && scale > 0. { scale } else { 1. };
+        (layout.size * scale).clamp(4., 180.)
+    }
+
     pub(crate) fn ink(&self, layout: Layout) -> [f32; 4] {
         if let Some(p) = self.palette {
             [p.ink[0], p.ink[1], p.ink[2], 1.]

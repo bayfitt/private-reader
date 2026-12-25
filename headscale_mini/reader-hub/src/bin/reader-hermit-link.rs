@@ -1,7 +1,8 @@
-//! Host-side UDP/WGH1 bridge for the Hermit reader hub.
+//! Host-side UDP/WGH1 bridge for the reader hub.
 //!
-//! This process owns the private broker socket and the pinned /30 adapter
-//! socket. Public UDP sockets are inherited from the existing supervisor via
+//! The private broker tuple stays fixed. The default adapter uses the Hermit
+//! /30; READER_LINK_ASTERINAS=1 selects the same-vNIC Asterinas adapter. Public
+//! UDP sockets are inherited from the existing supervisor via
 //! READER_HUB_SOCKETS. Without that handoff it runs broker-only, which keeps
 //! isolated labs from accidentally opening a public UDP path.
 #![cfg_attr(target_os = "hermit", allow(dead_code))]
@@ -39,7 +40,7 @@ mod host {
         Ipv4Addr::new(10, 0, 2, 15),
         9000,
     ));
-    const ADAPTER: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+    const HERMIT_ADAPTER: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
         Ipv4Addr::new(10, 0, 4, 2),
         HUB_PORT,
     ));
@@ -47,10 +48,44 @@ mod host {
         Ipv4Addr::new(10, 0, 2, 2),
         HUB_PORT,
     ));
-    const ADAPTER_BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+    const HERMIT_ADAPTER_BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
         Ipv4Addr::new(10, 0, 4, 1),
         HUB_PORT,
     ));
+    const ASTERINAS_ADAPTER: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+        Ipv4Addr::new(10, 0, 2, 15),
+        HUB_PORT,
+    ));
+    const ASTERINAS_ADAPTER_BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+        Ipv4Addr::new(10, 0, 2, 2),
+        HUB_PORT + 1,
+    ));
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct AdapterLink {
+        bind: SocketAddr,
+        peer: SocketAddr,
+        mode: &'static str,
+    }
+
+    const HERMIT_LINK: AdapterLink = AdapterLink {
+        bind: HERMIT_ADAPTER_BIND,
+        peer: HERMIT_ADAPTER,
+        mode: "hermit",
+    };
+    const ASTERINAS_LINK: AdapterLink = AdapterLink {
+        bind: ASTERINAS_ADAPTER_BIND,
+        peer: ASTERINAS_ADAPTER,
+        mode: "asterinas",
+    };
+
+    fn adapter_link(setting: Option<&str>) -> Result<AdapterLink> {
+        match setting {
+            None | Some("0") => Ok(HERMIT_LINK),
+            Some("1") => Ok(ASTERINAS_LINK),
+            Some(_) => anyhow::bail!("READER_LINK_ASTERINAS must be unset, 0, or 1"),
+        }
+    }
 
     fn valid_wireguard(packet: &[u8]) -> bool {
         (32..=MAX_PACKET).contains(&packet.len())
@@ -274,15 +309,19 @@ mod host {
         }
     }
 
-    fn serve(public: Option<(UdpSocket, UdpSocket)>, servers: Paths) -> Result<()> {
+    fn serve(
+        public: Option<(UdpSocket, UdpSocket)>,
+        servers: Paths,
+        link: AdapterLink,
+    ) -> Result<()> {
         let private = UdpSocket::bind(PRIVATE_BIND).context("bind private broker relay")?;
         private.set_nonblocking(true)?;
         private.set_write_timeout(Some(Duration::from_millis(10)))?;
 
-        let adapter = UdpSocket::bind(ADAPTER_BIND).context("bind Hermit adapter")?;
+        let adapter = UdpSocket::bind(link.bind).context("bind WGH1 adapter")?;
         adapter
-            .connect(ADAPTER)
-            .context("connect pinned Hermit adapter")?;
+            .connect(link.peer)
+            .context("connect pinned WGH1 adapter")?;
         adapter.set_nonblocking(true)?;
         adapter.set_write_timeout(Some(Duration::from_millis(10)))?;
 
@@ -296,7 +335,8 @@ mod host {
             inputs.push(socket);
         }
         eprintln!(
-            "reader-hermit-link: WGH1 adapter ready; public={}",
+            "reader-hermit-link: WGH1 adapter ready; mode={}; public={}",
+            link.mode,
             if public.is_some() {
                 "inherited"
             } else {
@@ -315,7 +355,7 @@ mod host {
             }
 
             if let Some((len, peer)) = receive_one(&adapter, ready[1], &mut buffer)?
-                && peer == ADAPTER
+                && peer == link.peer
             {
                 route_guest_frame(&buffer[..len], &private, public4, public6, &servers);
             }
@@ -348,7 +388,14 @@ mod host {
             None => None,
         };
         let servers = parse_stun_servers()?;
-        serve(public, servers)
+        let mode = match env::var("READER_LINK_ASTERINAS") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("invalid READER_LINK_ASTERINAS mode")
+            }
+        };
+        serve(public, servers, adapter_link(mode.as_deref())?)
     }
 
     #[cfg(test)]
@@ -491,9 +538,22 @@ mod host {
 
         #[test]
         fn adapter_peer_and_link_bindings_stay_fixed() {
-            assert_eq!(ADAPTER, "10.0.4.2:51820".parse().unwrap());
-            assert_eq!(ADAPTER_BIND, "10.0.4.1:51820".parse().unwrap());
+            assert_eq!(adapter_link(None).unwrap(), HERMIT_LINK);
+            assert_eq!(adapter_link(Some("0")).unwrap(), HERMIT_LINK);
+            assert_eq!(HERMIT_LINK.peer, "10.0.4.2:51820".parse().unwrap());
+            assert_eq!(HERMIT_LINK.bind, "10.0.4.1:51820".parse().unwrap());
             assert_eq!(PRIVATE_BIND, "10.0.2.2:51820".parse().unwrap());
+        }
+
+        #[test]
+        fn asterinas_adapter_uses_same_vnic_and_keeps_private_broker_tuple() {
+            let link = adapter_link(Some("1")).unwrap();
+            assert_eq!(link.mode, "asterinas");
+            assert_eq!(link.bind, "10.0.2.2:51821".parse().unwrap());
+            assert_eq!(link.peer, "10.0.2.15:51820".parse().unwrap());
+            assert_eq!(PRIVATE_BIND, "10.0.2.2:51820".parse().unwrap());
+            assert_eq!(BROKER_ADDR, "10.0.2.15:9000".parse().unwrap());
+            assert!(adapter_link(Some("true")).is_err());
         }
     }
 }

@@ -9,6 +9,7 @@ pub const MIN_KELVIN: u32 = 800;
 pub const MAX_KELVIN: u32 = 6500;
 pub const FINE_STEP: f64 = 0.001;
 pub const NAMES: [&str; 3] = ["Day", "Night", "Bedtime"];
+pub const TRACK_SAMPLES: usize = 9;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -101,10 +102,43 @@ pub struct Palette {
     pub accent: [f32; 3],
     #[serde(default)]
     pub chapter: Option<[f32; 3]>,
+    #[serde(default)]
+    pub menu_button: Option<[f32; 3]>,
     pub light: bool,
 }
 
 impl Profile {
+    pub fn color_tracks(self, axes: u8, temperatures: &[u32; TRACK_SAMPLES]) -> [[i32; TRACK_SAMPLES]; 3] {
+        let kelvin = kelvin_at(self.position);
+        let tint = temperature_tint(kelvin);
+        let base = base_color(self.hue, self.whiteness);
+        let swatch = |base, kelvin, tint| {
+            let color = apply_temperature(base, kelvin, tint);
+            let visible = if self.background {
+                fit_contrast(color, BLACK, WHITE, 4.65)
+            } else {
+                color
+            };
+            let [r, g, b] = visible.map(|channel| (channel * 255.).round() as u8);
+            i32::from_be_bytes([255, r, g, b])
+        };
+        let mut tracks = [[0; TRACK_SAMPLES]; 3];
+        for (i, temperature) in temperatures.iter().enumerate() {
+            let fraction = i as f64 / (TRACK_SAMPLES - 1) as f64;
+            if axes & 1 != 0 {
+                tracks[0][i] = swatch(base_color(fraction * 360., self.whiteness), kelvin, tint);
+            }
+            if axes & 2 != 0 {
+                tracks[1][i] = swatch(base_color(self.hue, fraction), kelvin, tint);
+            }
+            if axes & 4 != 0 {
+                let temperature = (*temperature).clamp(MIN_KELVIN, MAX_KELVIN);
+                tracks[2][i] = swatch(base, temperature, temperature_tint(temperature));
+            }
+        }
+        tracks
+    }
+
     pub fn palette(self) -> Palette {
         let kelvin = kelvin_at(self.position);
         let tint = temperature_tint(kelvin);
@@ -153,6 +187,7 @@ impl Profile {
             ink,
             accent,
             chapter: Some(chapter),
+            menu_button: Some(apply_temperature([1., 0.80, 0.14], kelvin, tint)),
             light: self.background,
         }
     }
@@ -344,6 +379,39 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap();
         assert_eq!(values, restored);
         assert!(kelvin_at(FINE_STEP) - 800 < 6500 - kelvin_at(1. - FINE_STEP));
+    }
+
+    #[test]
+    fn color_controls_repaint_the_other_tracks_and_keep_action_color_temperature_only() {
+        let temperatures = [800, 1300, 1900, 2500, 3150, 3800, 4600, 5550, 6500];
+        let profile = Profile {
+            background: false,
+            hue: 25.,
+            whiteness: 0.24,
+            position: position_at(6200),
+            ..Profile::default()
+        };
+        let varied_hue = Profile { hue: 230., ..profile };
+        let varied_white = Profile { whiteness: 0.80, ..profile };
+        let warmer = Profile { position: position_at(2300), ..profile };
+        let original = profile.color_tracks(7, &temperatures);
+        let hue = varied_hue.color_tracks(7, &temperatures);
+        let white = varied_white.color_tracks(7, &temperatures);
+        let warm = warmer.color_tracks(7, &temperatures);
+        assert_eq!(original[0], hue[0]);
+        assert_ne!(original[1], hue[1]);
+        assert_ne!(original[2], hue[2]);
+        assert_ne!(original[0], white[0]);
+        assert_eq!(original[1], white[1]);
+        assert_ne!(original[2], white[2]);
+        assert_ne!(original[0], warm[0]);
+        assert_ne!(original[1], warm[1]);
+        assert_eq!(original[2], warm[2]);
+        assert_eq!(profile.color_tracks(6, &temperatures), [[0; TRACK_SAMPLES], original[1], original[2]]);
+        let action = profile.palette().menu_button;
+        assert_eq!(action, varied_hue.palette().menu_button);
+        assert_eq!(action, varied_white.palette().menu_button);
+        assert_ne!(action, warmer.palette().menu_button);
     }
 
     fn rgb8(color: [f32; 3]) -> [u8; 3] {

@@ -15,6 +15,8 @@ fn start_renderer(base: &Path, cfg: &Config, dir: &Path) -> Result<Process> {
     cmd.arg("--ro-bind").arg(&cfg.snapshot).arg("/corpus");
     let mode = if cfg.hermit {
         "hermit"
+    } else if cfg.single_guest {
+        "asterinas"
     } else {
         let socket = dir.join("print/print.sock");
         if socket.try_exists()? {
@@ -27,6 +29,110 @@ fn start_renderer(base: &Path, cfg: &Config, dir: &Path) -> Result<Process> {
         "unix"
     };
     Process::spawn(cmd.args(["--", "/reader-print", mode, &cfg.corpus_pin]))
+}
+
+fn reflectors(cfg: &Config) -> String {
+    cfg.reflectors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(super) fn hermit_runner_command(
+    base: &Path,
+    cfg: &Config,
+    guest: &HermitGuest,
+    state_dir: &Path,
+) -> Command {
+    let mut command = Command::new(base.join("bin/run-hermit-uhyve"));
+    command
+        .arg(base.join("bin/reader-hermit"))
+        .arg("--storage-dir")
+        .arg(&cfg.snapshot)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--manifest-sha256")
+        .arg(&cfg.manifest_pin)
+        .arg("--tap")
+        .arg(&guest.tap);
+    let (address, prefix, gateway) = guest.ipv4;
+    command
+        .arg("--ip")
+        .arg(address.to_string())
+        .arg("--prefix")
+        .arg(prefix.to_string())
+        .arg("--gateway")
+        .arg(gateway.to_string());
+    if let Some((address, prefix, gateway)) = guest.ipv6 {
+        command
+            .arg("--ipv6")
+            .arg(address.to_string())
+            .arg("--ipv6-prefix")
+            .arg(prefix.to_string())
+            .arg("--ipv6-gateway")
+            .arg(gateway.to_string());
+    }
+    command.args(["--memory", "1024MiB", "--cpus", "2"]);
+    command
+}
+
+pub(super) fn run_hermit_single_guest(base: &Path, cfg: &Config, lab: bool) -> Result<()> {
+    ensure!(
+        cfg.hermit_single_guest(),
+        "direct Hermit runner requested for another runtime mode"
+    );
+    ensure!(
+        lab,
+        "Hermit single-guest runner is lab-only while Asterinas remains live"
+    );
+    ensure!(
+        !rustix::process::getuid().is_root(),
+        "run the Hermit lab as an unprivileged user"
+    );
+    verify(base, cfg)?;
+    let guest = cfg
+        .hermit_guest()?
+        .context("Hermit single-guest configuration is required")?;
+    validate_hermit_guest(&guest)?;
+    let state_dir = hermit_state_dir(base, &guest)?;
+    ensure!(
+        cfg.snapshot.is_dir(),
+        "Hermit lab snapshot directory is missing"
+    );
+    let runner = base.join("bin/run-hermit-uhyve");
+    ensure!(
+        fs::metadata(&runner)?.permissions().mode() & 0o111 != 0,
+        "staged Uhyve runner is not executable"
+    );
+    let status = hermit_runner_command(base, cfg, &guest, &state_dir).status()?;
+    ensure!(status.success(), "run-hermit-uhyve exited with {status}");
+    Ok(())
+}
+
+fn public_v6(base: &Path, lab: bool) -> Result<String> {
+    if lab {
+        return Ok("-".into());
+    }
+    let endpoints: Value = serde_json::from_reader(File::open(base.join("state/endpoints.json"))?)?;
+    let addr: SocketAddr = endpoints["v6"]
+        .as_str()
+        .context("missing public endpoint")?
+        .parse()?;
+    ensure!(
+        addr.is_ipv6() && addr.port() == PORT && permitted(addr),
+        "invalid public endpoint"
+    );
+    Ok(addr.to_string())
+}
+
+pub(super) fn single_guest_args(base: &Path, cfg: &Config, lab: bool) -> Result<String> {
+    let v6 = public_v6(base, lab)?;
+    let stun = reflectors(cfg);
+    let stun = if stun.is_empty() || lab { "-" } else { &stun };
+    Ok(format!(
+        " hsm.single_guest=1 hsm.hub_adapter=1 hsm.hub_v6={v6} hsm.hub_stun={stun}"
+    ))
 }
 
 fn hermit(base: &Path, cfg: &Config, lab: bool, stun: &str, watch: &mut Watch) -> Result<Process> {
@@ -122,21 +228,7 @@ fn hermit(base: &Path, cfg: &Config, lab: bool, stun: &str, watch: &mut Watch) -
         cmd.arg("--file-mapping")
             .arg(format!("/keys/{name}:/root/{name}"));
     }
-    let v6 = if lab {
-        "-".to_owned()
-    } else {
-        let endpoints: Value =
-            serde_json::from_reader(File::open(base.join("state/endpoints.json"))?)?;
-        let addr: SocketAddr = endpoints["v6"]
-            .as_str()
-            .context("missing public endpoint")?
-            .parse()?;
-        ensure!(
-            addr.is_ipv6() && addr.port() == PORT && permitted(addr),
-            "invalid public endpoint"
-        );
-        addr.to_string()
-    };
+    let v6 = public_v6(base, lab)?;
     cmd.args([
         "/reader",
         "--",
@@ -162,18 +254,17 @@ pub(super) fn start(
     dir: &Path,
     watch: &mut Watch,
 ) -> Result<Data> {
-    let name = if cfg.hermit {
+    ensure!(
+        !cfg.hermit_single_guest(),
+        "single-guest Hermit must launch directly through run-hermit-uhyve"
+    );
+    let name = if cfg.hermit || cfg.single_guest {
         "reader-hermit-link"
     } else {
         "reader-hub"
     };
     let mut hub = sandbox(base, name);
-    let stun = cfg
-        .reflectors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let stun = reflectors(cfg);
     if !lab {
         hub.arg("--ro-bind")
             .arg(dir.join("pass"))
@@ -189,7 +280,13 @@ pub(super) fn start(
     }
     fs::create_dir(dir.join("print"))?;
     let renderer = start_renderer(base, cfg, dir)?;
-    let (server, link) = if cfg.hermit {
+    let (server, link) = if cfg.single_guest {
+        hub.args(["--setenv", "READER_LINK_ASTERINAS", "1"]);
+        (
+            Process::spawn(hub.args(["--", "/reader-hermit-link"]))?,
+            None,
+        )
+    } else if cfg.hermit {
         // Neither private files nor the corpus are mounted in the socket bridge.
         let adapter = Process::spawn(hub.args(["--", "/reader-hermit-link"]))?;
         (hermit(base, cfg, lab, &stun, watch)?, Some(adapter))

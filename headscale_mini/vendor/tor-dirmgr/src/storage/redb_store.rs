@@ -5,11 +5,12 @@ use crate::docmeta::{AuthCertMeta, ConsensusMeta};
 use crate::err::ReadOnlyStorageError;
 use crate::{Error, Result};
 use fslock_guard::LockFileGuard;
-use redb::{Database, ReadableTable, TableDefinition, TableHandle};
+use redb::{Database, ReadableTable, StorageBackend, TableDefinition, TableHandle};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use time::OffsetDateTime;
 use tor_netdoc::doc::authcert::AuthCertKeyIds;
@@ -33,6 +34,104 @@ const ROUTERDESCS: Def = TableDefinition::new("ROUTERDESCS");
 const BRIDGES: Def = TableDefinition::new("BRIDGES");
 const SCHEMA_VERSION: u32 = 1;
 const SCHEMA_KEY: &str = "meta:schema";
+/// Maximum logical database size for Hermit's in-memory directory cache.
+///
+/// The redb page cache is separately limited to 4 MiB. This bounds the backing
+/// database bytes as well, so directory documents cannot grow the shared guest
+/// address space without limit.
+const MAX_IN_MEMORY_DATABASE_BYTES: usize = 128 * 1024 * 1024;
+
+/// A redb backend that rejects database growth beyond a fixed byte limit.
+#[derive(Debug)]
+struct BoundedInMemoryBackend {
+    bytes: RwLock<Vec<u8>>,
+    max_bytes: usize,
+}
+
+impl BoundedInMemoryBackend {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: RwLock::new(Vec::new()),
+            max_bytes,
+        }
+    }
+
+    fn limit_error() -> io::Error {
+        io::Error::new(
+            ErrorKind::OutOfMemory,
+            "in-memory directory cache size limit exceeded",
+        )
+    }
+
+    fn poisoned_lock_error() -> io::Error {
+        io::Error::new(ErrorKind::Other, "in-memory directory cache lock poisoned")
+    }
+}
+
+impl StorageBackend for BoundedInMemoryBackend {
+    fn len(&self) -> io::Result<u64> {
+        let bytes = self.bytes.read().map_err(|_| Self::poisoned_lock_error())?;
+        u64::try_from(bytes.len()).map_err(|_| Self::limit_error())
+    }
+
+    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let offset = usize::try_from(offset)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "database offset too large"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "database range overflow"))?;
+        let bytes = self.bytes.read().map_err(|_| Self::poisoned_lock_error())?;
+        if end > bytes.len() {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "database read exceeds in-memory storage",
+            ));
+        }
+        Ok(bytes[offset..end].to_vec())
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len).map_err(|_| Self::limit_error())?;
+        if len > self.max_bytes {
+            return Err(Self::limit_error());
+        }
+        let mut bytes = self.bytes.write().map_err(|_| Self::poisoned_lock_error())?;
+        if bytes.len() < len {
+            let additional = len - bytes.len();
+            bytes
+                .try_reserve_exact(additional)
+                .map_err(|error| io::Error::new(ErrorKind::OutOfMemory, error.to_string()))?;
+            bytes.resize(len, 0);
+        } else {
+            bytes.truncate(len);
+        }
+        Ok(())
+    }
+
+    fn sync_data(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let offset = usize::try_from(offset)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "database offset too large"))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "database range overflow"))?;
+        if end > self.max_bytes {
+            return Err(Self::limit_error());
+        }
+        let mut bytes = self.bytes.write().map_err(|_| Self::poisoned_lock_error())?;
+        if end > bytes.len() {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "database write exceeds allocated in-memory storage",
+            ));
+        }
+        bytes[offset..end].copy_from_slice(data);
+        Ok(())
+    }
+}
 
 /// Persistent directory cache stored in dir.redb.
 ///
@@ -41,7 +140,7 @@ const SCHEMA_KEY: &str = "meta:schema";
 /// directory manager's writer ownership convention.
 pub(crate) struct RedbStore {
     db: Database,
-    _path: PathBuf,
+    path: Option<PathBuf>,
     lock: Option<LockFileGuard>,
     readonly: bool,
 }
@@ -111,8 +210,34 @@ impl RedbStore {
         Self::check_schema(&db, readonly)?;
         Ok(Self {
             db,
-            _path: db_path,
+            path: Some(db_path),
             lock,
+            readonly,
+        })
+    }
+
+    /// Create a disposable directory cache for a single Hermit image.
+    ///
+    /// The cache is intentionally lost when the image stops.  Arti will fetch
+    /// the current directory documents again after its next start.  Persistent
+    /// service identity and onion-service state are stored separately by Arti.
+    pub(crate) fn in_memory(readonly: bool) -> Result<Self> {
+        Self::in_memory_with_limit(readonly, MAX_IN_MEMORY_DATABASE_BYTES)
+    }
+
+    pub(super) fn in_memory_with_limit(readonly: bool, max_bytes: usize) -> Result<Self> {
+        let mut builder = Database::builder();
+        builder.set_cache_size(4 * 1024 * 1024);
+        let db = builder
+            .create_with_backend(BoundedInMemoryBackend::new(max_bytes))
+            .map_err(redb_error)?;
+        // Set up the schema before honoring `readonly`, since a newly created
+        // in-memory backend has no tables for Arti's initial read-only lookups.
+        Self::check_schema(&db, false)?;
+        Ok(Self {
+            db,
+            path: None,
+            lock: None,
             readonly,
         })
     }
@@ -227,15 +352,17 @@ impl Store for RedbStore {
         if !self.readonly {
             return Ok(true);
         }
-        let lock_path = self
-            ._path
-            .parent()
-            .ok_or_else(|| Error::Redb("cache database has no parent directory".to_owned()))?
-            .join("dir.lock");
-        let Some(lock) = LockFileGuard::try_lock(&lock_path).map_err(Error::from_lockfile)? else {
-            return Ok(false);
-        };
-        self.lock = Some(lock);
+        if let Some(path) = self.path.as_ref() {
+            let lock_path = path
+                .parent()
+                .ok_or_else(|| Error::Redb("cache database has no parent directory".to_owned()))?
+                .join("dir.lock");
+            let Some(lock) = LockFileGuard::try_lock(&lock_path).map_err(Error::from_lockfile)?
+            else {
+                return Ok(false);
+            };
+            self.lock = Some(lock);
+        }
         self.readonly = false;
         Ok(true)
     }

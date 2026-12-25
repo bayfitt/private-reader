@@ -10,6 +10,7 @@ use control_proto::{
 use reader_client::{Reader, Route, Stage};
 use reader_kem::{Offer, VerifiedOffer};
 use std::{
+    cell::Cell,
     env, fs,
     net::SocketAddr,
     os::unix::fs::DirBuilderExt,
@@ -26,6 +27,18 @@ fn fresh() -> Key {
     let mut buf = [0; 32];
     getrandom::fill(&mut buf).unwrap();
     buf
+}
+
+async fn link_echo(conn: &mut reader_client::DirectSession) -> Result<()> {
+    // Experimental IP protocol 253, valid checksum, unique four-byte payload.
+    let mut packet = [
+        0x45, 0, 0, 24, 0, 0, 0, 0, 64, 253, 0xb1, 0x66, 100, 64, 0, 2, 100, 64, 0, 1, 0, 0, 0, 0,
+    ];
+    packet[20..].copy_from_slice(&fresh()[..4]);
+    conn.send_ipv4(&packet).await?;
+    packet[12..20].rotate_left(4);
+    ensure!(conn.receive_ipv4().await? == packet);
+    Ok(())
 }
 
 async fn client(held: u16) -> Result<()> {
@@ -49,21 +62,13 @@ async fn client(held: u16) -> Result<()> {
                 Stage::Handshaking(Route::Cached) | Stage::Connected(Route::Cached) => (),
                 // Stop before contacting Arti. Distinguish a requested refresh
                 // from both an authenticated echo and a failed test harness.
-                Stage::Refreshing => std::process::exit(REFRESH),
+                Stage::Refreshing | Stage::Recovering(_) => std::process::exit(REFRESH),
                 _ => panic!("unexpected setup stage"),
             }
         })
         .await?;
     ensure!(route == Route::Cached && conn.endpoint() == endpoint);
-    // Experimental IP protocol 253, valid checksum, unique four-byte payload.
-    let mut packet = [
-        0x45, 0, 0, 24, 0, 0, 0, 0, 64, 253, 0xb1, 0x66, 100, 64, 0, 2, 100, 64, 0, 1, 0, 0, 0, 0,
-    ];
-    packet[20..].copy_from_slice(&fresh()[..4]);
-    conn.send_ipv4(&packet).await?;
-    packet[12..20].rotate_left(4);
-    ensure!(conn.receive_ipv4().await? == packet);
-    Ok(())
+    link_echo(&mut conn).await
 }
 
 struct Fixture<'a> {
@@ -85,7 +90,7 @@ impl<'a> Fixture<'a> {
         let hub = Hub::new(fresh(), psk)?;
         let h = hub.public_key();
         let at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let expires = at + 120;
+        let expires = at + 3600;
         let profile = Bootstrap {
             hub: h,
             epoch: 1,
@@ -352,6 +357,80 @@ async fn trial(ep: &str, wifi: Option<u32>) -> Result<()> {
     result
 }
 
+// Exercise the same open socket across a real idle interval. Neither the
+// client nor the loopback fixture requires a production account or Tor.
+async fn idle(socket_family: &str, delay: Duration) -> Result<()> {
+    let endpoint = match socket_family {
+        "v4" => "127.0.0.1:51820",
+        "v6" => "[::1]:51820",
+        _ => bail!("idle check expects v4 or v6"),
+    };
+    ensure!(
+        delay >= Duration::from_secs(1) && delay <= Duration::from_secs(1800),
+        "idle check expects 1 through 1800 seconds"
+    );
+    let dir = env::temp_dir().join(format!("reader-idle-{}", hex::encode(fresh())));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = async {
+        let mut fixture = Fixture::new(&dir, endpoint.parse()?).await?;
+        let (root, hub, endpoint): (Key, Key, SocketAddr) =
+            postcard::from_bytes(&fs::read(dir.join("pins.bin"))?)?;
+        let mut reader = Reader::open(&dir.join("test"), root, hub)?;
+        let idle = Cell::new(false);
+        let port = Cell::new(None);
+        let mut buf = [0; 1500];
+        let serve = async {
+            loop {
+                let (n, source) = fixture.socket.recv_from(&mut buf).await?;
+                ensure!(source.ip().is_loopback(), "non-test source");
+                ensure!(!idle.get(), "client sent a packet while idle");
+                ensure!(source.port() == port.get().unwrap_or(source.port()), "source port changed");
+                port.set(Some(source.port()));
+                let response = match fixture.hub.receive_datagram(source, &buf[..n], &fixture.peers)? {
+                    Action::SendToNetwork(response) => response,
+                    Action::DeliverIpv4(mut ip) => {
+                        ip[12..20].rotate_left(4);
+                        fixture.hub.send_ipv4(&ip, &fixture.peers)?
+                    }
+                    Action::Done => continue,
+                };
+                fixture.socket.send_to(&response.bytes, response.endpoint).await?;
+            }
+        };
+        let read = async {
+            let (route, mut conn) = reader.dial_with_status(None, |stage| {
+                assert!(matches!(
+                    stage,
+                    Stage::Handshaking(Route::Cached) | Stage::Connected(Route::Cached)
+                ));
+            }).await?;
+            ensure!(route == Route::Cached && conn.endpoint() == endpoint);
+            timeout(Duration::from_secs(3), link_echo(&mut conn)).await??;
+            println!("{socket_family} initial encrypted echo; idling {} s", delay.as_secs());
+            idle.set(true);
+            tokio::time::sleep(delay).await;
+            idle.set(false);
+            let start = Instant::now();
+            let rekeyed = conn.rekey_if_due(Duration::from_secs(3)).await?;
+            timeout(Duration::from_secs(3), link_echo(&mut conn)).await??;
+            if delay >= Duration::from_secs(120) {
+                ensure!(rekeyed, "old session keys were not refreshed");
+            }
+            println!(
+                "{socket_family} encrypted echo after {} s idle in {} ms; rekeyed={rekeyed}; same port; no Tor",
+                delay.as_secs(), start.elapsed().as_millis()
+            );
+            Ok(())
+        };
+        tokio::select! {
+            result = read => result,
+            result = serve => result,
+        }
+    }.await;
+    fs::remove_dir_all(&dir)?;
+    result
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -361,9 +440,12 @@ async fn main() -> Result<()> {
             trial("[::1]:51820", None).await
         }
         [cmd, pid] if cmd == "--two-isp" => trial(LAB_HUB, Some(pid.parse()?)).await,
+        [cmd, family, seconds] if cmd == "--idle" => {
+            idle(family, Duration::from_secs(seconds.parse()?)).await
+        }
         [cmd, port] if cmd == "child" => {
             timeout(Duration::from_secs(5), client(port.parse()?)).await?
         }
-        _ => bail!("usage: cached_reopen [--two-isp WIFI_LAB_PID]"),
+        _ => bail!("usage: cached_reopen [--two-isp WIFI_LAB_PID | --idle v4|v6 SECONDS]"),
     }
 }

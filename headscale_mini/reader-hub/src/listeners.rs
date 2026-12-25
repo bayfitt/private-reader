@@ -75,7 +75,9 @@ mod tests {
     #[test]
     fn requires_two_socket_rights_and_version_tag() -> Result<()> {
         let a = UdpSocket::bind("127.0.0.1:0")?;
-        let b = UdpSocket::bind("[::1]:0")?;
+        // This test covers descriptor count and the handoff tag. Keep it
+        // independent of whether the runner exposes IPv6 loopback.
+        let b = UdpSocket::bind("127.0.0.1:0")?;
         for (tag, n) in [(b"RWG1", 2usize), (b"RWG1", 1), (b"BAD!", 2)] {
             let (send, recv) = UnixStream::pair()?;
             let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];

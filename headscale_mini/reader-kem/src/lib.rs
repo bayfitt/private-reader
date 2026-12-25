@@ -6,6 +6,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
+use control_proto::entitlement::{self, DurableLease, PathGrant, PathRecoveryRequest};
 use control_proto::punch::{self, Claim, Paths, Routes};
 use control_proto::{
     EndpointLease, Error, InviteRejected, Key, MAX_FRAME, Message, RegisterRequest, peer_wire,
@@ -82,6 +83,7 @@ pub struct Session {
     pub psk: Zeroizing<Key>,
     signed: Vec<u8>,
     routes: Option<(Paths, Vec<u8>)>,
+    entitlement: Option<Vec<u8>>,
 }
 impl Offer {
     pub fn start(mut request: RegisterRequest, signer: &Key) -> Result<(Self, Vec<u8>), Error> {
@@ -131,7 +133,7 @@ impl Offer {
         let lease = EndpointLease::verify(signed, pin)?;
         request.nonce = commitment(&self.0.encapsulation_key().to_bytes());
         lease.check(&request, now)?;
-        let routes = Session::verified_routes(proof, pin, &lease)?;
+        let routes = Session::verified_routes(proof, pin, &lease, signed, now)?;
         let (ct, sealed) = rest.split_at(CIPHERTEXT_SIZE);
         let ct = Ciphertext::try_from(ct).map_err(|_| Error::Format)?;
         let mut shared = self.0.try_decapsulate(&ct).map_err(|_| Error::Signature)?;
@@ -142,6 +144,7 @@ impl Offer {
             psk: psk?,
             signed: signed.to_vec(),
             routes,
+            entitlement: None,
         })
     }
 
@@ -208,8 +211,35 @@ impl Session {
         proof: Option<&[u8]>,
         pin: &Key,
         lease: &EndpointLease,
+        signed_lease: &[u8],
+        now: u64,
     ) -> Result<Option<(Paths, Vec<u8>)>, Error> {
         let Some(proof) = proof else { return Ok(None) };
+        if proof.get(4) == Some(&<PathGrant as Message>::PURPOSE) {
+            let grant = PathGrant::verify(proof, pin)?;
+            let request = PathRecoveryRequest {
+                machine: grant.machine,
+                node: grant.node,
+                hub: grant.hub,
+                lease_hash: grant.lease_hash,
+                nonce: grant.nonce,
+                issued: grant.issued,
+                expires: grant.expires,
+                paths: grant.paths,
+            };
+            if grant.machine != lease.machine
+                || grant.node != lease.node
+                || grant.hub != lease.hub
+                || grant.lease_hash != entitlement::lease_hash(signed_lease)
+            {
+                return Err(Error::Identity);
+            }
+            return match grant.check(&request, now) {
+                Ok(()) => Ok(Some((grant.paths, proof.to_vec()))),
+                Err(Error::Expired) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
         let routes = Routes::verify(proof, pin)?;
         if routes.nonce != lease.nonce
             || routes.hub != lease.hub
@@ -218,6 +248,9 @@ impl Session {
             || !routes.paths.valid()
         {
             return Err(Error::Identity);
+        }
+        if routes.expires <= now {
+            return Ok(None);
         }
         Ok(Some((routes.paths, proof.to_vec())))
     }
@@ -230,6 +263,97 @@ impl Session {
     /// Only the issuer can add a changed public UDP port or address.
     pub fn coordinated(&self) -> bool {
         self.routes.is_some()
+    }
+
+    pub fn is_durable(&self) -> bool {
+        self.entitlement.is_some()
+    }
+
+    pub fn valid_until(&self) -> u64 {
+        if self.is_durable() {
+            u64::MAX
+        } else {
+            self.lease.expires
+        }
+    }
+
+    pub fn entitlement_bytes(&self) -> Option<&[u8]> {
+        self.entitlement.as_deref()
+    }
+
+    /// Bind a fresh broker response to this exact signed legacy lease.
+    pub fn apply_entitlement(
+        &mut self,
+        raw: &[u8],
+        pin: &Key,
+        nonce: &Key,
+        now: u64,
+    ) -> Result<(), Error> {
+        let grant = DurableLease::verify(raw, pin)?;
+        grant.check(
+            &self.lease.machine,
+            &self.lease.node,
+            &self.lease.hub,
+            &entitlement::lease_hash(&self.signed),
+            nonce,
+            now,
+        )?;
+        self.entitlement = Some(raw.to_vec());
+        Ok(())
+    }
+
+    /// Verify a durable entitlement restored beside a legacy-compatible lease.
+    pub fn restore_entitlement(&mut self, raw: &[u8], pin: &Key, now: u64) -> Result<(), Error> {
+        let grant = DurableLease::verify(raw, pin)?;
+        grant.check(
+            &self.lease.machine,
+            &self.lease.node,
+            &self.lease.hub,
+            &entitlement::lease_hash(&self.signed),
+            &grant.nonce,
+            now,
+        )?;
+        self.entitlement = Some(raw.to_vec());
+        Ok(())
+    }
+
+    pub fn recovery_request(
+        &self,
+        signer: &Key,
+        paths: Paths,
+        now: u64,
+    ) -> Result<(PathRecoveryRequest, Vec<u8>), Error> {
+        if !paths.valid() || paths.empty() {
+            return Err(Error::Identity);
+        }
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| Error::Identity)?;
+        let request = PathRecoveryRequest {
+            machine: self.lease.machine,
+            node: self.lease.node,
+            hub: self.lease.hub,
+            lease_hash: entitlement::lease_hash(&self.signed),
+            nonce,
+            issued: now,
+            expires: now
+                .checked_add(entitlement::PATH_LIFETIME)
+                .ok_or(Error::Expired)?,
+            paths,
+        };
+        Ok((request, request.sign(signer)?))
+    }
+
+    pub fn apply_path_grant(
+        &mut self,
+        raw: &[u8],
+        pin: &Key,
+        request: &PathRecoveryRequest,
+        now: u64,
+    ) -> Result<Paths, Error> {
+        let grant = PathGrant::verify(raw, pin)?;
+        grant.check(request, now)?;
+        self.routes = Some((grant.paths, raw.to_vec()));
+        Ok(grant.paths)
     }
 
     /// Cache only the signed lease and a device-wrapped key after a successful dial.
@@ -245,6 +369,17 @@ impl Session {
         bytes: &[u8],
         pin: &Key,
         device: &Key,
+        expected: RegisterRequest,
+        now: u64,
+    ) -> Result<Self, Error> {
+        Self::restore_with_entitlement(bytes, None, pin, device, expected, now)
+    }
+
+    pub fn restore_with_entitlement(
+        bytes: &[u8],
+        entitlement_bytes: Option<&[u8]>,
+        pin: &Key,
+        device: &Key,
         mut expected: RegisterRequest,
         now: u64,
     ) -> Result<Self, Error> {
@@ -252,15 +387,25 @@ impl Session {
         let (signed, sealed) = suffix(bytes, SEALED)?;
         let lease = EndpointLease::verify(signed, pin)?;
         expected.nonce = lease.nonce;
-        lease.check(&expected, now)?;
+        lease.check_identity(&expected)?;
+        if entitlement_bytes.is_none() {
+            lease.check(&expected, now)?;
+        } else {
+            lease.check_durable(&expected, now)?;
+        }
         let psk = unwrap_key(&cache_key(device), signed, sealed)?;
-        let routes = Self::verified_routes(proof, pin, &lease)?;
-        Ok(Self {
+        let routes = Self::verified_routes(proof, pin, &lease, signed, now)?;
+        let mut session = Self {
             lease,
             psk,
             routes,
             signed: signed.to_vec(),
-        })
+            entitlement: None,
+        };
+        if let Some(entitlement_bytes) = entitlement_bytes {
+            session.restore_entitlement(entitlement_bytes, pin, now)?;
+        }
+        Ok(session)
     }
 }
 

@@ -49,9 +49,11 @@ final class LoadBar extends LinearLayout {
         long received = wire & 0xffff_ffffL, length = wire >>> 32;
         String elapsed = ProgressUnits.elapsed(System.nanoTime() - ticket.startedNanos);
         int percent = part.percent(received, length);
+        boolean fullyPreloaded = part.total > 0 && part.done >= part.total && part.network == 0;
+        bar.setVisibility(fullyPreloaded ? View.GONE : View.VISIBLE);
         if (part.expected > 0) {
             String detail = ProgressUnits.transfer(part.bytes + received, part.expected) + elapsed;
-            if (part.total > 1) detail += " · " + part.unit + " " + part.done + " / " + part.total;
+            if (part.total > 0) detail += " · " + part.unit + " " + part.done + " / " + part.total;
             if (part.network >= 0 && part.bytes > part.network)
                 detail += "\nCached " + ProgressUnits.bytes(part.bytes - part.network)
                         + " · Network " + ProgressUnits.bytes(part.network + received);

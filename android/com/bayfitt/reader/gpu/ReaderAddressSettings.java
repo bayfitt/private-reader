@@ -28,6 +28,7 @@ final class ReaderAddressSettings extends LinearLayout {
     private final Button paste;
     private final TextView serial;
     private final TextView status;
+    private final Button copyFailure;
     private final ProgressBar progress;
     private long operation;
     private boolean pending;
@@ -61,7 +62,7 @@ final class ReaderAddressSettings extends LinearLayout {
         invitation.setContentDescription("Signed Reader invitation text");
         addView(invitation, new LayoutParams(-1, -2));
 
-        paste = button("Paste invitation", this::paste);
+        paste = ClipboardActionButton.paste(activity,"Paste invitation",this::paste);
         addView(paste);
         connect = button(firstRun ? "Connect" : "Connect with invitation", this::connect);
         connect.setContentDescription(firstRun
@@ -77,6 +78,10 @@ final class ReaderAddressSettings extends LinearLayout {
 
         status = label("");
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setTextIsSelectable(true);
+        copyFailure=ClipboardActionButton.copy(activity,"Copy error",this::copyFailure);
+        copyFailure.setVisibility(GONE);
+        addView(copyFailure,new LayoutParams(-1,-2));
         progress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         progress.setVisibility(GONE);
         progress.setContentDescription("Reader enrollment in progress");
@@ -111,20 +116,21 @@ final class ReaderAddressSettings extends LinearLayout {
         ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
         ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
         if (clip == null || clip.getItemCount() == 0) {
-            status.setText("Copy the signed invitation first, then tap Paste invitation.");
+            showFailure("Copy the signed invitation first, then tap Paste invitation.");
             return;
         }
         try {
             CharSequence text = clip.getItemAt(0).coerceToText(activity);
             if (text == null || text.length() == 0) {
-                status.setText("The clipboard has no invitation text. Copy the full invitation and try again.");
+                showFailure("The clipboard has no invitation text. Copy the full invitation and try again.");
             } else {
                 invitation.setText(text);
                 invitation.setError(null);
                 status.setText("");
+                copyFailure.setVisibility(GONE);
             }
         } catch (RuntimeException unavailable) {
-            status.setText("The invitation could not be pasted. Copy it again and retry.");
+            showFailure("The invitation could not be pasted. Copy it again and retry.");
         }
     }
 
@@ -133,13 +139,14 @@ final class ReaderAddressSettings extends LinearLayout {
         String text = invitation.getText().toString().trim();
         if (!isInviteOrJson(text)) {
             invitation.setError("Paste the full signed Reader invitation.");
-            status.setText("A signed private-reader:4:invite: invitation or its signed JSON is required.");
+            showFailure("A signed private-reader:4:invite: invitation or its signed JSON is required.");
             return;
         }
 
         final long request = ++operation;
         setPending(true);
         status.setText("Checking the invitation and connecting securely… This can take up to two minutes.");
+        copyFailure.setVisibility(GONE);
         worker.execute(() -> {
             try {
                 access.changeAddress(text);
@@ -151,17 +158,18 @@ final class ReaderAddressSettings extends LinearLayout {
                     invitation.setText("");
                     invitation.setError(null);
                     status.setText("Reader connected. Your invitation has been used for this installation.");
+                    copyFailure.setVisibility(GONE);
                     refreshEnrollment();
                     connected.run();
                 });
             } catch (IOException error) {
                 String message = safeMessage(error.getMessage());
-                postIfCurrent(request, () -> status.setText(message));
+                postIfCurrent(request, () -> showFailure(message));
             } catch (RuntimeException error) {
-                postIfCurrent(request, () -> status.setText(
+                postIfCurrent(request, () -> showFailure(
                         "Couldn't connect right now. Check your connection and try again."));
             } catch (LinkageError error) {
-                postIfCurrent(request, () -> status.setText(
+                postIfCurrent(request, () -> showFailure(
                         "Private connection support is unavailable. Try again after updating the app."));
             } finally {
                 postIfCurrent(request, () -> setPending(false));
@@ -182,6 +190,22 @@ final class ReaderAddressSettings extends LinearLayout {
         return !text.isEmpty() && text.length() <= MAX_INVITE_CHARS
                 && (text.startsWith("private-reader:4:invite:")
                 || text.startsWith("{") && text.endsWith("}"));
+    }
+
+    private void showFailure(String message) {
+        status.setText(message);
+        copyFailure.setVisibility(VISIBLE);
+    }
+
+    private void copyFailure() {
+        try {
+            ClipboardManager clipboard=activity.getSystemService(ClipboardManager.class);
+            if(clipboard==null)throw new IllegalStateException("Clipboard unavailable");
+            clipboard.setPrimaryClip(ClipData.newPlainText("Private Reader error",status.getText()));
+            android.widget.Toast.makeText(activity,"Error copied.",android.widget.Toast.LENGTH_SHORT).show();
+        } catch(RuntimeException unavailable) {
+            android.widget.Toast.makeText(activity,"Error could not be copied.",android.widget.Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void setPending(boolean value) {

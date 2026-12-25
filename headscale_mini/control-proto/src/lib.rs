@@ -139,14 +139,7 @@ impl RegisterRequest {
     }
 }
 impl EndpointLease {
-    pub fn check(&self, request: &RegisterRequest, now: u64) -> Result<(), Error> {
-        if self.expires <= now
-            || self.issued > now.saturating_add(60)
-            || self.expires <= self.issued
-            || self.expires - self.issued > MAX_LEASE
-        {
-            return Err(Error::Expired);
-        }
+    pub fn check_identity(&self, request: &RegisterRequest) -> Result<(), Error> {
         if self.nonce != request.nonce
             || self.node != request.node
             || self.machine != request.machine
@@ -160,6 +153,27 @@ impl EndpointLease {
             return Err(Error::Identity);
         }
         Ok(())
+    }
+
+    pub fn check_durable(&self, request: &RegisterRequest, now: u64) -> Result<(), Error> {
+        if self.issued > now.saturating_add(60)
+            || self.expires <= self.issued
+            || self.expires - self.issued > MAX_LEASE
+        {
+            return Err(Error::Expired);
+        }
+        self.check_identity(request)
+    }
+
+    pub fn check(&self, request: &RegisterRequest, now: u64) -> Result<(), Error> {
+        if self.expires <= now
+            || self.issued > now.saturating_add(60)
+            || self.expires <= self.issued
+            || self.expires - self.issued > MAX_LEASE
+        {
+            return Err(Error::Expired);
+        }
+        self.check_identity(request)
     }
 }
 impl Bootstrap {
@@ -181,8 +195,11 @@ impl Bootstrap {
     }
 }
 pub mod admin;
+pub mod entitlement;
 pub mod hub_frame;
 pub mod punch;
 pub mod relay;
+pub mod routes;
 pub mod stun;
 pub mod update;
+pub use routes::{DerpRoute, NostrRoute, RouteConfig};

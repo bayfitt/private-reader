@@ -1,7 +1,7 @@
 //! The actual UDP file descriptors survive the signed onion rendezvous.
 //! There is exactly one candidate socket per family, never a spray of ports.
+use control_proto::punch::{permitted, Paths};
 use control_proto::Key;
-use control_proto::punch::{Paths, permitted};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{io, sync::atomic::Ordering::Relaxed};
 use tokio::net::UdpSocket;

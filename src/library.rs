@@ -180,7 +180,15 @@ pub fn order_public_catalog(bytes: &[u8]) -> Result<Value> {
 
 fn pins() -> &'static Value {
     static P: OnceLock<Value> = OnceLock::new();
-    P.get_or_init(|| serde_json::from_str(include_str!("../assets/library-pins.json")).expect("library pins"))
+    P.get_or_init(|| {
+        let mut catalog: Value = serde_json::from_str(include_str!("../assets/library-pins.json"))
+            .expect("library pins");
+        // Shard ordinals are hints. The client validates against the current
+        // hub's root and checks the content hash before using a record.
+        catalog["catalogShards"] = serde_json::from_str(include_str!("../assets/catalog-shards.json"))
+            .expect("catalog shard hints");
+        catalog
+    })
 }
 pub fn root() -> &'static Value { pins() }
 pub fn metadata(bytes: &[u8]) -> Result<Value> {
@@ -439,6 +447,25 @@ fn parse_single(p:&Value,project:bool)->Result<(Chapter,String)> {
 #[cfg(test)]
 mod catalog_order_tests {
     use super::*;
+
+    #[test]
+    fn catalog_hints_cover_each_bundled_title_once_without_exporting_content() {
+        let catalog = pins();
+        let mut seen = vec![false; catalog["works"].as_array().unwrap().len()];
+        let mut digests = std::collections::HashSet::new();
+        for part in catalog["catalogShards"].as_array().unwrap() {
+            assert_eq!(part.as_object().unwrap().len(), 3);
+            let hash = part["sha256"].as_str().unwrap();
+            assert!(hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()));
+            assert!(digests.insert(hash));
+            assert!(part["extra"].is_boolean());
+            for ordinal in part["works"].as_array().unwrap() {
+                let index = usize::try_from(ordinal.as_u64().unwrap()).unwrap();
+                assert!(!std::mem::replace(&mut seen[index], true));
+            }
+        }
+        assert!(seen.iter().all(|v| *v));
+    }
 
     const PRIVATE_EXTRAS: &[(&str, &[&str], &[&str])] = &[
         ("Historical Events on The Wars of God", &["Kabbalah", "Other Kabbalah Works"], &[]),

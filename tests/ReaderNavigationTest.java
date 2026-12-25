@@ -3,6 +3,7 @@ package com.bayfitt.reader.gpu;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ReaderNavigationTest {
@@ -23,6 +24,10 @@ public final class ReaderNavigationTest {
         check(AdjacentPolicy.sections(2400,800)==2, "medium flick prefetch");
         check(AdjacentPolicy.sections(6000,800)==4, "fast flick loads farther");
         check(!AdjacentPolicy.near(3000,800,1) && AdjacentPolicy.near(3000,800,4), "earlier fast prefetch");
+        check(Arrays.equals(AdjacentPolicy.neighbors(3,6),new int[]{4,2}), "warm next and previous");
+        check(Arrays.equals(AdjacentPolicy.neighbors(1,6),new int[]{2}), "first chapter has no previous");
+        check(Arrays.equals(AdjacentPolicy.neighbors(6,6),new int[]{5}), "last chapter has no next");
+        check(AdjacentPolicy.neighbors(1,1).length==0, "single chapter has no neighbors");
 
         File directory=Files.createTempDirectory("reader-cache-test").toFile();
         TextCache cache=new TextCache(directory,1);

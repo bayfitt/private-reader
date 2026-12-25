@@ -17,7 +17,7 @@ use std::{
     fs::{self, File},
     io::{self, IoSlice, Write},
     mem::MaybeUninit,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     os::{
         fd::AsFd,
         unix::{
@@ -35,6 +35,7 @@ use tempfile::{Builder, NamedTempFile};
 const PORT: u16 = 51820;
 const BRIDGE: &str = "10.0.2.2";
 const RULES: &str = include_str!("../../deploy/isolated.nft");
+const SINGLE_GUEST_RULES: &str = include_str!("../../deploy/single-guest.nft");
 const BROKER_RETRY_BACKOFF: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(10),
@@ -46,6 +47,24 @@ const BROKER_STABLE_PERIOD: Duration = Duration::from_secs(300);
 #[serde(deny_unknown_fields)]
 struct Config {
     hermit: bool,
+    #[serde(default)]
+    single_guest: bool,
+    #[serde(default)]
+    hermit_state: Option<PathBuf>,
+    #[serde(default)]
+    tap: Option<String>,
+    #[serde(default)]
+    hermit_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    hermit_prefix: Option<u8>,
+    #[serde(default)]
+    hermit_gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    hermit_ipv6: Option<Ipv6Addr>,
+    #[serde(default)]
+    hermit_ipv6_prefix: Option<u8>,
+    #[serde(default)]
+    hermit_ipv6_gateway: Option<Ipv6Addr>,
     device: String,
     reflectors: Vec<SocketAddr>,
     snapshot: PathBuf,
@@ -54,13 +73,97 @@ struct Config {
     files: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Clone)]
+struct HermitGuest {
+    state_dir: PathBuf,
+    tap: String,
+    ipv4: (Ipv4Addr, u8, Ipv4Addr),
+    ipv6: Option<(Ipv6Addr, u8, Ipv6Addr)>,
+}
+
+impl Config {
+    fn hermit_single_guest(&self) -> bool {
+        self.hermit && self.single_guest
+    }
+
+    fn hermit_guest(&self) -> Result<Option<HermitGuest>> {
+        if !self.hermit_single_guest() {
+            ensure!(
+                self.hermit_state.is_none()
+                    && self.tap.is_none()
+                    && self.hermit_ip.is_none()
+                    && self.hermit_prefix.is_none()
+                    && self.hermit_gateway.is_none()
+                    && self.hermit_ipv6.is_none()
+                    && self.hermit_ipv6_prefix.is_none()
+                    && self.hermit_ipv6_gateway.is_none(),
+                "Hermit single-guest networking is configured for another runtime mode"
+            );
+            return Ok(None);
+        }
+
+        let state_dir = self
+            .hermit_state
+            .clone()
+            .context("Hermit single-guest state directory is required")?;
+        let tap = self
+            .tap
+            .clone()
+            .context("Hermit single-guest TAP is required")?;
+        let ipv4 = (
+            self.hermit_ip
+                .context("Hermit single-guest IPv4 address is required")?,
+            self.hermit_prefix
+                .context("Hermit single-guest IPv4 prefix is required")?,
+            self.hermit_gateway
+                .context("Hermit single-guest IPv4 gateway is required")?,
+        );
+        let ipv6 = match (
+            self.hermit_ipv6,
+            self.hermit_ipv6_prefix,
+            self.hermit_ipv6_gateway,
+        ) {
+            (None, None, None) => None,
+            (Some(address), Some(prefix), Some(gateway)) => Some((address, prefix, gateway)),
+            _ => anyhow::bail!("Hermit IPv6 address, prefix and gateway must be supplied together"),
+        };
+        Ok(Some(HermitGuest {
+            state_dir,
+            tap,
+            ipv4,
+            ipv6,
+        }))
+    }
+}
+
+fn runtime_binaries(cfg: &Config) -> Vec<&'static str> {
+    use reader_operator::package::Mode;
+
+    if cfg.hermit_single_guest() {
+        reader_operator::package::binaries_for(Mode::HermitSingleGuest).collect()
+    } else {
+        reader_operator::package::binaries(cfg.hermit)
+            .chain(cfg.single_guest.then_some("reader-hermit-link"))
+            .collect()
+    }
+}
+
 fn verify(base: &Path, cfg: &Config) -> Result<()> {
     ensure!(cfg.device == "br0", "unexpected network device");
-    let root = ["vmlinux", "rootfs.pzfs"]
+    let hermit_guest = cfg.hermit_guest()?;
+    let binaries = runtime_binaries(cfg)
         .into_iter()
-        .map(|leaf| (leaf, leaf.to_string()));
-    let binaries = reader_operator::package::binaries(cfg.hermit).map(|s| (s, format!("bin/{s}")));
-    for (leaf, name) in root.chain(binaries) {
+        .map(|s| (s, format!("bin/{s}")));
+    let required = if cfg.hermit_single_guest() {
+        binaries.collect::<Vec<_>>()
+    } else {
+        ["vmlinux", "rootfs.pzfs"]
+            .into_iter()
+            .map(|leaf| (leaf, leaf.to_string()))
+            .chain(binaries)
+            .collect()
+    };
+    for (leaf, name) in required {
         let mut h = Sha256::new();
         io::copy(&mut File::open(base.join(&name))?, &mut h)?;
         ensure!(
@@ -78,10 +181,97 @@ fn verify(base: &Path, cfg: &Config) -> Result<()> {
         cfg.reflectors.len() <= 2 && cfg.reflectors.iter().all(|s| permitted(*s)),
         "invalid public STUN endpoints"
     );
+    if !cfg.hermit_single_guest() {
+        ensure!(
+            base.join("state/active.ext2").metadata()?.len() == 80 * 1024 * 1024,
+            "bad guest disk"
+        );
+    } else if let Some(guest) = hermit_guest {
+        validate_hermit_guest(&guest)?;
+    }
+    Ok(())
+}
+
+fn hermit_state_dir(base: &Path, guest: &HermitGuest) -> Result<PathBuf> {
+    let configured = if guest.state_dir.is_absolute() {
+        guest.state_dir.clone()
+    } else {
+        base.join(&guest.state_dir)
+    };
+    let metadata =
+        fs::symlink_metadata(&configured).context("Hermit state directory is missing")?;
     ensure!(
-        base.join("state/active.ext2").metadata()?.len() == 80 * 1024 * 1024,
-        "bad guest disk"
+        metadata.file_type().is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
+        "Hermit state directory must be a real directory with mode 0700"
     );
+    let state = configured.canonicalize()?;
+    ensure!(
+        state.starts_with(base) && state != base,
+        "Hermit lab state must stay below its private staged base"
+    );
+    let reader = state.join("reader");
+    let reader_meta = fs::symlink_metadata(&reader)?;
+    ensure!(
+        reader_meta.file_type().is_dir() && reader_meta.permissions().mode() & 0o777 == 0o700,
+        "Hermit reader state must be a real directory with mode 0700"
+    );
+    let slots = state.join("reader.slots");
+    let slots_meta = fs::symlink_metadata(&slots)?;
+    ensure!(
+        slots_meta.file_type().is_file() && slots_meta.len() == 64 * 1024 * 1024,
+        "Hermit reader.slots must be a regular 64 MiB recovery image"
+    );
+    Ok(state)
+}
+
+fn validate_hermit_guest(guest: &HermitGuest) -> Result<()> {
+    ensure!(
+        !guest.tap.is_empty()
+            && guest.tap.len() <= 15
+            && guest
+                .tap
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "invalid Hermit TAP interface name"
+    );
+    ensure!(
+        guest.tap != "lo",
+        "Hermit TAP cannot be the loopback interface"
+    );
+
+    let (address, prefix, gateway) = guest.ipv4;
+    ensure!(
+        (1..=32).contains(&prefix)
+            && !address.is_unspecified()
+            && !address.is_loopback()
+            && !address.is_multicast()
+            && !gateway.is_unspecified()
+            && !gateway.is_multicast()
+            && address != gateway,
+        "invalid Hermit IPv4 address configuration"
+    );
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = |ip: Ipv4Addr| u32::from_be_bytes(ip.octets()) & mask;
+    ensure!(
+        network(address) == network(gateway),
+        "Hermit IPv4 gateway must be on the configured subnet"
+    );
+
+    if let Some((address, prefix, gateway)) = guest.ipv6 {
+        ensure!(
+            (1..=128).contains(&prefix)
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !gateway.is_unspecified()
+                && !gateway.is_multicast()
+                && address != gateway,
+            "invalid Hermit IPv6 address configuration"
+        );
+    }
     Ok(())
 }
 
@@ -354,6 +544,9 @@ fn run(base: &Path, cfg: &Config, lab: bool) -> Result<()> {
         !rustix::process::getuid().is_root(),
         "run as an unprivileged user"
     );
+    if cfg.hermit_single_guest() {
+        return data::run_hermit_single_guest(base, cfg, lab);
+    }
     let lock = File::open(base.join("state"))?;
     lock.try_lock().context("Reader state already in use")?;
     verify(base, cfg)?;
@@ -582,20 +775,29 @@ fn guest(base: &Path, cfg: &Config, lab: bool, dir: &Path, parent: &Path) -> Res
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .spawn()?;
-    nft.stdin
-        .take()
-        .context("nft stdin")?
-        .write_all(RULES.as_bytes())?;
+    let mut policy = nft.stdin.take().context("nft stdin")?;
+    policy.write_all(RULES.as_bytes())?;
+    if cfg.single_guest {
+        policy.write_all(SINGLE_GUEST_RULES.as_bytes())?;
+    }
+    drop(policy);
     ensure!(nft.wait()?.success(), "private guest egress policy failed");
     if reader_operator::live::start_relay(base).is_err() {
         eprintln!("Reader management unavailable. Keeping the data plane online.");
     }
     fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n")?;
 
-    let mut watch = reader_operator::events::Watch::new(base);
+    let mut watch = reader_operator::events::Watch::new(base, cfg.single_guest);
     let mut data = data::start(base, cfg, lab, dir, &mut watch)?;
+    let mut boot_args = format!(
+        "console=ttyS0 earlycon panic=-1 loglevel=error i8042.exist root=/dev/vda rootfstype=puzzlefs ro init=/init puzzlefs_sha256={} hsm.raw=1 hsm.state=/dev/reader-slots hsm.smoke=0 hsm.iface=eth0 hsm.ip=10.0.2.15 hsm.netmask=255.255.255.0 hsm.gateway=10.0.2.2",
+        cfg.manifest_pin
+    );
+    if cfg.single_guest {
+        boot_args.push_str(&data::single_guest_args(base, cfg, lab)?);
+    }
     let config = json!({
-        "boot-source":{"kernel_image_path":"/vmlinux","boot_args": format!("console=ttyS0 earlycon panic=-1 loglevel=error i8042.exist root=/dev/vda rootfstype=puzzlefs ro init=/init puzzlefs_sha256={} hsm.raw=1 hsm.state=/dev/reader-slots hsm.smoke=0 hsm.iface=eth0 hsm.ip=10.0.2.15 hsm.netmask=255.255.255.0 hsm.gateway=10.0.2.2",cfg.manifest_pin)},
+        "boot-source":{"kernel_image_path":"/vmlinux","boot_args":boot_args},
         "drives":[{"drive_id":"state","path_on_host":"/state.ext2","is_root_device":false,"is_read_only":false,"cache_type":"Writeback"},
                   {"drive_id":"root","path_on_host":"/rootfs.pzfs","is_root_device":false,"is_read_only":true}],
         "machine-config":{"vcpu_count":2,"mem_size_mib":1024},
@@ -609,7 +811,7 @@ fn guest(base: &Path, cfg: &Config, lab: bool, dir: &Path, parent: &Path) -> Res
             Some(process)
         }
         Err(BrokerStartFailure::Launch) => {
-            eprintln!("Reader Asterinas guest could not start; retaining the hub and renderer.");
+            eprintln!("Reader Asterinas guest could not start.");
             recovery.failed(Instant::now());
             None
         }
@@ -648,7 +850,7 @@ fn guest(base: &Path, cfg: &Config, lab: bool, dir: &Path, parent: &Path) -> Res
             match process.try_exit() {
                 Ok(Some(status)) => {
                     eprintln!(
-                        "Reader Asterinas guest exited ({}); preserving the hub and renderer.",
+                        "Reader Asterinas guest exited ({}).",
                         if status.success() {
                             "cleanly"
                         } else {
@@ -754,9 +956,7 @@ fn guest(base: &Path, cfg: &Config, lab: bool, dir: &Path, parent: &Path) -> Res
             } else {
                 match start_broker(base, dir, &mut watch) {
                     Ok(process) => {
-                        eprintln!(
-                            "Reader Asterinas guest restarted; hub and renderer stayed online."
-                        );
+                        eprintln!("Reader Asterinas guest restarted.");
                         recovery.launched(now);
                         broker = Some(process);
                         progress = match BrokerProgress::begin() {
@@ -773,9 +973,7 @@ fn guest(base: &Path, cfg: &Config, lab: bool, dir: &Path, parent: &Path) -> Res
                         last = None;
                     }
                     Err(BrokerStartFailure::Launch) => {
-                        eprintln!(
-                            "Reader Asterinas guest could not start; keeping data services online."
-                        );
+                        eprintln!("Reader Asterinas guest could not start.");
                         if recovery.failed(now) {
                             eprintln!("Asterinas broker recovery scheduled.");
                         } else {
@@ -870,6 +1068,144 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(hermit: bool, single_guest: bool) -> Config {
+        serde_json::from_value(json!({
+            "hermit":hermit,
+            "single_guest":single_guest,
+            "device":"br0",
+            "reflectors":[],
+            "snapshot":"/tmp/reader-snapshot",
+            "corpus_pin":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_pin":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "files":{}
+        }))
+        .expect("runtime config fixture")
+    }
+
+    #[test]
+    fn hermit_single_guest_selects_one_guest_without_linux_data_plane() {
+        let ast = runtime_binaries(&config(false, false));
+        assert!(ast.contains(&"firecracker"));
+        assert!(ast.contains(&"reader-hub"));
+        assert!(ast.contains(&"reader-print"));
+
+        let ast_single = runtime_binaries(&config(false, true));
+        assert!(ast_single.contains(&"firecracker"));
+        assert!(ast_single.contains(&"reader-hermit-link"));
+        assert!(!ast_single.contains(&"run-hermit-uhyve"));
+
+        let split_hermit = runtime_binaries(&config(true, false));
+        assert!(split_hermit.contains(&"reader-hermit-wg-hub"));
+        assert!(split_hermit.contains(&"reader-hermit-link"));
+
+        let hermit = runtime_binaries(&config(true, true));
+        assert!(hermit.contains(&"reader-hermit"));
+        assert!(hermit.contains(&"run-hermit-uhyve"));
+        assert!(hermit.contains(&"uhyve"));
+        for linux_component in [
+            "firecracker",
+            "asterinas",
+            "reader-print",
+            "reader-hermit-link",
+            "reader-hermit-wg-hub",
+        ] {
+            assert!(!hermit.contains(&linux_component));
+        }
+    }
+
+    #[test]
+    fn hermit_runner_command_maps_snapshot_and_dual_stack_lab_state() -> Result<()> {
+        let mut value = json!({
+            "hermit":true,
+            "single_guest":true,
+            "device":"br0",
+            "reflectors":[],
+            "snapshot":"/tmp/reader-snapshot",
+            "corpus_pin":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_pin":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "files":{},
+            "hermit_state":"hermit-state",
+            "tap":"reader-hermit0",
+            "hermit_ip":"10.0.5.3",
+            "hermit_prefix":24,
+            "hermit_gateway":"10.0.5.1",
+            "hermit_ipv6":"fd12::3",
+            "hermit_ipv6_prefix":64,
+            "hermit_ipv6_gateway":"fd12::1"
+        });
+        let cfg: Config = serde_json::from_value(value.take())?;
+        let guest = cfg.hermit_guest()?.context("missing guest fixture")?;
+        validate_hermit_guest(&guest)?;
+
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("hermit-state");
+        let command = data::hermit_runner_command(dir.path(), &cfg, &guest, &state);
+        assert_eq!(
+            command.get_program(),
+            dir.path().join("bin/run-hermit-uhyve")
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                dir.path().join("bin/reader-hermit").display().to_string(),
+                "--storage-dir".into(),
+                "/tmp/reader-snapshot".into(),
+                "--state-dir".into(),
+                state.display().to_string(),
+                "--manifest-sha256".into(),
+                cfg.manifest_pin.clone(),
+                "--tap".into(),
+                "reader-hermit0".into(),
+                "--ip".into(),
+                "10.0.5.3".into(),
+                "--prefix".into(),
+                "24".into(),
+                "--gateway".into(),
+                "10.0.5.1".into(),
+                "--ipv6".into(),
+                "fd12::3".into(),
+                "--ipv6-prefix".into(),
+                "64".into(),
+                "--ipv6-gateway".into(),
+                "fd12::1".into(),
+                "--memory".into(),
+                "1024MiB".into(),
+                "--cpus".into(),
+                "2".into(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hermit_single_guest_rejects_incomplete_or_escaped_network_config() -> Result<()> {
+        let mut value = json!({
+            "hermit":true,
+            "single_guest":true,
+            "device":"br0",
+            "reflectors":[],
+            "snapshot":"/tmp/reader-snapshot",
+            "corpus_pin":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manifest_pin":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "files":{},
+            "hermit_state":"hermit-state",
+            "tap":"reader-hermit0",
+            "hermit_ip":"10.0.5.3",
+            "hermit_prefix":24,
+            "hermit_gateway":"10.0.6.1"
+        });
+        let cfg: Config = serde_json::from_value(value.take())?;
+        let guest = cfg.hermit_guest()?.context("missing guest fixture")?;
+        assert!(validate_hermit_guest(&guest).is_err());
+        assert!(hermit_state_dir(Path::new("/private/base"), &guest).is_err());
+        Ok(())
+    }
+
     #[test]
     fn only_outbound_guest_progress_counts() -> Result<()> {
         let at = Instant::now();

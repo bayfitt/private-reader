@@ -89,7 +89,7 @@ fn prepare(site: &Path, root: &Path, epoch: u64, addresses: &[String], now: u64)
     let onion: HsId = identity.onion.parse()?;
     let profile = Bootstrap {
         epoch,
-        expires: now.checked_add(365 * 86400).context("clock overflow")?,
+        expires: u64::MAX,
         hub: key(&identity.hub)?,
         primary: Site {
             onion_id: onion.into(),
@@ -191,7 +191,7 @@ fn main() -> Result<()> {
             let lease_key = key(admin(bin, "public", dir)?.trim())?;
             let profile = Bootstrap {
                 epoch,
-                expires: now + 365 * 86400,
+                expires: u64::MAX,
                 hub,
                 primary: Site {
                     onion_id: onion.into(),

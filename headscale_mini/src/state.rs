@@ -4,11 +4,12 @@ use anyhow::{bail, ensure, Context, Result};
 use peer_wire::Peer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "hermit"))]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     net::SocketAddr,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,9 +21,6 @@ const MAX_STATE_BYTES: usize = 512 * 1024;
 const MAX_SERIALS: usize = 2048;
 const MAX_REVOKED_NODES: usize = 2048;
 const MAX_INVITES: usize = 253;
-// Match the signed Reader profile. A cached node is authenticated separately
-// and can reconnect after its one-use enrollment ticket has expired.
-const INVITE_LIFETIME: u64 = 365 * 86400;
 const MAX_DISCOVERY_KEY_BYTES: usize = 256;
 /// Distinguish a rejected bearer from an uncertain storage/transport outcome.
 #[derive(Debug)]
@@ -155,13 +153,11 @@ pub struct Registry {
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("new");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(not(target_os = "hermit"))]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = options.open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     fs::rename(&tmp, path)?;
@@ -344,12 +340,6 @@ fn bind_invite(records: &mut Records, digest: Key, key: Key, at: u64) -> Result<
         serial.enrolled_at.is_none() && serial.device_key.is_none() && serial.revoked_at.is_none(),
         "invitation serial is unavailable"
     );
-    if serial
-        .issued_at
-        .is_some_and(|issued| at.saturating_sub(issued) >= INVITE_LIFETIME)
-    {
-        return Err(InviteRejected.into());
-    }
     records.invites.swap_remove(invite_index);
     serial.enrolled_at = Some(at);
     serial.device_key = Some(key);
@@ -359,11 +349,16 @@ fn bind_invite(records: &mut Records, digest: Key, key: Key, at: u64) -> Result<
 impl Registry {
     pub fn open(dir: &Path, init: bool) -> Result<Self> {
         let path = dir.join("registry.postcard");
+        #[cfg(not(target_os = "hermit"))]
         let lock = File::open(dir)?;
+        #[cfg(target_os = "hermit")]
+        let lock = File::open(&path)?;
+        #[cfg(not(target_os = "hermit"))]
         ensure!(
             lock.metadata()?.permissions().mode() & 0o077 == 0,
             "private state directory must have mode 0700"
         );
+        #[cfg(not(target_os = "hermit"))]
         lock.try_lock().context("state already in use")?;
         let db = if init {
             ensure!(
@@ -892,23 +887,20 @@ mod tests {
     }
 
     #[test]
-    fn expired_unused_ticket_cannot_enroll_even_without_client_validation() -> Result<()> {
+    fn old_unused_invite_remains_valid_and_is_still_single_use() -> Result<()> {
         let dir = private_dir()?;
         let mut registry = Registry::open(&dir, true)?;
         let token = registry.issue()?;
         let digest: Key = Sha256::digest(token.as_bytes()).into();
         let at = registry.db.serials[0].issued_at.unwrap();
-        let mut on_time = registry.db.clone();
-        bind_invite(&mut on_time, digest, [7; 32], at + INVITE_LIFETIME - 1)?;
-        assert!(on_time.invites.is_empty());
-        let mut late = registry.db.clone();
-        let err = bind_invite(&mut late, digest, [7; 32], at + INVITE_LIFETIME).unwrap_err();
+        registry.db.serials[0].issued_at = Some(at.saturating_sub(10 * 365 * 86400));
+        assert_eq!(
+            registry.register([6; 32], [7; 32], &token)?,
+            [100, 64, 0, 2]
+        );
+        assert!(registry.db.invites.is_empty());
+        let err = bind_invite(&mut registry.db.clone(), digest, [8; 32], at).unwrap_err();
         assert!(err.is::<InviteRejected>());
-        assert_eq!(late.invites.len(), 1);
-        assert_eq!(late.serials[0].enrolled_at, None);
-        registry.db.serials[0].issued_at = Some(at.saturating_sub(INVITE_LIFETIME));
-        assert!(registry.register([6; 32], [7; 32], &token).is_err());
-        assert!(registry.db.devices.is_empty());
         drop(registry);
         fs::remove_dir_all(dir)?;
         Ok(())

@@ -9,4 +9,7 @@ pub mod service;
 #[cfg(target_os = "hermit")]
 #[path = "service_hermit.rs"]
 pub mod service;
+#[cfg(not(target_os = "hermit"))]
+#[path = "service_hermit.rs"]
+pub mod service_adapter;
 pub mod web;

@@ -150,6 +150,24 @@ impl Client {
         self.handshake_complete
     }
 
+    /// Run only while the application is doing work. This advances the
+    /// key lifetime and the rate limiter even after a long idle interval.
+    pub fn service_timers(&mut self) -> Result<Option<Datagram>, Error> {
+        let mut output = [0u8; MIN_WIREGUARD_BUFFER];
+        match self.tunnel.update_timers(&mut output) {
+            TunnResult::Done => Ok(None),
+            TunnResult::WriteToNetwork(bytes) => Ok(Some(Datagram {
+                endpoint: self.endpoint,
+                bytes: bytes.to_vec(),
+            })),
+            TunnResult::Err(boringtun::noise::errors::WireGuardError::ConnectionExpired) => {
+                self.handshake_complete = false;
+                Ok(None)
+            }
+            _ => Err(Error::WireGuard),
+        }
+    }
+
     /// Start an authenticated WireGuard handshake. The returned bytes are
     /// for the caller's UDP socket; this method performs no network I/O.
     pub fn begin_handshake(&mut self) -> Result<Datagram, Error> {
@@ -220,7 +238,15 @@ impl Client {
             .decapsulate(Some(from.ip()), datagram, &mut output)
         {
             TunnResult::WriteToNetwork(packet) => {
-                if is_handshake_response {
+                // Under load BoringTun may answer even a response with a
+                // cookie challenge. Only a verified Noise response yields
+                // an encrypted confirmation (transport data, type 4).
+                if is_handshake_response
+                    && matches!(
+                        Tunn::parse_incoming_packet(packet),
+                        Ok(Packet::PacketData(_))
+                    )
+                {
                     self.handshake_complete = true;
                 }
                 Ok(Action::SendToNetwork(Datagram {
@@ -385,7 +411,10 @@ mod tests {
                 TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
                 _ => panic!("hub did not answer the initiation"),
             };
-            let confirmation = match client.receive_datagram(endpoint, &response, &peers).unwrap() {
+            let confirmation = match client
+                .receive_datagram(endpoint, &response, &peers)
+                .unwrap()
+            {
                 Action::SendToNetwork(d) => d,
                 _ => panic!("missing key confirmation"),
             };
@@ -396,6 +425,59 @@ mod tests {
             ));
             previous = Some(response);
         }
+    }
+
+    #[test]
+    fn backlog_cookie_does_not_complete_a_refresh() {
+        let (mut client, mut hub, peers) = client_and_hub();
+        let endpoint = client.endpoint();
+        let mut buf = [0; 2048];
+        let init = client.begin_handshake().unwrap();
+        let TunnResult::WriteToNetwork(resp) =
+            hub.decapsulate(Some(endpoint.ip()), &init.bytes, &mut buf)
+        else {
+            panic!()
+        };
+        let Action::SendToNetwork(confirm) =
+            client.receive_datagram(endpoint, resp, &peers).unwrap()
+        else {
+            panic!()
+        };
+        let _ = hub.decapsulate(Some(endpoint.ip()), &confirm.bytes, &mut buf);
+        assert!(client.handshake_complete());
+
+        // While Android was idle, the hub started several handshakes.
+        // Deliver them only after the client initiates its own refresh.
+        let mut queued = Vec::new();
+        for _ in 0..12 {
+            let TunnResult::WriteToNetwork(p) = hub.format_handshake_initiation(&mut buf, true)
+            else {
+                panic!()
+            };
+            queued.push(p.to_vec());
+        }
+        let init = client.begin_handshake().unwrap();
+        let TunnResult::WriteToNetwork(resp) =
+            hub.decapsulate(Some(endpoint.ip()), &init.bytes, &mut buf)
+        else {
+            panic!()
+        };
+        for pending in queued {
+            let _ = client.receive_datagram(endpoint, &pending, &peers);
+        }
+        let Action::SendToNetwork(out) = client.receive_datagram(endpoint, resp, &peers).unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&out.bytes),
+            Ok(Packet::PacketCookieReply(_))
+        ));
+        assert!(!client.handshake_complete());
+        assert_eq!(
+            client.send_ipv4(&ipv4(peers[0].ip, HUB_IP, b"probe"), &peers),
+            Err(Error::HandshakeNotComplete)
+        );
     }
 
     #[test]

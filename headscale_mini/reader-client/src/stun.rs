@@ -3,9 +3,9 @@
 //! The caller supplies a numeric server address. This helper never resolves a
 //! hostname, connects the socket, or binds a replacement socket.
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use control_proto::stun::{
-    StunError, TransactionId, decode_binding_success, encode_binding_request,
+    decode_binding_success, encode_binding_request, StunError, TransactionId,
 };
 use std::{cmp::min, net::SocketAddr, time::Duration};
 use tokio::{

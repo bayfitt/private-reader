@@ -152,8 +152,15 @@ final class AppearanceSettings {
         final Runnable changed;
         final LinearLayout form;
         final TextView active;
-        final Switch bedtime;
-        final Switch schedule;
+        final SettingsCheckRow bedtime;
+        final SettingsCheckRow schedule;
+        private static final int ALL_TRACKS = 7;
+        private static final int TRACK_SAMPLES = 9;
+        private final int[] temperatureSamples = new int[TRACK_SAMPLES];
+        private Control[] profileControls = new Control[0];
+        private int pendingTracks;
+        private int dirtyTracks = ALL_TRACKS;
+        private final Runnable colorRefresh = this::applyColorFrame;
         Runnable finish = () -> {};
 
         Editor(MainActivity activity, AppearanceSettings state, SharedPreferences preferences,
@@ -164,15 +171,12 @@ final class AppearanceSettings {
             this.preferences = preferences;
             this.changed = changed;
             setOrientation(VERTICAL);
-            addView(label("Appearance"));
-            schedule = new Switch(activity);
-            schedule.setText("Schedule appearance");
-            schedule.setChecked(state.enabled);
-            addView(schedule);
-            bedtime = new Switch(activity);
-            bedtime.setText("Schedule Bedtime");
-            bedtime.setChecked(state.bedtime);
-            addView(bedtime);
+            for (int i = 0; i < TRACK_SAMPLES; i++)
+                temperatureSamples[i] = ReaderSettings.menuKelvinAt(i / (double)(TRACK_SAMPLES - 1));
+            schedule = new SettingsCheckRow(activity,"Schedule appearance",state.enabled,null);
+            addView(schedule,new LayoutParams(-1,dp(56)));
+            bedtime = new SettingsCheckRow(activity,"Schedule Bedtime",state.bedtime,null);
+            addView(bedtime,new LayoutParams(-1,dp(56)));
             active = label("");
             addView(active);
             RadioGroup picker = radios(NAMES, state.selected, index -> {
@@ -276,19 +280,30 @@ final class AppearanceSettings {
             form.addView(radios(new String[]{"Color text", "Color background"}, profile.background ? 1 : 0, i -> {
                 profile.background = i == 1;
                 target.setText(targetLabel(profile));
-                changed.run();
+                scheduleColorFrame(ALL_TRACKS);
             }));
             LinearLayout presets = new LinearLayout(activity);
             presets.addView(action("Save preset", () -> namePreset(profile)), new LayoutParams(0, -2, 1));
             presets.addView(action("Saved presets", this::showPresets), new LayoutParams(0, -2, 1));
             form.addView(presets);
             Control hue = control("Hue", profile.hue / 360, v -> profile.hue = v * 360,
-                v -> String.format(Locale.ROOT, "%.1f", v * 360), v -> v / 360);
+                v -> String.format(Locale.ROOT, "%.1f", v * 360), v -> v / 360,0);
             Control white = control("Whiteness (%)", profile.white, v -> profile.white = v,
-                v -> String.format(Locale.ROOT, "%.1f", v * 100), v -> v / 100);
-            Control temp = control("Color temperature (K)", profile.position, v -> profile.position = v,
-                v -> Integer.toString(kelvinAt(v)), AppearanceSettings::positionAt);
-            finish = () -> { hue.finish(); white.finish(); temp.finish(); };
+                v -> String.format(Locale.ROOT, "%.1f", v * 100), v -> v / 100,1);
+            Control temp = control("Color temperature (K)",
+                ReaderSettings.menuTemperatureFraction(kelvinAt(profile.position)),
+                v -> profile.position = positionAt(ReaderSettings.menuKelvinAt(v)),
+                v -> Integer.toString(ReaderSettings.menuKelvinAt(v)),
+                ReaderSettings::menuTemperatureFraction,2);
+            profileControls = new Control[]{hue,white,temp};
+            finish = () -> {
+                hue.finish();
+                white.finish();
+                temp.finish();
+                removeCallbacks(colorRefresh);
+                applyColorFrame();
+            };
+            refreshGradients(ALL_TRACKS);
         }
 
         private String targetLabel(Profile profile) {
@@ -381,10 +396,44 @@ final class AppearanceSettings {
         }
 
         private Control control(String name, double initial, DoubleConsumer update,
-                                DoubleFunction<String> format, DoubleUnaryOperator parse) {
-            Control control = new Control(name, initial, update, format, parse);
+                                DoubleFunction<String> format, DoubleUnaryOperator parse,int gradientAxis) {
+            Control control = new Control(name, initial, update, format, parse,gradientAxis);
             form.addView(control);
             return control;
+        }
+
+        private void scheduleColorFrame(int tracks) {
+            if (pendingTracks == 0) postOnAnimation(colorRefresh);
+            pendingTracks |= tracks;
+        }
+
+        private void applyColorFrame() {
+            int tracks = pendingTracks;
+            if (tracks == 0) return;
+            pendingTracks = 0;
+            changed.run();
+            refreshGradients(tracks);
+        }
+
+        @Override protected void onVisibilityChanged(View view, int visibility) {
+            super.onVisibilityChanged(view, visibility);
+            if (visibility == VISIBLE && profileControls != null) refreshGradients(0);
+        }
+
+        private void refreshGradients(int requested) {
+            dirtyTracks |= requested;
+            if (!isShown() || profileControls.length != 3 || dirtyTracks == 0) return;
+            int tracks = dirtyTracks;
+            int[] colors = MainActivity.nativeAppearanceTracks(state.profiles[state.selected].json().toString(),
+                    tracks, temperatureSamples);
+            if (colors == null || colors.length != 3 * TRACK_SAMPLES) return;
+            dirtyTracks = 0;
+            for (Control control : profileControls) {
+                int axis = control.gradientAxis;
+                if ((tracks & (1 << axis)) == 0) continue;
+                AppPalette.gradientTrack(control.slider, java.util.Arrays.copyOfRange(colors,
+                        axis * TRACK_SAMPLES, (axis + 1) * TRACK_SAMPLES));
+            }
         }
 
         private final class Control extends LinearLayout {
@@ -393,15 +442,17 @@ final class AppearanceSettings {
             final DoubleConsumer update;
             final DoubleFunction<String> format;
             final DoubleUnaryOperator parse;
+            final int gradientAxis;
             double position;
 
             Control(String name, double initial, DoubleConsumer update,
-                    DoubleFunction<String> format, DoubleUnaryOperator parse) {
+                    DoubleFunction<String> format, DoubleUnaryOperator parse,int gradientAxis) {
                 super(activity);
                 setOrientation(VERTICAL);
                 this.update = update;
                 this.format = format;
                 this.parse = parse;
+                this.gradientAxis=gradientAxis;
                 LinearLayout header = new LinearLayout(activity);
                 header.setBaselineAligned(false);
                 header.setGravity(Gravity.CENTER_VERTICAL);
@@ -454,7 +505,7 @@ final class AppearanceSettings {
             void apply(double value) {
                 render(value);
                 update.accept(position);
-                changed.run();
+                scheduleColorFrame(ALL_TRACKS ^ (1 << gradientAxis));
             }
 
             void finish() {

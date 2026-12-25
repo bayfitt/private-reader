@@ -5,9 +5,9 @@ let
   craneLib = crane.mkLib pkgs;
   stdLock = ../rust-std-2026-12-01.Cargo.lock;
   kernelSource = pkgs.fetchzip {
-    url = "https://codeload.github.com/hermit-os/kernel/tar.gz/2d4d271db7eb1785efae6ee656f0c947ebf29916";
+    url = "https://codeload.github.com/hermit-os/kernel/tar.gz/700392168741ba982fa159f88c31c9916b71acb8";
     extension = "tar.gz";
-    hash = "sha256-xA9zylODAGKJvnVh3TnpmcuUEreL02oQEVS8ez+vuVQ=";
+    hash = "sha256-LlVag79yzuoKquhhx0mIPDmCmHK+IyJpDUxXaSLMJ14=";
   };
   kernelVendor = craneLib.vendorMultipleCargoDeps {
     cargoLockList = [
@@ -31,14 +31,12 @@ let
   '';
   kernel = pkgs.stdenv.mkDerivation {
     pname = "reader-hermit-kernel";
-    version = "0.14.0-2d4d271";
+    version = "0.14.0-7003921";
     src = kernelSource;
     patches = [
-      ./dual-stack-dhcp.patch
       ./reader-lan-multicast.patch
-      ./reader-udp-tx-queue.patch
-      ./reader-udp-connected-source.patch
       ./secure-entropy.patch
+      ./builtins-no-lto.patch
     ];
     nativeBuildInputs = [ toolchain pkgs.pkg-config ];
     dontConfigure = true;
@@ -54,11 +52,11 @@ let
     '';
     installPhase = ''
       install -Dm444 finished/libhermit.a "$out/lib/libhermit.a"
-      printf '%s\n' 2d4d271db7eb1785efae6ee656f0c947ebf29916 > "$out/kernel-revision"
+      printf '%s\n' 700392168741ba982fa159f88c31c9916b71acb8 > "$out/kernel-revision"
     '';
     dontStrip = true;
   };
-  mkGuest = { name, manifestPath, cargoLock, binaryName }:
+  mkGuest = { name, manifestPath, cargoLock, binaryName, features ? [] }:
     let
       vendor = craneLib.vendorMultipleCargoDeps {
         cargoLockList = [ cargoLock stdLock ];
@@ -78,6 +76,7 @@ let
         export CARGO_TARGET_DIR="$PWD/guest-target"
         cargo rustc --offline --locked --release \
           --manifest-path ${manifestPath} --bin ${binaryName} \
+          ${pkgs.lib.optionalString (features != []) "--features ${pkgs.lib.concatStringsSep "," features}"} \
           --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort \
           -- -Lnative=${kernel}/lib -lstatic=hermit
         readelf -h "guest-target/x86_64-unknown-hermit/release/${binaryName}" \

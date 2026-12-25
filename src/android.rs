@@ -1,6 +1,6 @@
 use crate::*;
 use jni::{
-    objects::{JByteArray, JClass, JObject, JString},
+    objects::{JByteArray, JClass, JIntArray, JObject, JString},
     sys::{jboolean, jfloat, jint, jintArray, jlong, jstring},
     JNIEnv,
 };
@@ -119,7 +119,7 @@ enum Cmd {
     Magnify(f32,f32,f32),
     Pan(f32,f32),
     TapAt(f32,f32),
-    Resize(i32, i32),
+    Resize(i32, i32, bool),
     Viewport(f32, bool),
     Scroll(f32),
     Seek(f32),
@@ -189,11 +189,14 @@ fn reader_worker_swaps_on_change_and_stays_idle_without_exposing_text() {
     assert!(!ready.contains("body_sha256"));
     assert!(ready.contains("errors=0"));
     for _ in 0..30 {
-        send(Cmd::Resize(412,780));
+        send(Cmd::Resize(412,780,false));
         send(Cmd::Viewport(0.,false));
         send(Cmd::Reading(reading::Options::default()));
     }
     assert_eq!(frames(&ready),frames(&barrier()));
+    send(Cmd::Resize(412,780,true));
+    let rotated=barrier();
+    assert!(frames(&rotated)>frames(&ready));
     send(Cmd::Scroll(156.));
     let scrolled = barrier();
     assert!(frames(&scrolled)>frames(&ready));
@@ -309,7 +312,21 @@ fn runtime() -> &'static Runtime {
     }
    },
    Cmd::Style(f,t,px)=>{face=f.min(1);trope=t;size=px.clamp(8.,180.);if let Some(s)=surface.as_mut(){s.gpu.clear_atlas()}if let Some(r)=reader.as_mut(){if let Err(e)=r.reflow(Layout{width:w as f32,height:h as f32,size,density,face,trope,hebrew_font,english_font,columns,theme},&fonts){state.lock().unwrap().info["error"]=json!(e)}}redraw=true},
-   Cmd::Resize(width,height)=>{if w==width && h==height {continue}let width_changed=w!=width;w=width;h=height;if let Some(r)=reader.as_mut(){if width_changed {let mut c=r.layout;c.width=w as f32;c.height=h as f32;let _=r.reflow(c,&fonts);}else{r.layout.height=h as f32;}}redraw=true},
+   Cmd::Resize(width,height,force)=>{
+    if w==width && h==height {
+     redraw|=force;
+     continue;
+    }
+    let width_changed=w!=width;
+    w=width;h=height;
+    if let Some(r)=reader.as_mut(){
+     if width_changed {
+      let mut c=r.layout;c.width=w as f32;c.height=h as f32;
+      if let Err(e)=r.reflow(c,&fonts){state.lock().unwrap().info["error"]=json!(e);}
+     }else{r.layout.height=h as f32;}
+    }
+    redraw=true;
+   },
    Cmd::Viewport(top,hidden)=>{if inset_top==top && immersive==hidden {continue}inset_top=top;immersive=hidden;if let Some(r)=reader.as_mut(){r.viewport(top,hidden);}redraw=true},
    Cmd::Commentary(id,bytes)=>{if id==epoch {if let Some(r)=reader.as_mut(){match library::commentary(&r.chapter,&bytes){Ok(v)=>{let _=r.set_commentary(v,&fonts);redraw=true;},Err(e)=>{state.lock().unwrap().info["commentary_error"]=json!(e);}}}}},
    Cmd::EmbeddedNotes(show)=>{if show==embedded_notes{continue}embedded_notes=show;if let Some(r)=reader.as_mut(){let _=r.embedded_notes(show,&fonts);redraw=true;}},
@@ -772,9 +789,10 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeResize(
     _: JClass,
     w: jint,
     h: jint,
+    force: jboolean,
 ) {
     if w > 0 && h > 0 {
-        send(Cmd::Resize(w, h));
+        send(Cmd::Resize(w, h, force != 0));
     }
 }
 
@@ -789,6 +807,28 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativePalette(
         serde_json::from_str::<appearance::Profile>(&text).ok()
     }).unwrap_or_default();
     string(&env, serde_json::to_string(&profile.palette()).unwrap_or_default())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_MainActivity_nativeAppearanceTracks(
+    mut env: JNIEnv, _: JClass, profile: JString, axes: jint, samples: JIntArray,
+) -> jintArray {
+    let mut sample_temperatures = [0; appearance::TRACK_SAMPLES];
+    let read = || -> Option<jintArray> {
+        let text: String = env.get_string(&profile).ok()?.into();
+        let profile = serde_json::from_str::<appearance::Profile>(&text).ok()?;
+        if env.get_array_length(&samples).ok()? as usize != sample_temperatures.len() {
+            return None;
+        }
+        env.get_int_array_region(&samples, 0, &mut sample_temperatures).ok()?;
+        let tracks = profile.color_tracks(axes as u8, &sample_temperatures.map(|value| value.max(0) as u32));
+        let pixels = tracks.as_flattened();
+        let array = env.new_int_array(pixels.len() as i32).ok()?;
+        env.set_int_array_region(&array, 0, pixels).ok()?;
+        Some(array.into_raw())
+    };
+    let mut read = read;
+    read().unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
