@@ -61,7 +61,7 @@ The PWA implements browser invitation exchange and the same-origin cookie sessio
 
 The catalog and text API should share the PWA origin. If the API uses a separate HTTPS origin, set it in Reader settings and enable CORS for that origin.
 
-The matching service is in this repository's Hermit backend. The exporter packages `web/private-reader` into the immutable snapshot along with separately supplied private pins and work metadata; follow the [backend build and snapshot guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md). The source checkout does not contain deployment credentials or private library metadata. Tailnet HTTPS currently terminates at Tailscale Serve on Debian, outside the Hermit guest.
+The matching service is in this repository's Hermit backend. The exporter packages `web/private-reader` into the immutable snapshot along with pins and work metadata from its operator-configured asset directory; follow the [backend build and snapshot guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md). The PWA source subtree contains no deployment credentials or private pin/work metadata. Tailnet HTTPS currently terminates at Tailscale Serve on Debian, outside the Hermit guest.
 
 ## Local preview
 
