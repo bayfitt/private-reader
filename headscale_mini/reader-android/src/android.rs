@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JString},
-    sys::{JNI_TRUE, jboolean, jbyteArray, jstring},
+    sys::{JNI_TRUE, jboolean, jbyteArray, jlong, jstring},
 };
 use std::{
     path::Path,
@@ -31,12 +31,30 @@ fn runtime() -> Result<&'static Runtime> {
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(4 * 1024 * 1024)
         .enable_all()
         .thread_name("reader-wire")
         .build()?;
     let _ = RUNTIME.set(rt);
     RUNTIME.get().context("runtime initialization")
 }
+
+fn with_transport<T: Send + 'static>(
+    request: impl FnOnce(&Runtime, &mut Option<Transport>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let rt = runtime()?;
+    // Poll WireGuard and Arti on a Rust-owned stack. In an unoptimized lab
+    // build, the nested dial futures can exhaust the Android JNI caller.
+    rt.block_on(rt.spawn_blocking(move || {
+        let mut slot = SLOT
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
+        let result = request(rt, &mut slot);
+        refresh_serial(slot.as_ref());
+        result
+    }))?
+}
+
 fn exception(env: &mut JNIEnv<'_>, message: &str) {
     if !env.exception_check().unwrap_or(true) {
         let _ = env.throw_new("java/io/IOException", message);
@@ -63,15 +81,19 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_configureNat
     let result = (|| -> Result<String> {
         let directory: String = env.get_string(&directory)?.into();
         let input: Zeroizing<String> = Zeroizing::new(env.get_string(&bundle)?.into());
+        if explicit == JNI_TRUE {
+            return with_transport(move |rt, slot| {
+                rt.block_on(transport::enrollment::enroll(
+                    slot,
+                    Path::new(&directory),
+                    &input,
+                ))
+            });
+        }
         let mut slot = SLOT
             .lock()
             .map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
-        let dir = Path::new(&directory);
-        let result = if explicit == JNI_TRUE {
-            runtime()?.block_on(transport::enrollment::enroll(&mut slot, dir, &input))
-        } else {
-            transport::enrollment::open(&mut slot, dir, &input)
-        };
+        let result = transport::enrollment::open(&mut slot, Path::new(&directory), &input);
         refresh_serial(slot.as_ref());
         result
     })();
@@ -96,26 +118,40 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_configureNat
     }
 }
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_installRoutesNative(
+    env: JNIEnv,
+    _class: JClass,
+    config: JByteArray,
+) -> jboolean {
+    let accepted = (|| -> Result<()> {
+        let length = env.get_array_length(&config)?;
+        anyhow::ensure!((69..=control_proto::MAX_FRAME as i32).contains(&length));
+        let signed = env.convert_byte_array(config)?;
+        let slot = SLOT.lock().map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
+        slot.as_ref().context("Pair the Reader first")?.install_routes(&signed)
+    })().is_ok();
+    if accepted { JNI_TRUE } else { jni::sys::JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNative(
     mut env: JNIEnv,
     _class: JClass,
     hub: JString,
     target: JString,
-    prefetch: jboolean,
+    prefetch_id: jlong,
 ) -> jbyteArray {
     let result = (|| -> Result<Vec<u8>> {
         let hub: String = env.get_string(&hub)?.into();
         let target: String = env.get_string(&target)?.into();
-        let mut guard = SLOT
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
-        let t = guard.as_mut().context("Pair the Reader first")?;
-        if prefetch == JNI_TRUE {
-            return runtime()?.block_on(t.prefetch(&hub, &target));
-        }
-        let result = runtime()?.block_on(t.request(&hub, &target));
-        refresh_serial(Some(t));
-        result
+        with_transport(move |rt, slot| {
+            let transport = slot.as_mut().context("Pair the Reader first")?;
+            if prefetch_id > 0 {
+                rt.block_on(transport.prefetch(&hub, &target, prefetch_id as u64))
+            } else {
+                rt.block_on(transport.request(&hub, &target))
+            }
+        })
     })();
     match result {
         Ok(bytes) => match env.byte_array_from_slice(&bytes) {
@@ -126,7 +162,7 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
             }
         },
         Err(_) => {
-            let status = if prefetch == JNI_TRUE {
+            let status = if prefetch_id > 0 {
                 "Prefetch deferred until the passage is requested".to_owned()
             } else {
                 transport::status()
@@ -134,6 +170,17 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
             exception(&mut env, &status);
             null_mut()
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_cancelPrefetchNative(
+    _env: JNIEnv,
+    _class: JClass,
+    prefetch_id: jlong,
+) {
+    if prefetch_id > 0 {
+        transport::cancel_prefetch(prefetch_id as u64);
     }
 }
 
@@ -155,13 +202,10 @@ pub extern "system" fn Java_com_bayfitt_reader_gpu_WireReaderAccess_requestNativ
             "invalid render request size"
         );
         let body = env.convert_byte_array(body)?;
-        let mut guard = SLOT
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Reader unavailable"))?;
-        let transport = guard.as_mut().context("Pair the Reader first")?;
-        let result = runtime()?.block_on(transport.post_json(&hub, "/api/print/v1/render", &body));
-        refresh_serial(Some(transport));
-        result
+        with_transport(move |rt, slot| {
+            let transport = slot.as_mut().context("Pair the Reader first")?;
+            rt.block_on(transport.post_json(&hub, "/api/print/v1/render", &body))
+        })
     })();
     match result {
         Ok(bytes) => match env.byte_array_from_slice(&bytes) {

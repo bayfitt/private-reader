@@ -9,6 +9,8 @@ mod control;
 mod management;
 #[cfg(feature = "ts2021")]
 mod noise;
+#[cfg(feature = "nostr-backend")]
+mod nostr;
 #[cfg(feature = "arti-probe")]
 mod offline;
 mod onion;
@@ -25,7 +27,7 @@ mod sync;
 mod tests;
 mod tor_relay;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use control::Controller;
 use state::{read_key, Config, Registry};
 use std::{
@@ -36,6 +38,127 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{net::UdpSocket, sync::watch};
+
+#[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+};
+
+#[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+const E2E_SUPPORT_ACK: &str = "I_CONFIRM_DISPOSABLE_ISOLATED_LAB";
+
+#[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+fn private_lab_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
+        "E2E state directory must be a real directory"
+    );
+    ensure!(
+        metadata.permissions().mode() & 0o077 == 0,
+        "E2E state directory must be private"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+fn validate_e2e_paths(broker: &Path, invite_output: &Path) -> Result<(PathBuf, PathBuf)> {
+    let broker = broker.canonicalize()?;
+    ensure!(
+        broker.file_name().is_some_and(|name| name == "reader"),
+        "E2E broker path is not the harness reader directory"
+    );
+    let state = broker.parent().context("E2E broker has no state parent")?;
+    let work = state.parent().context("E2E state has no work parent")?;
+    ensure!(
+        state.file_name().is_some_and(|name| name == "state")
+            && work
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("reader-hermit-e2e-")),
+        "E2E broker is outside a disposable harness tree"
+    );
+    let temp_root = std::env::temp_dir().canonicalize()?;
+    ensure!(
+        work.parent() == Some(temp_root.as_path()),
+        "E2E state is outside the host temporary directory"
+    );
+    private_lab_directory(work)?;
+    private_lab_directory(state)?;
+    private_lab_directory(&broker)?;
+
+    let output_parent = invite_output
+        .parent()
+        .context("E2E invite output has no parent")?;
+    ensure!(
+        output_parent.canonicalize()? == work,
+        "E2E browser invite output must stay in the disposable work directory"
+    );
+    let invite_output = work.join(
+        invite_output
+            .file_name()
+            .context("E2E invite output has no name")?,
+    );
+    ensure!(
+        invite_output
+            .file_name()
+            .is_some_and(|name| name == "browser-invite.code")
+            && !invite_output.exists()
+            && !invite_output.is_symlink(),
+        "E2E browser invite output must be a new harness file"
+    );
+    Ok((broker, invite_output))
+}
+
+#[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+fn issue_disposable_browser_invite(args: &[String]) -> Result<()> {
+    ensure!(
+        args.len() == 6
+            && args[0] == "e2e-support"
+            && args[1] == "issue-browser"
+            && args[4] == "--ack-lab"
+            && args[5] == E2E_SUPPORT_ACK,
+        "usage: headscale_mini e2e-support issue-browser BROKER_DIR OUTPUT --ack-lab I_CONFIRM_DISPOSABLE_ISOLATED_LAB"
+    );
+    ensure!(
+        std::env::var("READER_HERMIT_E2E_NETNS").as_deref() == Ok("1"),
+        "E2E browser invite issuance requires the harness network namespace"
+    );
+    let (broker, output) = validate_e2e_paths(Path::new(&args[2]), Path::new(&args[3]))?;
+    let registry_path = broker.join("registry.postcard");
+    let registry_metadata = fs::symlink_metadata(&registry_path)?;
+    ensure!(
+        registry_metadata.file_type().is_file()
+            && !registry_metadata.file_type().is_symlink()
+            && registry_metadata.permissions().mode() & 0o077 == 0,
+        "E2E registry must be a private regular file"
+    );
+    let mut registry = Registry::open(&broker, false)?;
+    ensure!(
+        registry.list_browser_invites()?.is_empty() && registry.list_browser_sessions()?.is_empty(),
+        "E2E registry already contains browser credentials"
+    );
+    let invite = registry.issue_browser_invite(30 * 60)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&output)?;
+    file.write_all(invite.token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    let parent = output.parent().context("E2E invite output has no parent")?;
+    OpenOptions::new().read(true).open(parent)?.sync_all()?;
+    ensure!(
+        fs::symlink_metadata(&output)?.permissions().mode() & 0o077 == 0,
+        "E2E browser invite output is not private"
+    );
+    println!("Disposable browser invitation issued");
+    Ok(())
+}
 
 fn configured(dir: &Path) -> Result<Config> {
     let cfg = Config::read(dir)?;
@@ -99,11 +222,16 @@ async fn run(
         db: Mutex::new(db),
         updates,
     });
+    #[cfg(feature = "nostr-backend")]
+    let nostr = nostr::run(dir, app.clone());
+    #[cfg(not(feature = "nostr-backend"))]
+    let nostr = async { futures_util::future::pending::<Result<()>>().await };
     tokio::select! {
         _=recovery=>bail!("registry checkpoint unconfirmed, reopen durable state"),
         result=sync::run_with_jobs(sock,key,rx,jobs)=>result,
         result=management::run(dir,app.clone(),authorized)=>result,
         result=onion::run(dir,app.clone(),subscriptions)=>result,
+        result=nostr=>result,
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=async { if let Ok(mut s)=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()){ s.recv().await; } }=>Ok(()),
     }
@@ -178,6 +306,10 @@ fn start(guest: bool) -> Result<()> {
         }
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(all(feature = "e2e-support", not(target_os = "hermit")))]
+    if !guest && args.first().is_some_and(|arg| arg == "e2e-support") {
+        return issue_disposable_browser_invite(&args);
+    }
     let dir = if guest {
         Path::new("/state/reader")
     } else {
@@ -316,12 +448,25 @@ fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("unexpected preinstalled TLS provider"))?;
-    let guest = std::process::id() == 1;
+    let init = std::process::id() == 1;
+    let guest_child =
+        cfg!(feature = "asterinas") && std::env::args_os().skip(1).eq(["run-asterinas-guest"]);
+    if guest_child {
+        ensure!(
+            fs::read_to_string("/proc/cmdline")?
+                .split_ascii_whitespace()
+                .any(|arg| arg == "hsm.single_guest=1"),
+            "guest service requires hsm.single_guest=1"
+        );
+    }
+    let guest = init || guest_child;
     let result = start(guest);
     if guest {
         if let Err(e) = &result {
             eprintln!("headscale_mini: startup or service failure: {e}");
         }
+    }
+    if init {
         // PID 1 cannot exit normally. Flush the state disk before stopping.
         unsafe {
             libc::sync();
@@ -366,6 +511,49 @@ mod serial_cli_tests {
         assert_eq!(restored.discovery, vec!["recovery-key"]);
 
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "e2e-support", not(target_os = "hermit")))]
+mod e2e_support_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn create_lab_tree(prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let work = std::env::temp_dir().join(format!(
+            "{prefix}{}-{}",
+            std::process::id(),
+            hex::encode(state::random()?)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        let state = work.join("state");
+        let broker = state.join("reader");
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+        fs::DirBuilder::new().mode(0o700).create(&broker)?;
+        Ok((work.clone(), broker, work.join("browser-invite.code")))
+    }
+
+    #[test]
+    fn e2e_invite_paths_accept_only_a_private_harness_tree() -> Result<()> {
+        let (work, broker, output) = create_lab_tree("reader-hermit-e2e-test-")?;
+        let (checked_broker, checked_output) = validate_e2e_paths(&broker, &output)?;
+        assert_eq!(checked_broker, broker.canonicalize()?);
+        assert_eq!(checked_output, output);
+        fs::remove_dir_all(work)?;
+
+        let (work, broker, output) = create_lab_tree("reader-not-e2e-")?;
+        assert!(validate_e2e_paths(&broker, &output).is_err());
+        fs::remove_dir_all(work)?;
+        Ok(())
+    }
+
+    #[test]
+    fn e2e_invite_path_rejects_a_shared_directory() -> Result<()> {
+        let (work, broker, output) = create_lab_tree("reader-hermit-e2e-test-")?;
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o755))?;
+        assert!(validate_e2e_paths(&broker, &output).is_err());
+        fs::remove_dir_all(work)?;
         Ok(())
     }
 }

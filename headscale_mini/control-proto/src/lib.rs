@@ -199,5 +199,7 @@ pub mod entitlement;
 pub mod hub_frame;
 pub mod punch;
 pub mod relay;
+pub mod routes;
 pub mod stun;
 pub mod update;
+pub use routes::{DerpRoute, NostrRoute, RouteConfig};

@@ -1,6 +1,7 @@
 package com.bayfitt.reader.gpu;
 import org.json.*;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 /** On-demand structured library access with a private verified cache.
  * The asset reader is used by legacy snapshot verification tools. */
@@ -45,30 +46,22 @@ final class LibraryRepository {
   }
   works=Collections.unmodifiableMap(next);
  }
- JSONObject localCatalog()throws JSONException{
-  JSONArray toc=new JSONArray(),publicWorks=new JSONArray();
-  HashMap<String,JSONArray> contents=new HashMap<>();
-  for(JSONObject work:works.values()){
-   publicWorks.put(work);
-   JSONArray categories=work.optJSONArray("categories"),he=work.optJSONArray("heCategories");
-   if(categories==null||categories.length()==0)continue;
-   JSONArray parent=toc;
-   String path="";
-   for(int level=0;level<categories.length();level++){
-    String category=categories.optString(level);
-    path+="\n"+category;
-    JSONArray children=contents.get(path);
-    if(children==null){
-     children=new JSONArray();
-     parent.put(new JSONObject().put("category",category)
-      .put("heCategory",he==null?"":he.optString(level)).put("contents",children));
-     contents.put(path,children);
-    }
-    parent=children;
-   }
-   parent.put(work);
+ JSONObject localCatalog()throws Exception{
+  JSONArray publicWorks=new JSONArray();
+  for(JSONObject work:works.values())publicWorks.put(work);
+  JSONObject request=new JSONObject().put("kind","sefaria-order-v1")
+   .put("toc",new JSONArray()).put("publicWorks",publicWorks);
+  JSONObject ordered=checked(LibraryBridge.catalog(request.toString().getBytes(StandardCharsets.UTF_8)));
+  Map<String,JSONObject> next=new LinkedHashMap<>();
+  JSONArray canonicalWorks=ordered.getJSONArray("publicWorks");
+  for(int i=0;i<canonicalWorks.length();i++){
+   JSONObject work=canonicalWorks.getJSONObject(i);
+   next.put(work.getString("title"),work);
   }
-  return new JSONObject().put("kind","local-catalog-v1").put("toc",toc).put("publicWorks",publicWorks);
+  // This map drives local search and display order. Keep shard ordinals separate:
+  // legacyOrdinals continues to map titles to the bundled shard-hint identities.
+  works=Collections.unmodifiableMap(next);
+  return ordered;
  }
  JSONObject shardHint(String title)throws JSONException{
   Integer ordinal=legacyOrdinals.get(title);

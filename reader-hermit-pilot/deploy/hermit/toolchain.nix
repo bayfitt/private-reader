@@ -1,7 +1,7 @@
 { pkgs }:
 
 let
-  date = "2026-12-01";
+  date = "2026-12-26";
   component = filename: sha256: {
     inherit filename;
     archive = pkgs.fetchurl {
@@ -10,16 +10,16 @@ let
     };
   };
   components = [
-    (component "rustc-nightly-x86_64-unknown-linux-gnu" "c64b6c275bb46104f5c1318f025f11ae2ff5a945240c2be4cb9accb1f71395fc")
-    (component "cargo-nightly-x86_64-unknown-linux-gnu" "178b54e8db594e818c0ebffae7789cfbea7a49bb5ef9f14b71311d7c27babd6e")
-    (component "rust-std-nightly-x86_64-unknown-linux-gnu" "c399da246f0ca2adfab39a285b4655dcf2701ecb67962ef406cf464966d2911b")
-    (component "rust-std-nightly-x86_64-unknown-none" "cbd4e8242fa7b30c517292b0e4587c5b3625026b7bf79a28940ed70f1b41f0fe")
-    (component "rust-src-nightly" "9655d013e860d748aeb61a251ed85a564588fb35f5cffaadafc9572db7e4db66")
-    (component "llvm-tools-nightly-x86_64-unknown-linux-gnu" "0a8918930c90502afb755ee30117226c5766022bd1bf11f27580bd74523feb23")
+    (component "rustc-nightly-x86_64-unknown-linux-gnu" "3b767f8599b9b77598ef2900d14b38a91025f009d05a003b7f788513d29f2068")
+    (component "cargo-nightly-x86_64-unknown-linux-gnu" "bacc3ef7217d2f68b3a28815ee38a6cbe1126fefa9cabe721d3a720f917c769d")
+    (component "rust-std-nightly-x86_64-unknown-linux-gnu" "c594924703158f450f03bb9b2fd07c1eb5084b0218ec47671ff11d73e8cdf36f")
+    (component "rust-std-nightly-x86_64-unknown-none" "3b32578979a684ffca8c37d79d4fad662aeabf4e0f01f892891b795e600c76aa")
+    (component "rust-src-nightly" "f40b8922ebb20104849bcc22f89ea6b7475576c37d6d95abcb154950783bb151")
+    (component "llvm-tools-nightly-x86_64-unknown-linux-gnu" "36d59ce81817946310960dbfbadc526031409f51fcdcae81b5b43a251b5758ca")
   ];
 in pkgs.stdenv.mkDerivation {
   pname = "reader-hermit-rust-toolchain";
-  version = "1.102.0-nightly-${date}";
+  version = "1.103.0-nightly-${date}";
   dontUnpack = true;
   dontConfigure = true;
   dontBuild = true;

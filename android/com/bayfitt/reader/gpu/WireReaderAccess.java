@@ -5,6 +5,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -46,6 +47,7 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
     private volatile String verifiedSerial = "";
     private volatile String verifiedEnrollmentState = "unknown";
     private volatile boolean requesting;
+    private final SignedRouteRefreshPolicy routeRefreshPolicy = new SignedRouteRefreshPolicy();
     private volatile ReaderLocalConnection downloading;
     private volatile OwnerFetch.Control printing;
 
@@ -104,13 +106,16 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         if (!requesting) return;
         String current = cleanStatus(statusNative());
         if (!requesting) return;
-        if (current.startsWith("Direct WireGuard · ") || current.startsWith("Tor WireGuard relay · ")) {
+        if (current.startsWith("Direct WireGuard · ") || current.startsWith("Tor WireGuard relay · ")
+                || current.startsWith("DERP WireGuard relay · ")) {
             displayStatus = current;
             // The tunnel is already usable while a large HTTP response is
             // still streaming. Don't label its transfer as another handshake.
             status.update(CONNECT, current, ReaderConnectionStatus.COMPLETE);
             status.update(ReaderConnectionStatus.Step.AUTHORIZE, "Approved", ReaderConnectionStatus.COMPLETE);
         } else if (current.startsWith("Starting Tor") || current.startsWith("Tor route refresh")
+                || current.startsWith("Recovering the direct route over Nostr")
+                || current.startsWith("Connecting to an encrypted DERP relay")
                 || current.startsWith("Cached lease")
                 || current.startsWith("Cached UDP")
                 || current.startsWith("Direct UDP") || current.startsWith("UDP rendezvous")
@@ -124,25 +129,32 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         if (!requesting || !ticket.owns(downloading)) return "Preparing…";
         String stage = displayStatus;
         if (stage.startsWith("Tor WireGuard relay · ")) return "WireGuard via Tor relay";
+        if (stage.startsWith("DERP WireGuard relay · ")) return "WireGuard via DERP relay";
         if (stage.startsWith("Direct WireGuard · IPv6")) return "Direct WireGuard · IPv6";
         if (stage.startsWith("Direct WireGuard · IPv4")) return "Direct WireGuard · IPv4";
-        if (stage.startsWith("Starting Tor") || stage.startsWith("Cached UDP"))
-            return "Refreshing the private connection over Tor…";
+        if (stage.startsWith("Recovering the direct route over Nostr"))
+            return "Recovering the direct route over Nostr…";
+        if (stage.startsWith("Connecting to an encrypted DERP relay"))
+            return "Connecting to an encrypted DERP relay…";
+        if (stage.startsWith("Starting Tor") || stage.startsWith("Tor route refresh"))
+            return "Recovering the network route over Tor…";
         if (stage.startsWith("Direct read interrupted"))
             return "Connection interrupted · retrying once…";
-        if (stage.startsWith("Cached lease"))
+        if (stage.startsWith("Cached lease") || stage.startsWith("Cached UDP"))
             return "Opening WireGuard with the saved lease…";
         if (stage.startsWith("UDP rendezvous") || stage.startsWith("Tor stopped"))
             return "Connecting directly over WireGuard…";
         if (stage.startsWith("Direct UDP"))
             return "Direct connection unavailable. Connecting over Tor…";
-        return "Waiting for the private server…";
+        return "Opening the private connection…";
     }
 
     private static native String configureNative(String directory, String bundle,
                                                   boolean explicitChange) throws IOException;
-    private static native byte[] requestNative(String hub, String target, boolean prefetch)
+    private static native boolean installRoutesNative(byte[] config);
+    private static native byte[] requestNative(String hub, String target, long prefetchId)
             throws IOException;
+    private static native void cancelPrefetchNative(long prefetchId);
     private static native byte[] requestNativePost(String hub, byte[] jsonBody) throws IOException;
     private static native String statusNative();
     private static native long bodyProgressNative();
@@ -188,6 +200,7 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
                 synchronized (nativeLock) {
                     hub = validateHubId(configureNative(directory.getAbsolutePath(), bundle, false));
                     settings = new Settings(hub);
+                    if (!hub.isEmpty()) installBundledRoutes();
                     refreshNativeStateLocked();
                     refreshEnrollmentStateLocked();
                 }
@@ -345,6 +358,26 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         return hub;
     }
 
+    private void installBundledRoutes() {
+        try (InputStream input = context.getAssets().open("reader-routes.bin");
+             ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[512];
+            for (int amount; (amount = input.read(buffer)) >= 0;) {
+                if (bytes.size() + amount > 2048) {
+                    diagnostics.event("Signed relay configuration rejected");
+                    return;
+                }
+                bytes.write(buffer, 0, amount);
+            }
+            diagnostics.event(installRoutesNative(bytes.toByteArray())
+                    ? "Signed relay configuration loaded" : "Signed relay configuration rejected");
+        } catch (FileNotFoundException absent) {
+            // The generic APK uses the locally provisioned route configuration.
+        } catch (IOException invalid) {
+            diagnostics.event("Signed relay configuration rejected");
+        }
+    }
+
     private String bootstrapBundle() throws IOException {
         try (InputStream input = context.getAssets().open(BOOTSTRAP_ASSET);
              ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
@@ -430,10 +463,10 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
         synchronized (nativeLock) {
             if (owner.canceled()) throw new IOException("Request canceled");
             if (settings != selected) throw new IOException("The signed Tor address changed");
-            if (owner.prefetch) {
+            if (owner.prefetchId > 0L) {
                 // Adjacent pages can use a warm UDP tunnel. The native entry
                 // point cannot start a new dial or wake Tor for prefetch.
-                return requestNative(selected.hubId, target, true);
+                return requestNative(selected.hubId, target, owner.prefetchId);
             }
             // A cached catalog starts a background refresh. Avoid waking Arti
             // when Android has no default network. LAN and unvalidated Wi-Fi
@@ -448,9 +481,10 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
             requesting = true;
             try {
                 downloading = owner;
-                byte[] response = requestNative(selected.hubId, target, false);
+                byte[] response = requestNative(selected.hubId, target, 0L);
                 if (response == null) throw new IOException("Private server returned no response");
                 if (settings != selected) throw new IOException("The signed Tor address changed");
+                refreshRoutesAfterConnection(selected);
                 refreshNativeStateLocked();
                 status.update(CONNECT, cleanStatus(displayStatus), ReaderConnectionStatus.COMPLETE);
                 status.update(ReaderConnectionStatus.Step.AUTHORIZE, "Approved", ReaderConnectionStatus.COMPLETE);
@@ -463,7 +497,8 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
                     displayStatus = reason;
                     status.update(ReaderConnectionStatus.Step.AUTHORIZE, reason, FAILED);
                 } else if (reason.startsWith("Tor ") || reason.startsWith("Registration verified")
-                        || reason.startsWith("Direct WireGuard unavailable")) {
+                        || reason.startsWith("Direct WireGuard unavailable")
+                        || reason.startsWith("Private read interrupted · ")) {
                     displayStatus = reason;
                 } else {
                     displayStatus = "Private server is offline or unreachable.";
@@ -476,6 +511,33 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
                 requesting = false;
             }
         }
+    }
+
+    /** Fetch a separately signed profile only after a private tunnel is live. */
+    private void refreshRoutesAfterConnection(Settings selected) {
+        long now = SystemClock.elapsedRealtime();
+        if (selected == null || !routeRefreshPolicy.due(selected.hubId, now)) return;
+        try {
+            byte[] response = requestNative(selected.hubId, "/api/private-reader/routes", 0L);
+            byte[] signed = ReaderLocalConnection.extractSignedRouteProfile(response);
+            if (signed == null) {
+                routeRefreshPolicy.failed(selected.hubId, SystemClock.elapsedRealtime());
+                diagnostics.event("Signed relay configuration unavailable");
+            } else if (!installRoutesNative(signed)) {
+                routeRefreshPolicy.failed(selected.hubId, SystemClock.elapsedRealtime());
+                diagnostics.event("Signed relay configuration rejected");
+            } else {
+                routeRefreshPolicy.succeeded(selected.hubId, SystemClock.elapsedRealtime());
+                diagnostics.event("Signed relay configuration refreshed");
+            }
+        } catch (IOException | RuntimeException failure) {
+            routeRefreshPolicy.failed(selected.hubId, SystemClock.elapsedRealtime());
+            diagnostics.event("Signed relay configuration unavailable");
+        }
+    }
+
+    void cancelPrefetch(long prefetchId) {
+        if (nativeLoaded) cancelPrefetchNative(prefetchId);
     }
 
     @Override public byte[] postPrint(ServerOrigin origin, byte[] json, OwnerFetch.Control control)
@@ -507,6 +569,7 @@ final class WireReaderAccess implements OwnerFetch.DefaultAccess {
                 byte[] response = requestNativePost(selected.hubId, json);
                 if (response == null) throw new IOException("Private server returned no print response");
                 if (settings != selected) throw new IOException("The signed Tor address changed");
+                refreshRoutesAfterConnection(selected);
                 refreshNativeStateLocked();
                 status.update(CONNECT, cleanStatus(displayStatus), ReaderConnectionStatus.COMPLETE);
                 status.update(ReaderConnectionStatus.Step.AUTHORIZE, "Approved", ReaderConnectionStatus.COMPLETE);

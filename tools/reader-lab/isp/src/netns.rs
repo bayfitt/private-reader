@@ -14,8 +14,14 @@ use std::{
 };
 
 pub fn lab_dir() -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var_os("HOME").context("missing HOME")?)
-        .join(".local/share/private-reader-android-emulator/lab"))
+    let root = if let Some(dir) = env::var_os("READER_LAB_ROOT") {
+        PathBuf::from(dir)
+    } else {
+        PathBuf::from(env::var_os("HOME").context("missing HOME")?)
+            .join(".local/share/private-reader-android-emulator")
+    };
+    ensure!(root.is_absolute(), "lab root must be absolute");
+    Ok(root.join("lab"))
 }
 
 pub fn marker() -> Result<(i32, String)> {

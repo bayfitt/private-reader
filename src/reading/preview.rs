@@ -10,9 +10,17 @@ pub fn preview(layout: Layout, options: &Options, fonts: &Fonts) -> Result<Previ
     let mut layout = layout;
     layout.width = layout.width.clamp(40., 1440.);
     layout.size = layout.size.clamp(8., 40.);
-    let short = ("בָּרָ֣א אֱלֹהִ֑ים", "God created");
-    let long = ("קוֹל גָּדוֹל", "A loud voice was heard in the distance. The people stopped to listen, and the sound carried from one end of the valley to the other.");
-    let verses: Vec<_> = [short, long]
+    // Neutral sample copy keeps Hebrew, generated transliteration, and English
+    // visible together while the two independent compression limits change.
+    let english_sample = (
+        "קוֹל֣ גָּד֑וֹל",
+        "People stop along the path to listen to the voice.",
+    );
+    let transliteration_sample = (
+        "הַמִּשְׁתַּתְּפִים וְהַמִּתְאַמְּנִים",
+        "Learners rehearse.",
+    );
+    let verses: Vec<_> = [english_sample, transliteration_sample]
         .into_iter()
         .enumerate()
         .map(|(i, (hebrew, english))| {
@@ -28,9 +36,11 @@ pub fn preview(layout: Layout, options: &Options, fonts: &Fonts) -> Result<Previ
             verse
         })
         .collect();
+    let mut profile = ColumnProfile::new(&verses);
+    profile.weights = [1.; 3];
     let doc = build_slice(
         &verses,
-        ColumnProfile::new(&verses),
+        profile,
         layout,
         options,
         fonts,
@@ -91,4 +101,39 @@ pub fn preview(layout: Layout, options: &Options, fonts: &Fonts) -> Result<Previ
         height,
         argb,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_sample_changes_for_both_compression_sliders() {
+        let fonts = Fonts::load().unwrap();
+        let layout = Layout {
+            width: 960.,
+            height: 540.,
+            size: 40.,
+            density: 3.,
+            face: 0,
+            trope: true,
+            hebrew_font: DEFAULT_HEBREW_FONT,
+            english_font: 1,
+            columns: [true; 3],
+            theme: 1,
+        };
+        let mut options = Options {
+            compression_limit: Some(0),
+            transliteration_compression_limit: Some(0),
+            ..Options::default()
+        };
+        let natural = preview(layout, &options, &fonts).unwrap().argb;
+        options.compression_limit = Some(65);
+        assert!(natural != preview(layout, &options, &fonts).unwrap().argb,
+            "English compression should change the cached sample");
+        options.compression_limit = Some(0);
+        options.transliteration_compression_limit = Some(65);
+        assert!(natural != preview(layout, &options, &fonts).unwrap().argb,
+            "Transliteration compression should change the cached sample");
+    }
 }

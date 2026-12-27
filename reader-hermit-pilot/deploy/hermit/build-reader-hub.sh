@@ -19,7 +19,7 @@ cargo_home="$cache_root/cargo-home"
 	echo "pinned Hermit kernel archive is missing: $kernel_archive" >&2
 	exit 2
 }
-printf '%s  %s\n' d2b2d8d7f344c26c9bf9e34003ff8c6803545e39ad3cdb28e2d9a17f5e72f71d "$kernel_archive" | sha256sum --check --status
+printf '%s  %s\n' e80c439d40d6b7e24a39ca52d0c13a9946a5c24cc313ffbb346013d5d72aee3a "$kernel_archive" | sha256sum --check --status
 mkdir -p -- "$cache_root" "$target_dir" "$tmp_root"
 mkdir -p -- "$cargo_home/bin"
 for cargo_cache in registry git; do
@@ -32,11 +32,9 @@ trap 'rm -rf -- "$kernel_src" "$kernel_out"' EXIT
 
 tar -xzf "$kernel_archive" -C "$kernel_src" --strip-components=1
 for patch in \
-	dual-stack-dhcp.patch \
 	reader-lan-multicast.patch \
-	reader-udp-tx-queue.patch \
-	reader-udp-connected-source.patch \
-	secure-entropy.patch; do
+	secure-entropy.patch \
+	builtins-no-lto.patch; do
 	patch --batch --forward -s -p1 -d "$kernel_src" -i "$script_dir/$patch"
 done
 
@@ -70,7 +68,7 @@ EOF
 chmod 0555 "$cargo_home/bin/rustup"
 ln -sfn -- "$toolchain/bin/cargo" "$cargo_home/bin/cargo"
 
-std_lock="$pilot_root/deploy/rust-std-2026-12-01.Cargo.lock"
+std_lock="$pilot_root/deploy/rust-std-2026-12-26.Cargo.lock"
 rust_src="$toolchain/lib/rustlib/src/rust/library/Cargo.lock"
 cmp "$std_lock" "$rust_src"
 

@@ -1,6 +1,6 @@
 # Build Private Reader
 
-The root Cargo package builds the Reader library. The root flake describes the **Hermit content hub**. The separate [broker flake](../headscale_mini/flake.nix) describes the **Asterinas broker**. The applications share source crates and have separate lockfiles so Android, the guest and the host can select different dependencies. Keep SDKs, test captures, credentials, state disks, private library inputs and signing material outside the checkout.
+Use Debian as the build host. The full-network Hermit guest is built through the repository's pinned Nix flake; Android, snapshot and host test commands use the installed Debian toolchains. Keep the build on this computer and do not copy a second toolchain to Windows for this workflow. The applications share source crates and have separate lockfiles so Android, the guest and the host can select different dependencies. Keep SDKs, test captures, credentials, state disks, private library inputs and signing material outside the checkout.
 
 ## Android
 
@@ -22,6 +22,33 @@ The signing directory contains your own `release.p12` and `release.password` fil
 
 The build links the native libraries with 16 KiB maximum page alignment and uses Android’s command-line tools for dexing, alignment, signing and verification. It checks that the APK has no bootstrap, rejects known legacy transport markers and writes a checksum and verification logs to the output directory. It refuses to overwrite an existing signed file.
 
+### Lab APK: build unsigned, sign locally
+
+Use the unsigned mode locally on Debian. Pass the two public pins and keep signing directories and signing files outside the checkout.
+
+```sh
+export GPU_READER_ABI=x86_64
+export GPU_READER_TARGET_DIR=/path/to/local/cargo/private-reader-apk
+export GPU_READER_OUT_DIR=/path/to/local/reader-lab
+export READER_AUTHORITY_PIN='<64 hex characters>'
+export READER_HUB_PIN='<64 hex characters>'
+./build.sh --lab-unsigned
+```
+
+The unsigned APK name includes the version from `AndroidManifest.xml`, for example `Private-Reader-LAB-0.7.13-Emulator-unsigned.apk`. Copy that artifact to Debian and check its SHA-256 against the generated `APK.sha256` before signing. The mode does not read `GPU_READER_SIGNING_DIR` or `GPU_READER_LAB_SIGNING_DIR`.
+
+For the local signing step, make a dedicated private lab signing directory containing `lab-debug.p12` and `lab-debug.password` (alias defaults to `reader-lab-debug`). Keep it outside the checkout and distinct from the release signing directory. Then sign the exact unsigned artifact without rebuilding it:
+
+```sh
+export GPU_READER_SDK=/path/to/android-sdk
+export GPU_READER_ABI=x86_64
+export GPU_READER_OUT_DIR="$PWD/out/lab"
+export GPU_READER_LAB_SIGNING_DIR=/path/to/private/lab-signing-directory
+./build.sh --lab-sign /path/to/Private-Reader-LAB-0.7.13-Emulator-unsigned.apk
+```
+
+`--lab-sign` checks the input filename, manifest package and exact version, and 16 KiB alignment; it rejects an already-signed input, signs with the lab key, verifies the resulting signature and manifest, and writes the signed APK with mode `0600` plus a SHA-256 file under `out/lab/`. Use this mode for the local Debian lab artifact. `--lab-debug` remains available when a local source rebuild is specifically wanted.
+
 Before publishing an update, compare its package ID and signing certificate with the previous APK. Use a higher version code than the public release and any test APK that readers already installed. Verify an in-place upgrade with existing app data before moving the GitHub latest release link.
 
 ### Run host checks from the repository root
@@ -41,9 +68,9 @@ The Java host tests use the Linux JNI build, an Android API 36 classpath, the An
 
 ## Content hub and snapshot tools
 
-The root [flake](../flake.nix) pins the Hermit toolchain, kernel and Uhyve. From the repository root, use `iets build --json .#hermit-hub` and `iets build --json .#uhyve-vmm` with a compatible configured builder. The [Cargo fallback](../reader-hermit-pilot/deploy/hermit/reader-hub.md) expects the same pinned compiler and kernel source archive in a separate build cache. The host relay between Hermit and UDP is built by the `reader-hermit-link` binary in `headscale_mini/reader-hub`. The pinned hub package also links a host PDF worker and an operator runtime. Check the [release file list](../headscale_mini/operator/src/package.rs) when staging a host.
+Use the pinned full-network build and isolated smoke workflow in the [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md). The `reader-hermit-http` package is an HTTP-only compatibility build; the default package is the full-network guest. The older split content hub and [Cargo fallback](../reader-hermit-pilot/deploy/hermit/reader-hub.md) describe compatibility artifacts. The Asterinas operator release packaging remains separate; check its [release file list](../headscale_mini/operator/src/package.rs) when staging that host.
 
-Use [reader-snapshot](../reader-hermit-pilot/reader-snapshot/) for read-only snapshot access. The exporter’s SQLite input adapter is a separate offline import tool. The broker directory cache uses redb. See [reader-sizes](../headscale_mini/tools/reader-sizes/README.md) for the Android length index. Only hashes and byte counts enter this index.
+Use [reader-snapshot](../reader-hermit-pilot/reader-snapshot/) for read-only snapshot access. The Debian exporter opens a local Turso database read-only and streams records into immutable snapshots. The operator console uses a separate embedded Turso database on Debian. Arti's Hermit directory cache uses in-memory redb; its onion identity stays in the guest's durable state. See [reader-sizes](../headscale_mini/tools/reader-sizes/README.md) for the Android length index. Only hashes and byte counts enter this index.
 
 ## Broker, guest and operator
 

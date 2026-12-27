@@ -48,6 +48,14 @@ public final class ReaderSettingsTest {
         }
         check(ReaderSettings.stepTemperature(800,-1)==800, "red step clamp");
         check(ReaderSettings.stepTemperature(6500,1)==6500, "white step clamp");
+        check(ReaderSettings.menuKelvinAt(1.0/3)==2300, "warm third");
+        check(ReaderSettings.menuKelvinAt(2.0/3)==4000, "cool third");
+        check(ReaderSettings.menuTemperatureFraction(1000)<0.05, "deep red has a short track");
+        check(ReaderSettings.menuKelvinAt(0)==800, "menu warm endpoint");
+        check(ReaderSettings.menuKelvinAt(1)==6500, "menu cool endpoint");
+        for(int k=800;k<=6500;k++)
+            check(ReaderSettings.menuKelvinAt(ReaderSettings.menuTemperatureFraction(k))==k,
+                    "physical temperature entry round trip");
         System.out.println("Reader setting assertions passed: " + assertions);
     }
 }

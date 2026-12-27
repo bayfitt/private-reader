@@ -7,6 +7,10 @@ publish = false
 
 [workspace]
 
+[features]
+derp = ["reader-client/derp"]
+nostr = ["reader-client/nostr"]
+
 [lib]
 name = "reader_wire"
 crate-type = ["cdylib", "rlib"]
@@ -37,6 +41,7 @@ jni = "0.21.1"
 
 [patch.crates-io]
 tor-dirmgr = { path = "../vendor/tor-dirmgr" }
+ts_tls_util = { path = "../vendor/ts_tls_util" }
 
 [profile.release]
 opt-level = 2

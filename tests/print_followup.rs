@@ -44,6 +44,322 @@ fn clean(text: &str) -> String {
 }
 
 #[test]
+fn mixed_hebrew_arabic_print_pdf_uses_pinned_rtl_arabic_glyphs() {
+    let arabic = "مَثَلٌ";
+    let source = format!("מִלָּה {arabic} דָּבָר");
+    let verse = Verse {
+        library_source: true,
+        reference: "Genesis 1:1".into(),
+        hebrew: source,
+        plain: "mixed script source".into(),
+        display: "mixed script source".into(),
+        vowel_eligibility: Some('1'),
+        ..Verse::default()
+    };
+    let (root, snapshot, pages) = print(
+        &[verse],
+        Settings::default(),
+        "mixed-hebrew-arabic",
+    );
+    let fallback = fonts()
+        .0
+        .iter()
+        .position(|font| font.id == "source-fallback-0")
+        .unwrap();
+    let placed = pages
+        .iter()
+        .flat_map(|page| &page.text)
+        .find(|placed| placed.shape.text.contains(arabic))
+        .expect("mixed Hebrew and Arabic source was laid out");
+    assert!(placed
+        .shape
+        .glyphs
+        .iter()
+        .any(|glyph| glyph.font == fallback && glyph.gid != 0));
+    assert!(placed
+        .shape
+        .glyphs
+        .iter()
+        .all(|glyph| glyph.font != fallback || glyph.gid != 0));
+
+    // Arabic must keep its shaping direction even when the outer text run is
+    // marked left-to-right. The fallback path should match direct RTL shaping.
+    let expected = fonts().shape(arabic, fallback, 24., true).unwrap();
+    let shaped = fonts()
+        .shape(arabic, DEFAULT_HEBREW_FONT, 24., false)
+        .unwrap();
+    let left_to_right = fonts().shape(arabic, fallback, 24., false).unwrap();
+    let glyph_signature = |shape: &Shape| {
+        shape
+            .glyphs
+            .iter()
+            .map(|glyph| (glyph.font, glyph.gid, glyph.cluster))
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(glyph_signature(&expected), glyph_signature(&left_to_right));
+    assert_eq!(glyph_signature(&shaped), glyph_signature(&expected));
+
+    let bytes = pdf(&snapshot, &[1], fonts(), &AtomicBool::new(false)).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(bytes.len() > 5);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unsupported_print_characters_get_visible_markers_without_aborting_pdf() {
+    let missing = '🦄';
+    let hebrew = "שָׁלוֹם🦄 בַּיִת ".repeat(24).trim_end().to_owned();
+    let english = "Supported English continues 🦄 across this sentence. "
+        .repeat(18)
+        .trim_end()
+        .to_owned();
+    let verse = Verse {
+        reference: "Genesis 1:1".into(),
+        hebrew: hebrew.clone(),
+        plain: english.clone(),
+        display: english.clone(),
+        english: Some(english.clone()),
+        h_words: vec!["שָׁלוֹם".into()],
+        l_display: vec!["shalom".into()],
+        ..Verse::default()
+    };
+    let settings = Settings {
+        width: 240.,
+        height: 200.,
+        top: 10.,
+        bottom: 10.,
+        inside: 12.,
+        outside: 12.,
+        columns: [true, false, true],
+        title: "Private Reader 🦄".into(),
+        ..Settings::default()
+    };
+    let (root, snapshot, pages) = print(&[verse.clone()], settings, "unsupported-glyph-marker");
+    assert!(snapshot.pages > 1, "fixture must exercise page breaks");
+
+    let body: Vec<_> = pages
+        .iter()
+        .flat_map(|page| &page.text)
+        .filter(|placed| placed.shape.size >= snapshot.settings.size)
+        .collect();
+    let printed_hebrew = body
+        .iter()
+        .filter(|placed| placed.shape.font == DEFAULT_HEBREW_FONT)
+        .map(|placed| placed.shape.text.as_str())
+        .collect::<String>();
+    let printed_english = body
+        .iter()
+        .filter(|placed| placed.shape.font == 1)
+        .map(|placed| placed.shape.text.as_str())
+        .collect::<String>();
+    assert_eq!(printed_hebrew, hebrew);
+    assert_eq!(printed_english, english);
+
+    let marked = body
+        .iter()
+        .find(|placed| placed.shape.text.contains(missing))
+        .expect("the original unsupported character remains attached to its marked glyphs");
+    let source_offset = marked.shape.text.find(missing).unwrap() as u32;
+    let visible_marker_glyphs = marked
+        .shape
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.cluster == source_offset)
+        .collect::<Vec<_>>();
+    assert!(visible_marker_glyphs.len() >= 3, "the compact ASCII marker should render visibly");
+    assert!(visible_marker_glyphs.iter().all(|glyph| glyph.gid != 0));
+
+    let all_pages = (1..=snapshot.pages).collect::<Vec<_>>();
+    let full_pdf = pdf(&snapshot, &all_pages, fonts(), &AtomicBool::new(false)).unwrap();
+    assert!(full_pdf.starts_with(b"%PDF-"));
+    let later_page_pdf = pdf(&snapshot, &[2], fonts(), &AtomicBool::new(false)).unwrap();
+    assert!(later_page_pdf.starts_with(b"%PDF-"));
+    fs::remove_dir_all(root).unwrap();
+
+    let narrow_settings = Settings {
+        width: 144.,
+        height: 144.,
+        size: 48.,
+        top: 0.,
+        bottom: 0.,
+        inside: 22.,
+        outside: 22.,
+        title: "Reader".into(),
+        ..Settings::default()
+    };
+    let (narrow_root, narrow_snapshot, narrow_pages) =
+        print(&[verse], narrow_settings, "narrow-unsupported-marker");
+    let footer_text = narrow_pages
+        .last()
+        .unwrap()
+        .text
+        .iter()
+        .filter(|placed| placed.shape.size <= 9.)
+        .map(|placed| placed.shape.text.as_str())
+        .collect::<String>();
+    assert!(footer_text.contains("עמוד"));
+    assert!(footer_text.contains("Reader"));
+    assert!(footer_text.contains("Page"));
+    let (marker_page, marker) = narrow_pages
+        .iter()
+        .flat_map(|page| page.text.iter().map(move |placed| (page, placed)))
+        .find(|(_, placed)| placed.shape.text.contains(missing))
+        .expect("narrow three-column print keeps the unsupported character visible");
+    let narrow_column = narrow_snapshot.settings.layout(marker_page.number).column();
+    assert!(marker.shape.width() * marker.scale_x <= narrow_column + 0.01);
+    let narrow_pdf = pdf(
+        &narrow_snapshot,
+        &(1..=narrow_snapshot.pages).collect::<Vec<_>>(),
+        fonts(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(narrow_pdf.starts_with(b"%PDF-"));
+    fs::remove_dir_all(narrow_root).unwrap();
+}
+
+#[test]
+fn print_track_sizes_reach_paired_and_independent_pdf_shapes() {
+    let verse = chapter().verses[12].clone();
+    let paired_settings = Settings {
+        track_sizes: Some([12., 20., 28.]),
+        ..Settings::default()
+    };
+    let (paired_root, paired_snapshot, paired_pages) =
+        print(&[verse.clone()], paired_settings, "paired-track-sizes");
+    let paired_body: Vec<_> = paired_pages
+        .iter()
+        .flat_map(|page| &page.text)
+        .filter(|placed| placed.shape.size > 9.)
+        .collect();
+    assert!(paired_body
+        .iter()
+        .any(|placed| placed.shape.font == DEFAULT_HEBREW_FONT && placed.shape.size == 12.));
+    assert!(paired_body
+        .iter()
+        .any(|placed| placed.shape.font == 2 && placed.shape.size == 20.));
+    assert!(paired_body
+        .iter()
+        .any(|placed| placed.shape.font == 1 && placed.shape.size == 28.));
+    let paired_pdf = pdf(
+        &paired_snapshot,
+        &(1..=paired_snapshot.pages).collect::<Vec<_>>(),
+        fonts(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(paired_pdf.starts_with(b"%PDF-"));
+    fs::remove_dir_all(paired_root).unwrap();
+
+    let independent_settings = Settings {
+        columns: [true, false, true],
+        track_sizes: Some([14., 20., 30.]),
+        ..Settings::default()
+    };
+    let (independent_root, independent_snapshot, independent_pages) = print(
+        &[verse.clone()],
+        independent_settings,
+        "independent-track-sizes",
+    );
+    let independent_body: Vec<_> = independent_pages
+        .iter()
+        .flat_map(|page| &page.text)
+        .filter(|placed| placed.shape.size > 9.)
+        .collect();
+    assert!(independent_body
+        .iter()
+        .any(|placed| placed.shape.font == DEFAULT_HEBREW_FONT && placed.shape.size == 14.));
+    assert!(independent_body
+        .iter()
+        .any(|placed| placed.shape.font == 1 && placed.shape.size == 30.));
+    let independent_pdf = pdf(
+        &independent_snapshot,
+        &(1..=independent_snapshot.pages).collect::<Vec<_>>(),
+        fonts(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(independent_pdf.starts_with(b"%PDF-"));
+    fs::remove_dir_all(independent_root).unwrap();
+
+    let legacy: Settings = serde_json::from_str(r#"{"size":18.0}"#).unwrap();
+    assert_eq!(legacy.track_sizes, None);
+    let (legacy_root, legacy_snapshot, legacy_pages) =
+        print(&[verse.clone()], legacy, "legacy-track-size-default");
+    let legacy_body: Vec<_> = legacy_pages
+        .iter()
+        .flat_map(|page| &page.text)
+        .filter(|placed| placed.shape.size > 9.)
+        .collect();
+    assert!(legacy_body
+        .iter()
+        .any(|placed| placed.shape.font == DEFAULT_HEBREW_FONT && placed.shape.size == 18.));
+    assert!(legacy_body
+        .iter()
+        .any(|placed| placed.shape.font == 2 && placed.shape.size == 18.));
+    assert!(legacy_body
+        .iter()
+        .any(|placed| placed.shape.font == 1 && placed.shape.size == 18.));
+    assert!(pdf(
+        &legacy_snapshot,
+        &(1..=legacy_snapshot.pages).collect::<Vec<_>>(),
+        fonts(),
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .starts_with(b"%PDF-"));
+    fs::remove_dir_all(legacy_root).unwrap();
+
+    let mut overridden = verse;
+    let hebrew_word = overridden.h_words[0].clone();
+    let latin_word = overridden.l_display[0].clone();
+    overridden.h_words = vec![hebrew_word; 60];
+    overridden.l_display = vec![latin_word; 60];
+    overridden.hebrew = overridden.h_words.join(" ");
+    overridden.english = Some("God created the heavens and the earth. ".repeat(60));
+    let overridden_settings = Settings {
+        width: 420.,
+        height: 180.,
+        top: 0.,
+        bottom: 0.,
+        inside: 8.,
+        outside: 8.,
+        track_sizes: Some([12., 20., 30.]),
+        overrides: [(2, 36.)].into_iter().collect(),
+        compression_limit: Some(0),
+        english_hyphenation: false,
+        ..Settings::default()
+    };
+    let (override_root, override_snapshot, override_pages) = print(
+        &[overridden],
+        overridden_settings,
+        "track-sizes-page-override",
+    );
+    assert!(override_snapshot.pages > 2);
+    let second_page = &override_pages[1];
+    assert!(second_page.text.iter().any(|placed| {
+        placed.shape.font == DEFAULT_HEBREW_FONT && placed.shape.size == 24.
+    }));
+    assert!(second_page
+        .text
+        .iter()
+        .any(|placed| placed.shape.font == 2 && placed.shape.size == 40.));
+    assert!(second_page
+        .text
+        .iter()
+        .any(|placed| placed.shape.font == 1 && placed.shape.size == 48.));
+    assert!(pdf(
+        &override_snapshot,
+        &(1..=override_snapshot.pages).collect::<Vec<_>>(),
+        fonts(),
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .starts_with(b"%PDF-"));
+    fs::remove_dir_all(override_root).unwrap();
+}
+
+#[test]
 fn page_break_preserves_whole_verse_fitting_without_size_override() {
     let verse = &chapter().verses[12];
     let tall = Settings {

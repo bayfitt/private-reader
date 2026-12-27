@@ -1,24 +1,27 @@
 # Hermit WireGuard hub build and launch contract
 
 `build-reader-hub.sh` builds the pinned Hermit kernel and the Rust
-`reader-hermit-wg-hub` ELF. It uses the checked-in secure-entropy and network
-patches and the pinned nightly under `target/hermit-toolchain`; it does not
-run a Nix build or install a persistent service.
+`reader-hermit-wg-hub` ELF. It applies the remaining
+`reader-lan-multicast.patch`, `secure-entropy.patch`, and `builtins-no-lto.patch`.
+The UDP receive queue sizing and the DHCP interface-state and connected-UDP source
+fixes are already in this upstream revision. The script uses the pinned nightly
+under `target/hermit-toolchain`; it does not run a Nix build or install a
+persistent service.
 
 ## Build
 
 The build expects the `nightly-2026-12-01-x86_64-unknown-linux-gnu` toolchain
 with `rust-src` under `reader-hermit-pilot/target/hermit-toolchain/toolchains`
 and populated Cargo caches. The kernel input is
-[hermit-os/kernel at 2d4d271](https://github.com/hermit-os/kernel/tree/2d4d271db7eb1785efae6ee656f0c947ebf29916).
+[hermit-os/kernel at 7003921](https://github.com/hermit-os/kernel/tree/700392168741ba982fa159f88c31c9916b71acb8).
 The wrapper checks the archive digest before extracting it. A changed upstream
 tarball requires a fresh review. Run from the root of this checkout.
 
 ```sh
 mkdir -p reader-hermit-pilot/target
 curl -fLSs -o reader-hermit-pilot/target/hermit-kernel.tar.gz \
-    https://codeload.github.com/hermit-os/kernel/tar.gz/2d4d271db7eb1785efae6ee656f0c947ebf29916
-printf '%s  %s\n' d2b2d8d7f344c26c9bf9e34003ff8c6803545e39ad3cdb28e2d9a17f5e72f71d \
+    https://codeload.github.com/hermit-os/kernel/tar.gz/700392168741ba982fa159f88c31c9916b71acb8
+printf '%s  %s\n' e80c439d40d6b7e24a39ca52d0c13a9946a5c24cc313ffbb346013d5d72aee3a \
     reader-hermit-pilot/target/hermit-kernel.tar.gz | sha256sum -c -
 export READER_HERMIT_BUILD_ROOT=/path/to/private/cache/reader-hermit
 export CARGO_TARGET_DIR="$READER_HERMIT_BUILD_ROOT/target"

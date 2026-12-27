@@ -1,6 +1,8 @@
 //! All authority lives on the signed broker volume. Host-side names and
 //! event history are descriptive and cannot grant or restore access.
+mod browser;
 mod invites;
+mod store;
 use crate::{
     disk::{Guest, save_json, sync},
     events::{self, Health, id, now},
@@ -18,6 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use store::Store;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,7 +106,18 @@ pub struct Console {
     pub base: PathBuf,
     pub config: Config,
     pub csrf: String,
+    store: Store,
     _lock: File,
+}
+
+/// Check both legacy file journals and the embedded Turso commit journal
+/// before an offline to live transition.
+pub fn has_pending_database_change(base: &Path) -> Result<bool> {
+    if !base.join("reader-operator.db").try_exists()? {
+        return Ok(false);
+    }
+    let store = Store::open(base, &Index::new(), 0)?;
+    Ok(store.pending_snapshot()?.is_some())
 }
 
 pub struct Package {
@@ -152,6 +166,39 @@ fn sync_records(list: &mut Index, records: &[Record]) -> Result<()> {
         records.len() == list.len(),
         "operator index and registry differ"
     );
+    Ok(())
+}
+
+fn recover_legacy(base: &Path, config: &Config) -> Result<()> {
+    ensure!(
+        !config.live,
+        "legacy pending state needs an offline reconciliation"
+    );
+    let guest = Guest::open(base)?;
+    let pending = base.join("change.pending");
+    let mut proposed: Index = serde_json::from_reader(File::open(&pending)?)?;
+    let records = registry(&guest)?;
+    ensure!(
+        proposed.keys().all(|serial| id(serial)),
+        "bad pending index"
+    );
+    for serial in proposed
+        .keys()
+        .filter(|serial| !records.iter().any(|record| &record.serial == *serial))
+    {
+        let package = base
+            .join("apks")
+            .join(format!("Private-Reader-{serial}.apk"));
+        if package.try_exists()? {
+            fs::remove_file(package)?;
+        }
+    }
+    proposed.retain(|serial, _| records.iter().any(|record| &record.serial == serial));
+    sync_records(&mut proposed, &records)?;
+    save_json(&base.join("names.json"), &proposed)?;
+    fs::remove_file(pending)?;
+    sync(base)?;
+    drop(guest);
     Ok(())
 }
 // A renewal confirms the control exchange only. The next read can still
@@ -228,24 +275,42 @@ impl Console {
                 && !config.host.is_empty(),
             "bad console host"
         );
+        let legacy_pending = base.join("change.pending");
+        if legacy_pending.try_exists()? {
+            recover_legacy(&base, &config)?;
+        }
+        let legacy_index = base.join("names.json");
+        let legacy: Index = if legacy_index.try_exists()? {
+            serde_json::from_reader(File::open(&legacy_index)?)?
+        } else {
+            Index::new()
+        };
+        ensure!(
+            legacy.keys().all(|serial| id(serial)),
+            "invalid legacy serial"
+        );
+        let legacy_epoch_path = base.join("invite-epoch.json");
+        let legacy_epoch = if legacy_epoch_path.try_exists()? {
+            serde_json::from_reader(File::open(&legacy_epoch_path)?)?
+        } else {
+            0
+        };
+        let store = Store::open(&base, &legacy, legacy_epoch)?;
+        store.migrate_finished(&base)?;
+
         let mut csrf = [0; 32];
         getrandom::fill(&mut csrf).map_err(|_| anyhow::anyhow!("entropy unavailable"))?;
         let this = Self {
             base,
             config,
             csrf: hex::encode(csrf),
+            store,
             _lock: lock,
         };
-        if this.pending().try_exists()? {
-            this.recover()?;
+        if this.store.pending_snapshot()?.is_some() {
+            this.recover_database()?;
         }
         Ok(this)
-    }
-    fn pending(&self) -> PathBuf {
-        self.base.join("change.pending")
-    }
-    fn index_path(&self) -> PathBuf {
-        self.base.join("names.json")
     }
     fn path(&self, serial: &str) -> PathBuf {
         self.base
@@ -253,14 +318,10 @@ impl Console {
             .join(format!("Private-Reader-{serial}.apk"))
     }
     fn index(&self) -> Result<Index> {
-        if self.pending().try_exists()? {
-            self.recover()?;
+        if self.store.pending_snapshot()?.is_some() {
+            self.recover_database()?;
         }
-        let mut map: Index = if self.index_path().try_exists()? {
-            serde_json::from_reader(File::open(self.index_path())?)?
-        } else {
-            Index::new()
-        };
+        let mut map = self.store.load_index()?;
         ensure!(map.keys().all(|k| id(k)), "invalid serial");
         apply_events(&mut map, &events::recent(&self.base)?);
         let mut purged = false;
@@ -276,7 +337,7 @@ impl Console {
             }
         }
         if purged {
-            save_json(&self.index_path(), &map)?;
+            self.store.save_index(&map)?;
         }
         Ok(map)
     }
@@ -287,11 +348,14 @@ impl Console {
         );
         Guest::open(&self.base)
     }
-    fn recover(&self) -> Result<()> {
+    fn recover_database(&self) -> Result<()> {
         // A crash can land between the two atomic renames. Reconcile only
         // from the unmounted guest. Never roll the grant state backwards.
         let guest = self.offline_guest()?;
-        let mut proposed: Index = serde_json::from_reader(File::open(self.pending())?)?;
+        let mut proposed = self
+            .store
+            .pending_snapshot()?
+            .context("missing pending database snapshot")?;
         let records = registry(&guest)?;
         ensure!(proposed.keys().all(|k| id(k)), "bad pending index");
         for serial in proposed
@@ -304,22 +368,19 @@ impl Console {
         }
         proposed.retain(|k, _| records.iter().any(|r| &r.serial == k));
         sync_records(&mut proposed, &records)?;
-        save_json(&self.index_path(), &proposed)?;
-        fs::remove_file(self.pending())?;
-        sync(&self.base)?;
+        self.store.save_index_and_clear_pending(&proposed)?;
         drop(guest);
         Ok(())
     }
     fn commit(&self, guest: &Guest, map: &Index, new: Option<(&Path, &str)>) -> Result<()> {
         let disk = guest.prepare()?;
-        save_json(&self.pending(), map)?;
+        self.store.save_pending_snapshot(map)?;
         if let Some((package, serial)) = new {
             fs::hard_link(package, self.path(serial))?;
             sync(&self.base.join("apks"))?;
         }
         guest.switch(&disk)?;
-        fs::rename(self.pending(), self.index_path())?;
-        sync(&self.base)?;
+        self.store.save_index_and_clear_pending(map)?;
         Ok(())
     }
     pub fn state(&self) -> Result<Value> {
@@ -356,10 +417,13 @@ impl Console {
                    "size":e.size,"sha256":e.sha256,"downloadable":available,"events":events})
             })
             .collect();
+        let (browser_invites, can_issue_browser) = self.browser_dashboard_state()?;
         Ok(json!({"csrf":self.csrf,"items":items,"health":label,
             "mode":if self.config.live{"live"}else{"lab"},
             "online_issuance":online, "can_mint":can_issue && if online { registration } else { !self.config.live && self.base.join("template.apk").is_file() },
-            "tor_publication_confirmed":healthy}))
+            "tor_publication_confirmed":healthy,
+            "browser_invites":browser_invites,
+            "can_issue_browser":can_issue_browser}))
     }
     pub fn download(&self, serial: &str, record: bool) -> Result<Package> {
         ensure!(id(serial), "bad serial");
@@ -379,7 +443,7 @@ impl Console {
         };
         if record {
             e.add(now(), "APK download requested");
-            save_json(&self.index_path(), &map)?;
+            self.store.save_index(&map)?;
         }
         Ok(p)
     }
@@ -410,7 +474,7 @@ impl Console {
                 let e = map.get_mut(s).context("unknown serial")?;
                 e.name = name.trim().to_owned();
                 e.add(now(), "Display name changed");
-                save_json(&self.index_path(), &map)?;
+                self.store.save_index(&map)?;
                 return Ok(json!({"ok":true,"serial":s}));
             }
             ensure!(action == "revoke", "bad action");

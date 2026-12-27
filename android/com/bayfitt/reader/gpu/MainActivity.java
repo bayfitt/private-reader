@@ -13,12 +13,14 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.animation.ValueAnimator;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.view.ActionMode;
+import android.view.Display;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.KeyEvent;
@@ -37,6 +39,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.*;
+import com.bayfitt.reader.gpu.ReaderMenu.Section;
 import org.json.*;
 import java.io.*;
 import java.net.*;
@@ -71,11 +74,12 @@ public final class MainActivity extends Activity {
     private static native void nativeViewport(float top,boolean immersive);
     private static native String nativeExtend(byte[] body,String legacy,int section,boolean prepend,int generation);
     private static native void nativeError(int generation,String error);
-    private static native void nativeResize(int width,int height);
+    private static native void nativeResize(int width,int height,boolean force);
     private static native void nativeConfigure(int hebrew,int english,int mask,int theme,int face,boolean trope,float size,float anchor);
     private static native void nativeCommentary(int generation,byte[] snapshot);
     private static native void nativeReading(String options);
     static native String nativePalette(String profile);
+    static native int[] nativeAppearanceTracks(String profile, int axes, int[] temperatures);
     static native int[] nativePreview(String options, int width, float density,
         int hebrew, int english, int latin, boolean trope, int mask);
     private static native void nativeEmbeddedNotes(boolean show);
@@ -94,6 +98,15 @@ public final class MainActivity extends Activity {
     private static native String nativeAccess();
 
     private final Handler ui=new Handler(Looper.getMainLooper());
+    private int displayRotation=-1;
+    private boolean rotationNeedsRedraw;
+    private Runnable stopWindowRotationObservation;
+    private final Runnable redrawAfterRotation=this::redrawAfterRotationIfNeeded;
+    private final DisplayManager.DisplayListener rotationListener=new DisplayManager.DisplayListener(){
+        @Override public void onDisplayAdded(int displayId){}
+        @Override public void onDisplayRemoved(int displayId){}
+        @Override public void onDisplayChanged(int displayId){observeDisplayRotation();}
+    };
     // Keep a new cache hit responsive while a canceled request unwinds. The
     // actual WireGuard tunnel is still serialized by WireReaderAccess.
     private final ExecutorService network=Executors.newFixedThreadPool(2);
@@ -102,8 +115,8 @@ public final class MainActivity extends Activity {
     private ConnectionDiagnosticsView startupConnection, advancedConnection;
     private WireReaderAccess readerAccess;
     private ReaderUpdates updates;
+    private boolean labBuild;
     private Runnable refreshUpdates;
-    private LinearLayout networkSettings;
     private TextView connectionRouteStatus, enrollmentStatus;
     private ReaderAddressSettings addressSettings;
     private Dialog enrollmentDialog;
@@ -122,14 +135,19 @@ public final class MainActivity extends Activity {
     private int currentAppearance=-1;
     private Spinner books,style;
     private int theme=0,columnMask=7;
-    private LinearLayout root, menuContent;
-    private ScrollView readingMenu;
-    private LinearLayout menuPane,settingsPanel,commentaryPanel,printPanel;
+    private LinearLayout root,commentaryPanel,printPanel;
+    private ReaderMenu menuPane;
     private TextView serverStatus,detailsText;
-    private Runnable finishMenuEdits=()->{};
+    private Runnable finishStorageEdits=()->{};
     private boolean updatingEditions;
     private String displayedEditions="";
     private boolean menuShown,stylePosted;
+    private boolean livePagePreview;
+    private static final String[] TRACK_NAMES={"Hebrew","Transliteration","English"};
+    private final float[] trackScales={1f,1f,1f};
+    private final SeekBar[] trackSizeSliders=new SeekBar[3];
+    private final TextView[] trackSizeLabels=new TextView[3];
+    private ReadingPreview readingPreview;
     private AppPalette palette;
     private AppearanceSettings appearance;
     private AppearanceSettings.Editor appearanceEditor;
@@ -154,6 +172,7 @@ public final class MainActivity extends Activity {
     private final RequestScope adjacentRequests=new RequestScope();
     private final ExecutorService adjacentWorker=Executors.newSingleThreadExecutor();
     private boolean fetchingAdjacent,legacyReading;
+    private int neighborGeneration=-1;
     private long retryAdjacent;
     private long lastScrollMotion;
     private float readingSpeed;
@@ -172,6 +191,7 @@ public final class MainActivity extends Activity {
     private LinearLayout libraryPage;
     private LinearLayout libraryRootPage;
     private boolean libraryRootDirty;
+    private Runnable refreshLibraryRows;
     private RequestScope.Ticket additionsLoad;
     private String additionsOrigin="";
     private JSONObject libraryData,currentMetadata;
@@ -187,6 +207,8 @@ public final class MainActivity extends Activity {
     private String currentSectionSize="";
     private EditText reference;
     private LinearLayout readerTitle;
+    private LinearLayout passageHeader;
+    private TextView passageTitle;
     private boolean libraryShown=true,haveReading=false;
     private String catalogOrigin="";
     private EditText chapter,verse;
@@ -239,14 +261,17 @@ public final class MainActivity extends Activity {
                 if(state.equals("error")){
                     String reason=info.optString("error","The passage could not be opened.");
                     label="Could not open reader: "+reason+". Use Go to retry.";
-                    if(!libraryShown&&!menuShown&&!label.equals(lastStatus))setReadingMenu(true);
+                    if(!libraryShown&&!menuShown&&!label.equals(lastStatus))showMenuSection(Section.READING);
                     if(!libraryShown&&!label.equals(lastStatus))showFailure("Open passage",reason);
                 }else if(state.equals("ready")||state.equals("partial")){
                     boolean hasNotes=info.optBoolean("embedded_notes");
                     if(embeddedNotes!=hasNotes){embeddedNotes=hasNotes;refreshCommentary();}
                     readerOverlay.update(info);
                     showFootnote(info.optJSONArray("footnote"));
-                    if(!readerOverlay.seeking())followScroll(info);
+                    if(!readerOverlay.seeking()){
+                        warmNeighbors(info);
+                        followScroll(info);
+                    }
                     // The GPU has swapped the readable base page. Start optional
                     // work only after the host can present it without the cover.
                     if(commentaryPending&&baseTicket!=null&&info.optInt("generation",-1)==baseTicket.generation){
@@ -284,8 +309,10 @@ public final class MainActivity extends Activity {
     private Button button(String label,Runnable action){Button b=new Button(this);b.setText(label);b.setTextSize(13);b.setMinWidth(dp(42));b.setMinimumWidth(dp(42));b.setOnClickListener(v->action.run());return b;}
     private EditText number(String hint,String value){EditText t=new EditText(this);t.setText(value);t.setTextColor(Color.WHITE);t.setTextSize(16);t.setSingleLine(true);t.setSelectAllOnFocus(true);t.setInputType(InputType.TYPE_CLASS_NUMBER);t.setContentDescription(hint);t.setHint(hint);t.setLayoutParams(new LinearLayout.LayoutParams(dp(48),-2));return t;}
     @Override public void onCreate(Bundle saved){super.onCreate(saved);
+        labBuild="com.bayfitt.reader.gpu.audit".equals(getPackageName())
+            &&(getApplicationInfo().flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0;
         readerAccess=WireReaderAccess.forContext(this);
-        updates=ReaderUpdates.get(this);
+        if(!labBuild)updates=ReaderUpdates.get(this);
         connectionStatus=readerAccess.status();
         OwnerFetch.setDefaultAccess(readerAccess);
         readerAccess.initialize(()->ui.post(()->{
@@ -302,6 +329,7 @@ public final class MainActivity extends Activity {
         String savedBook=prefs.getString("book","Genesis");int savedChapter=prefs.getInt("chapter",1);int savedVerse=prefs.getInt("verse",3);typeSp=prefs.getFloat("size02",prefs.getInt("size",18));theme=prefs.getInt("theme02",0);lineSpacing=prefs.getInt("lineSpacing04",1);columnSpacing=ReaderSettings.clampColumnGap(prefs.getInt("columnSpacing04",ReaderSettings.DEFAULT_COLUMN_GAP));columnMask=prefs.getInt("columns02",7);
         appearance=AppearanceSettings.load(prefs,theme,readingKelvin(prefs));
         englishHyphenation=prefs.getBoolean("englishHyphenation",true);
+        for(int i=0;i<trackScales.length;i++)trackScales[i]=prefs.getFloat("readerTextScale"+i,1f);
         currentAppearance=appearance.active();
         palette=new AppPalette(appearance.profiles[currentAppearance]);
         theme=palette.light?0:1;
@@ -309,32 +337,40 @@ public final class MainActivity extends Activity {
         flingFriction=prefs.getFloat("friction05",1f);
         textCache=new TextCache(new File(getFilesDir(),"verified-reader-texts"),prefs.getInt("cacheMiB05",TextCache.DEFAULT_MIB),CacheRecordCodec.INSTANCE);
         tripleTap=new TripleTap(dp(55));
+        passageHeader=row();
+        passageHeader.setPaddingRelative(dp(8),dp(2),dp(10),dp(8));
+        passageHeader.addView(button("Settings",this::readingSettings),new LinearLayout.LayoutParams(-2,-2));
+        passageTitle=new TextView(this);
+        passageTitle.setTextSize(17);
+        passageTitle.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);
+        passageTitle.setMaxLines(2);
+        passageTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if(android.os.Build.VERSION.SDK_INT>=28)passageTitle.setAccessibilityHeading(true);
+        LinearLayout.LayoutParams titleLayout=new LinearLayout.LayoutParams(0,-2,1);
+        titleLayout.setMarginStart(dp(12));
+        passageHeader.addView(passageTitle,titleLayout);
+        passageHeader.setVisibility(View.GONE);
+        root.addView(passageHeader,new LinearLayout.LayoutParams(-1,-2));
         page=new FrameLayout(this);
         root.addView(page,new LinearLayout.LayoutParams(-1,0,1));
-        menuPane=new LinearLayout(this);
-        menuPane.setOrientation(LinearLayout.VERTICAL);
+        menuPane=new ReaderMenu(this,prefs,this::backInMenu,this::closeMenu);
         menuPane.setBackgroundColor(palette.background);
-        readingMenu=new ScrollView(this);
-        readingMenu.setFillViewport(true);
-        readingMenu.setVerticalScrollBarEnabled(true);
-        readingMenu.setScrollbarFadingEnabled(false);
-        readingMenu.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
-        readingMenu.setScrollBarSize(dp(5));
-        menuPane.addView(readingMenu,new LinearLayout.LayoutParams(-1,0,1));
-        readingMenu.setBackgroundColor(palette.background);
-        menuContent=new LinearLayout(this);
-        menuContent.setOrientation(LinearLayout.VERTICAL);
-        readingMenu.addView(menuContent);
-        LinearLayout heading=row();
-        TextView menuTitle=new TextView(this);menuTitle.setText("Reading menu");menuTitle.setTextSize(24);
-        heading.addView(menuTitle,new LinearLayout.LayoutParams(0,-2,1));
-        menuContent.addView(heading);
+        menuPane.link(Section.HOME,"🍐","Library",this::showLibrary);
+        menuPane.link(Section.HOME,Section.READING,()->showMenuSection(Section.READING));
+        menuPane.link(Section.HOME,Section.TEXT_SETTINGS,()->showMenuSection(Section.TEXT_SETTINGS));
+        menuPane.link(Section.HOME,Section.APPEARANCE,()->showMenuSection(Section.APPEARANCE));
+        menuPane.link(Section.HOME,Section.NETWORK,()->showMenuSection(Section.NETWORK));
+        menuPane.link(Section.HOME,Section.PRINT,this::openPrint);
+        menuPane.link(Section.HOME,Section.STORAGE,()->showMenuSection(Section.STORAGE));
+        menuPane.link(Section.HOME,Section.UPDATES,()->showMenuSection(Section.UPDATES));
+        menuPane.addSizeControl(prefs,()->palette.apply(menuPane));
+        LinearLayout reading=menuPane.panel(Section.READING);
         getSharedPreferences("reader_servers02",MODE_PRIVATE).edit()
                 .putString("address","").putString("name","").putString("selected","default").apply();
         readerTitle=bookTitleRow(18);
-        menuContent.addView(readerTitle,new LinearLayout.LayoutParams(-1,-2));
+        reading.addView(readerTitle,new LinearLayout.LayoutParams(-1,-2));
         books=choices(names.toArray(new String[0]),Math.max(0,names.indexOf(savedBook)));
-        menuContent.addView(books);
+        reading.addView(books);
         LinearLayout nav=row();
         nav.addView(button("◀",()->step(-1)));
         chapter=number("Chapter",String.valueOf(savedChapter));
@@ -343,18 +379,18 @@ public final class MainActivity extends Activity {
         nav.addView(verse,new LinearLayout.LayoutParams(0,-2,1));
         nav.addView(button("Go",()->load()));
         nav.addView(button("▶",()->step(1)));
-        menuContent.addView(nav);
+        reading.addView(nav);
         reference=new EditText(this);reference.setSingleLine(true);reference.setTextSize(14);
         reference.setHint("Reference or daf, e.g. Berakhot 2a");
         reference.setContentDescription("Section reference");
-        menuContent.addView(reference);
-        menuButtons(button("Library",this::showLibrary),button("Open reference",this::openReference));
-        menuButtons(button("Commentary",this::toggleCommentary),button("A−",()->resize(-1)),button("A+",()->resize(1)));
+        reading.addView(reference);
+        menuButtons(reading,button("Open reference",this::openReference));
+        menuButtons(reading,button("Commentary",this::toggleCommentary),button("A−",()->resize(-1)),button("A+",()->resize(1)));
         commentaryPanel=new LinearLayout(this);
         commentaryPanel.setOrientation(LinearLayout.VERTICAL);
         commentaryPanel.setVisibility(View.GONE);
-        menuContent.addView(commentaryPanel);
-        status=libraryLabel(menuContent,"Open a book in Library",14);
+        reading.addView(commentaryPanel);
+        status=ReaderMenu.status(reading,"Passage","Open a book in Library");
         editionPanel=new LinearLayout(this);
         editionPanel.setOrientation(LinearLayout.VERTICAL);
         editionPanel.setVisibility(View.GONE);
@@ -364,34 +400,32 @@ public final class MainActivity extends Activity {
         settingLabel(editionPanel,"English edition");
         englishEditionChoice=choices(new String[]{"Server default"},0);
         editionPanel.addView(englishEditionChoice);
-        menuContent.addView(editionPanel);
-        menuButtons(ClipboardActionButton.copy(this,"Copy Hebrew",()->copy(0)),
+        reading.addView(editionPanel);
+        ReaderMenu.heading(reading,"Copy text");
+        menuButtons(reading,ClipboardActionButton.copy(this,"Copy Hebrew",()->copy(0)),
             ClipboardActionButton.copy(this,"Copy English",()->copy(2)));
-        menuButtons(ClipboardActionButton.copy(this,"Copy Latin",()->copy(1)),
+        menuButtons(reading,ClipboardActionButton.copy(this,"Copy Latin",()->copy(1)),
             ClipboardActionButton.copy(this,"Copy plain Latin",()->copy(3)));
-        menuButtons(button("Print / Save PDF",this::openPrint));
+        LinearLayout print=menuPane.panel(Section.PRINT);
+        menuButtons(print,button("Print settings and sample",this::openPrintSample));
         printPanel=new LinearLayout(this);
         printPanel.setOrientation(LinearLayout.VERTICAL);
-        printPanel.setVisibility(View.GONE);
-        menuContent.addView(printPanel);
-        settingsPanel=new LinearLayout(this);
-        settingsPanel.setOrientation(LinearLayout.VERTICAL);
-        menuContent.addView(settingsPanel);
+        print.addView(printPanel);
         buildSettings(prefs);
-        addUpdateSettings();
-        networkSettings=new LinearLayout(this);
-        networkSettings.setOrientation(LinearLayout.VERTICAL);
-        settingsPanel.addView(networkSettings);
-        settingLabel(networkSettings,"Access");
-        serverStatus=settingLabel(networkSettings,serverLabel());
-        enrollmentStatus=settingLabel(networkSettings,"Enrollment · Checking…");
+        buildStorageSettings(prefs);
+        if(labBuild)ReaderMenu.status(menuPane.panel(Section.UPDATES),"Update status",
+            "Install Lab updates from the private Tailscale download page.");
+        else addUpdateSettings(menuPane.panel(Section.UPDATES));
+        LinearLayout networkSettings=menuPane.panel(Section.NETWORK);
+        serverStatus=ReaderMenu.status(networkSettings,"Server",serverLabel());
+        enrollmentStatus=ReaderMenu.status(networkSettings,"Enrollment status","Checking…");
         enrollmentStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        connectionRouteStatus=settingLabel(networkSettings,"Transport · Starting private connection");
+        connectionRouteStatus=ReaderMenu.status(networkSettings,"Transport status","Starting private connection");
         connectionRouteStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         addServerControls(networkSettings);
         advancedConnection=new ConnectionDiagnosticsView(this,false,this::copyAppLog);
         networkSettings.addView(advancedConnection,new LinearLayout.LayoutParams(-1,-2));
-        addAppLog();
+        addAppLog(networkSettings);
         surface=new ReaderSurface();
         page.addView(surface,new FrameLayout.LayoutParams(-1,-1));
         readerOverlay=new ReaderOverlay();
@@ -432,16 +466,22 @@ public final class MainActivity extends Activity {
         reference.setOnEditorActionListener((v,action,event)->{openReference();return true;});applyStyle();showLibrary();
         updateEnrollmentPrompt();
     }
-    private void menuButtons(Button... buttons){
+    private void menuButtons(LinearLayout box,Button... buttons){
         LinearLayout controls=row();
-        for(Button b:buttons)controls.addView(b,new LinearLayout.LayoutParams(0,-2,1));
-        menuContent.addView(controls);
+        controls.setPadding(0,dp(3),0,dp(3));
+        for(int i=0;i<buttons.length;i++){
+            LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(0,-2,1);
+            if(i>0)layout.setMarginStart(dp(6));
+            controls.addView(buttons[i],layout);
+        }
+        box.addView(controls,new LinearLayout.LayoutParams(-1,-2));
     }
 
     private String readingOptions(AppPalette colors){
         try{
             JSONObject options=new JSONObject().put("spacing",lineSpacing).put("line_scale",lineScale)
-                .put("column_gap_dp",columnSpacing).put("palette",colors.nativeColors);
+                .put("column_gap_dp",columnSpacing).put("palette",colors.nativeColors)
+                .put("track_scales",new JSONArray().put(trackScales[0]).put(trackScales[1]).put(trackScales[2]));
             addPrintLayout(options);
             return options.toString();
         }catch(JSONException invalid){throw new IllegalStateException(invalid);}
@@ -451,7 +491,7 @@ public final class MainActivity extends Activity {
         currentAppearance=appearance.active();
         AppPalette next=new AppPalette(appearance.profiles[currentAppearance]);
         if(next.background!=palette.background||next.ink!=palette.ink||next.marker!=palette.marker
-            ||next.chapterMarker!=palette.chapterMarker){
+            ||next.chapterMarker!=palette.chapterMarker||next.menuActionInk!=palette.menuActionInk){
             palette=next;
             theme=palette.light?0:1;
             palette.setWindow(getWindow());
@@ -464,6 +504,12 @@ public final class MainActivity extends Activity {
     @Override protected void onStart(){
         super.onStart();
         foreground=true;
+        getSystemService(DisplayManager.class).registerDisplayListener(rotationListener,ui);
+        root.post(()->{
+            if(!foreground)return;
+            observeDisplayRotation();
+            observeWindowRotation();
+        });
         power.start(this);
         activeReader=new java.lang.ref.WeakReference<>(this);
         connectionStatus.observe(()->{
@@ -473,13 +519,20 @@ public final class MainActivity extends Activity {
         ui.post(connectionRefresh);
         if(commentaryLoad!=null)ui.post(revealCommentary);
         queueStatus();
-        updates.foreground(true);
+        if(updates!=null)updates.foreground(true);
         ui.removeCallbacks(appearanceTick);
         ui.post(appearanceTick);
     }
 
     @Override protected void onStop(){
         foreground=false;
+        finishLivePagePreview();
+        getSystemService(DisplayManager.class).unregisterDisplayListener(rotationListener);
+        if(stopWindowRotationObservation!=null){
+            stopWindowRotationObservation.run();
+            stopWindowRotationObservation=null;
+        }
+        surface.removeCallbacks(redrawAfterRotation);
         if(activeReader.get()==this)activeReader.clear();
         connectionStatus.observe(null);
         surface.stopFling();
@@ -489,24 +542,27 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(retryPrefetch);
         ui.removeCallbacks(revealCommentary);
         ui.removeCallbacks(appearanceTick);
-        updates.foreground(false);
+        if(updates!=null)updates.foreground(false);
         super.onStop();
     }
 
     private void applyStyle(){
-        if(surface==null)return;
+        if(surface==null||(menuShown&&!livePagePreview))return;
         finishTypeResize();
         if(stylePosted)return;
         stylePosted=true;
         surface.postOnAnimation(()->{
             stylePosted=false;
-            int st=style.getSelectedItemPosition();
-            android.content.SharedPreferences p=getPreferences(MODE_PRIVATE);
-            boolean regularEzra=p.getBoolean("regularEzraSil",false);
-            nativeReading(readingOptions(palette));
-            nativeConfigure(regularEzra?0:6,p.getInt("english02",0)==0?1:5,columnMask,theme,
-                st,p.getBoolean("transliterationCantillation",true),typePixels(),0);
+            if(!menuShown||livePagePreview)configureReading();
         });
+    }
+
+    private void configureReading(){
+        android.content.SharedPreferences prefs=getPreferences(MODE_PRIVATE);
+        nativeReading(readingOptions(palette));
+        nativeConfigure(prefs.getBoolean("regularEzraSil",false)?0:6,prefs.getInt("english02",0)==0?1:5,
+            columnMask,theme,style.getSelectedItemPosition(),
+            prefs.getBoolean("transliterationCantillation",true),typePixels(),0);
     }
 
     private void resize(int delta){
@@ -546,6 +602,46 @@ public final class MainActivity extends Activity {
 
     private void updateViewport(){nativeViewport(0,true);}
 
+    private void redrawAfterRotationIfNeeded(){
+        if(alive&&foreground&&rotationNeedsRedraw&&haveReading&&!libraryShown&&!menuShown&&surface!=null
+                &&surface.redrawForRotation())rotationNeedsRedraw=false;
+    }
+
+    private void observeDisplayRotation(){
+        if(!foreground||surface==null)return;
+        Display display=surface.getDisplay();
+        if(display==null)return;
+        int rotation=display.getRotation();
+        if(displayRotation>=0&&displayRotation!=rotation)queueRotationRedraw();
+        displayRotation=rotation;
+    }
+
+    private void queueRotationRedraw(){
+        if(!foreground||surface==null)return;
+        rotationNeedsRedraw=true;
+        surface.stopFling();
+        surface.removeCallbacks(redrawAfterRotation);
+        surface.postOnAnimation(redrawAfterRotation);
+    }
+
+    private void observeWindowRotation(){
+        if(android.os.Build.VERSION.SDK_INT>=32&&stopWindowRotationObservation==null){
+            stopWindowRotationObservation=WindowRotation.observe(root,this::queueRotationRedraw);
+        }
+    }
+
+    private static final class WindowRotation {
+        static Runnable observe(View view,Runnable onRotate){
+            android.view.AttachedSurfaceControl control=view.getRootSurfaceControl();
+            if(control==null)return null;
+            // A half turn can change the compositor transform with the same viewport size.
+            android.view.AttachedSurfaceControl.OnBufferTransformHintChangedListener listener=
+                hint->onRotate.run();
+            control.addOnBufferTransformHintChangedListener(listener);
+            return ()->control.removeOnBufferTransformHintChangedListener(listener);
+        }
+    }
+
     private void addLoadingPage(){
         commentaryBar=new LoadBar(this);
         commentaryBar.setBackgroundColor(palette.background);
@@ -565,10 +661,7 @@ public final class MainActivity extends Activity {
         if(android.os.Build.VERSION.SDK_INT>=28)loadingTitle.setAccessibilityHeading(true);
         loadingBar=new LoadBar(this);
         loadingPage.addView(loadingBar,new LinearLayout.LayoutParams(-1,-2));
-        loadingAction=button("Reading menu",()->{
-            if(openingWork!=null)cancelOpeningWork();
-            else setReadingMenu(true);
-        });
+        loadingAction=button("Back",this::cancelOpeningWork);
         loadingAction.setAllCaps(false);
         loadingPage.addView(loadingAction,new LinearLayout.LayoutParams(-2,-2));
         page.addView(loadingPage,new FrameLayout.LayoutParams(-1,-1));
@@ -579,8 +672,9 @@ public final class MainActivity extends Activity {
         openingWork=work;
         waitingForText=work==null;
         loadingTitle.setText(reference);
-        loadingTitle.setVisibility(reference==null||reference.isEmpty()?View.GONE:View.VISIBLE);
-        loadingAction.setText(work==null?"Reading menu":"Back");
+        boolean headerVisible=passageHeader.getVisibility()==View.VISIBLE;
+        loadingTitle.setVisibility(reference==null||reference.isEmpty()||headerVisible?View.GONE:View.VISIBLE);
+        loadingAction.setVisibility(work==null?View.GONE:View.VISIBLE);
         loadingBar.update(work==null?"Loading text…":"Loading book…",work==null?baseTicket:work,readerAccess);
         if(work!=null||!menuShown)loadingPage.bringToFront();
         loadingPage.setVisibility(View.VISIBLE);
@@ -604,6 +698,7 @@ public final class MainActivity extends Activity {
 
     private void updatePresentation(){
         boolean readerOnly=!libraryShown&&!menuShown;
+        passageHeader.setVisibility(readerOnly&&haveReading?View.VISIBLE:View.GONE);
         menuPane.setVisibility(menuShown?View.VISIBLE:View.GONE);
         if(!readerOnly)commentaryBar.setVisibility(View.GONE);
         else if(commentaryLoad!=null)revealCommentary.run();
@@ -625,21 +720,19 @@ public final class MainActivity extends Activity {
             decor.setSystemUiVisibility(readerOnly?decor.getSystemUiVisibility()|flags:decor.getSystemUiVisibility()&~flags);
         }
         updateViewport();
+        if(readerOnly&&rotationNeedsRedraw)surface.postOnAnimation(redrawAfterRotation);
         palette.apply(root);
     }
 
     private void setReadingMenu(boolean shown){
         if(shown)finishTypeResize();
-        if(!shown&&menuShown){
-            finishMenuEdits.run();
-            ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
-                .hideSoftInputFromWindow(menuPane.getWindowToken(),0);
-        }
+        if(!shown&&menuShown)finishMenuEdits();
         if(shown&&!menuShown){
             surface.cancelVerseTap();
             readerOverlay.clearSelection();
             surface.stopFling();
             menuPane.bringToFront();
+            menuPane.show(Section.HOME);
             updateEditionButtons();
             refreshCommentary();
             serverStatus.setText(serverLabel());
@@ -651,9 +744,50 @@ public final class MainActivity extends Activity {
         if(shown)updateConnectionDiagnostics();
         else {
             collapseAppLog();
+            applyStyle();
             if(loadingPage.getVisibility()==View.VISIBLE)updateConnectionDiagnostics();
             queueStatus();
         }
+    }
+
+    private void finishMenuEdits(){
+        finishLivePagePreview();
+        finishStorageEdits.run();
+        appearanceEditor.finish.run();
+        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+            .hideSoftInputFromWindow(menuPane.getWindowToken(),0);
+        menuPane.requestFocus();
+    }
+
+    private void showMenuSection(Section next){
+        if(!menuShown)setReadingMenu(true);
+        if(menuPane.current()==next)return;
+        finishMenuEdits();
+        if(menuPane.current()==Section.NETWORK)collapseAppLog();
+        menuPane.show(next);
+        if(next==Section.TEXT_SETTINGS)refreshTrackSizeLabels();
+        palette.apply(menuPane);
+        updateConnectionRouteStatus();
+        updateConnectionDiagnostics();
+    }
+
+    private void backInMenu(){
+        Section current=menuPane.current();
+        if(current==Section.HOME)closeMenu();
+        else showMenuSection(Section.HOME);
+    }
+
+    private void closeMenu(){
+        setReadingMenu(false);
+        if(waitingForWire&&libraryShown&&!readerAccess.setupPending())showLibrary();
+    }
+
+    private void readingSettings(){ showMenuSection(Section.HOME); }
+
+    private void openAddressSettings(){
+        showMenuSection(Section.NETWORK);
+        addressSettings.refreshEnrollment();
+        menuPane.reveal(addressSettings);
     }
 
     private boolean isTripleTap(MotionEvent event){
@@ -718,7 +852,7 @@ public final class MainActivity extends Activity {
             .put("english_hyphenation",englishHyphenation);
     }
 
-    void styleDialog(Dialog dialog){palette.dialog(dialog);}
+    void styleDialog(Dialog dialog){palette.dialog(dialog,menuShown?menuPane:null);}
 
     Spinner choices(String[] labels,int selected){
         Spinner spinner=new Spinner(this);
@@ -768,11 +902,39 @@ public final class MainActivity extends Activity {
     }
 
     private void onSlider(SeekBar slider,java.util.function.IntConsumer moved){
+        onSlider(slider,moved,false);
+    }
+
+    private void onSlider(SeekBar slider,java.util.function.IntConsumer moved,boolean previewOnPage){
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onProgressChanged(SeekBar bar,int progress,boolean user){if(user)moved.accept(progress);}
-            public void onStartTrackingTouch(SeekBar bar){}
-            public void onStopTrackingTouch(SeekBar bar){}
+            public void onStartTrackingTouch(SeekBar bar){
+                if(previewOnPage&&!livePagePreview&&menuShown&&!libraryShown&&haveReading){
+                    livePagePreview=true;
+                    menuPane.isolateSlider(bar);
+                }
+            }
+            public void onStopTrackingTouch(SeekBar bar){
+                if(previewOnPage)finishLivePagePreview();
+            }
         });
+    }
+
+    private void finishLivePagePreview(){
+        if(!livePagePreview)return;
+        livePagePreview=false;
+        configureReading();
+        menuPane.restoreAfterPreview(palette.background);
+        readingPreview.refreshVisiblePreview();
+    }
+
+    private void refreshTrackSizeLabels(){
+        for(int i=0;i<trackScales.length;i++){
+            if(trackSizeSliders[i]==null)continue;
+            float value=Math.max(8f,Math.min(64f,Math.round(typeSp*trackScales[i]*2f)/2f));
+            trackSizeSliders[i].setProgress(Math.round((value-8f)*2f));
+            trackSizeLabels[i].setText(String.format(Locale.ROOT,"%s text size · %.1f",TRACK_NAMES[i],value));
+        }
     }
 
     private void onChoice(Spinner spinner,Runnable change){
@@ -810,11 +972,6 @@ public final class MainActivity extends Activity {
         return sample;
     }
 
-    private void readingSettings(){
-        setReadingMenu(true);
-        readingMenu.post(()->readingMenu.smoothScrollTo(0,settingsPanel.getTop()));
-    }
-
     private ServerOrigin selectedServer() throws IOException {
         return readerAccess.settings().origin;
     }
@@ -826,7 +983,7 @@ public final class MainActivity extends Activity {
     }
 
     private void updateEnrollmentPrompt(){
-        if(!alive||readerAccess==null||readerAccess.setupPending())return;
+        if(labBuild||!alive||readerAccess==null||readerAccess.setupPending())return;
         String serial=readerAccess.enrolledSerial();
         if(ReaderEnrollmentUiState.isVerifiedSerial(serial)){
             if(enrollmentDialog!=null&&enrollmentDialog.isShowing())enrollmentDialog.dismiss();
@@ -868,7 +1025,7 @@ public final class MainActivity extends Activity {
         if(enrollmentDialog!=null&&enrollmentDialog.isShowing())enrollmentDialog.dismiss();
         enrollmentDialog=null;
         firstRunAccess=null;
-        updates.addressChanged();
+        if(updates!=null)updates.addressChanged();
         updateConnectionRouteStatus();
         if(addressSettings!=null)addressSettings.refreshEnrollment();
         serverStatus.setText(serverLabel());
@@ -878,14 +1035,6 @@ public final class MainActivity extends Activity {
     private String serverLabel(){
         return readerAccess==null||readerAccess.settings().hubId.isEmpty()
                 ?"Signed Tor address":"Private hub";
-    }
-
-    private void openAddressSettings(){
-        readingSettings();
-        addressSettings.refreshEnrollment();
-        addressSettings.setVisibility(View.VISIBLE);
-        palette.apply(addressSettings);
-        readingMenu.post(()->readingMenu.smoothScrollTo(0,settingsPanel.getTop()+networkSettings.getTop()+addressSettings.getTop()));
     }
 
     private void keepScreenOn(boolean enabled){
@@ -916,7 +1065,7 @@ public final class MainActivity extends Activity {
 
         void listen(Runnable change){
             limited.setOnCheckedChangeListener((view,on)->{update();change.run();});
-            onSlider(maximum,percent->{update();change.run();});
+            onSlider(maximum,percent->{update();change.run();},true);
         }
 
         void update(){
@@ -936,45 +1085,79 @@ public final class MainActivity extends Activity {
     }
 
     private void buildSettings(android.content.SharedPreferences prefs){
-        LinearLayout box=settingsPanel;
-        box.setPadding(dp(16),dp(4),dp(16),dp(8));
-        libraryLabel(box,"Settings",24);
+        LinearLayout box=menuPane.panel(Section.TEXT_SETTINGS);
         SettingsCheckRow keepOn=new SettingsCheckRow(this,"Keep screen on",
             prefs.getBoolean("keepScreenOn",true),(view,enabled)->{
             keepScreenOn(enabled);
             prefs.edit().putBoolean("keepScreenOn",enabled).apply();
         });
         keepScreenOn(keepOn.isChecked());
-        box.addView(keepOn,new LinearLayout.LayoutParams(-1,dp(56)));
         final Runnable[] apply={()->{}};
         appearanceEditor=new AppearanceSettings.Editor(this,appearance,prefs,()->apply[0].run());
-        box.addView(appearanceEditor);
-        englishCompression=new CompressionControl(box,prefs,"English",35);
-        transliterationCompression=new CompressionControl(box,prefs,"Transliteration",0);
+        menuPane.panel(Section.APPEARANCE).addView(appearanceEditor);
+        ReadingPreview preview=readingPreview=new ReadingPreview(this);
+        LinearLayout compression=new LinearLayout(this);
+        compression.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout limits=new LinearLayout(this);
+        limits.setOrientation(LinearLayout.VERTICAL);
+        int sampleHeight=dp(142);
+        compression.addView(preview,new LinearLayout.LayoutParams(-1,sampleHeight));
+        compression.addView(limits,new LinearLayout.LayoutParams(-1,-2));
+        compression.addOnLayoutChangeListener((view,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->{
+            boolean sideBySide=right-left>=dp(600);
+            int orientation=sideBySide?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL;
+            if(compression.getOrientation()==orientation)return;
+            compression.setOrientation(orientation);
+            LinearLayout.LayoutParams sample=new LinearLayout.LayoutParams(
+                sideBySide?0:-1,sampleHeight,sideBySide?46:0);
+            sample.setMarginEnd(sideBySide?dp(12):0);
+            preview.setLayoutParams(sample);
+            limits.setLayoutParams(new LinearLayout.LayoutParams(sideBySide?0:-1,-2,sideBySide?54:0));
+        });
+        box.addView(compression,new LinearLayout.LayoutParams(-1,-2));
+        englishCompression=new CompressionControl(limits,prefs,"English",35);
+        transliterationCompression=new CompressionControl(limits,prefs,"Transliteration",0);
+        for(int i=0;i<trackScales.length;i++){
+            final int track=i;
+            trackSizeLabels[track]=settingLabel(box,"");
+            SeekBar size=AppPalette.slider(this);
+            size.setMax(112);
+            size.setContentDescription(TRACK_NAMES[track]+" text size");
+            trackSizeSliders[track]=size;
+            box.addView(size);
+            onSlider(size,progress->{
+                trackScales[track]=(8f+progress/2f)/typeSp;
+                prefs.edit().putFloat("readerTextScale"+track,trackScales[track]).apply();
+                refreshTrackSizeLabels();
+                apply[0].run();
+            },true);
+        }
+        refreshTrackSizeLabels();
         SettingsCheckRow hyphenation=new SettingsCheckRow(this,"Hyphenate English",englishHyphenation,null);
         box.addView(hyphenation,new LinearLayout.LayoutParams(-1,dp(56)));
-        SeekBar leading=slider(box,"Line spacing",140,Math.max(0,Math.min(140,Math.round(lineScale*100)-125)));
-        SeekBar gap=slider(box,"Column spacing",ReaderSettings.MAX_COLUMN_GAP,columnSpacing);
         String[] families={"Sans","Serif"};
         settingLabel(box,"Hebrew font");
         // 0.7.3 persisted useEzraSilSr=false even when the user never chose a font.
         // Start everyone on SR once, then remember an explicit regular Ezra choice.
         Spinner hFont=choices(new String[]{"Ezra SIL SR","Ezra SIL"},prefs.getBoolean("regularEzraSil",false)?1:0);
+        hFont.setContentDescription("Hebrew font");
         box.addView(hFont);
         settingLabel(box,"English font");
         Spinner eFont=choices(families,prefs.getInt("english02",0));
+        eFont.setContentDescription("English font");
         box.addView(eFont);
         settingLabel(box,"Transliteration font");
         int savedStyle=prefs.getInt("style",0);
         Spinner latinFont=choices(families,savedStyle==1?1:0);
+        latinFont.setContentDescription("Transliteration font");
         style=latinFont;
         box.addView(latinFont);
         SettingsCheckRow cantillation=new SettingsCheckRow(this,"Show cantillation in transliteration",
             prefs.getBoolean("transliterationCantillation",savedStyle!=2),null);
         box.addView(cantillation,new LinearLayout.LayoutParams(-1,dp(56)));
 
-        ReadingPreview preview=new ReadingPreview(this);
-        box.addView(preview,new LinearLayout.LayoutParams(-1,-2));
+        SeekBar leading=slider(box,"Line spacing",140,Math.max(0,Math.min(140,Math.round(lineScale*100)-125)));
+        SeekBar gap=slider(box,"Column spacing",ReaderSettings.MAX_COLUMN_GAP,columnSpacing);
 
         SeekBar friction=slider(box,"Flick friction",150,Math.max(0,Math.min(150,Math.round(flingFriction*100)-50)));
         TextView frictionLabel=settingLabel(box,"");
@@ -1022,16 +1205,22 @@ public final class MainActivity extends Activity {
             });
             box.addView(toggle,new LinearLayout.LayoutParams(-1,dp(56)));
         }
+        box.addView(keepOn,new LinearLayout.LayoutParams(-1,dp(56)));
         onSlider(leading,value->change.run());
         onSlider(gap,value->change.run());
         for(Spinner choice:new Spinner[]{hFont,eFont,latinFont})onChoice(choice,change);
+        change.run();
+    }
+
+    private void buildStorageSettings(android.content.SharedPreferences prefs){
+        LinearLayout box=menuPane.panel(Section.STORAGE);
         int initialCache=prefs.getInt("cacheMiB05",TextCache.DEFAULT_MIB);
         settingLabel(box,"Downloaded texts · maximum MiB");
         EditText cacheLimit=number("Maximum storage in MiB, 0 disables caching",Integer.toString(initialCache));
         cacheLimit.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));
         box.addView(cacheLimit);
-        TextView usage=settingLabel(box,cacheUsage());
-        box.addView(button("Clear downloaded text cache",()->{
+        TextView usage=ReaderMenu.status(box,"Storage used",cacheUsage());
+        menuButtons(box,button("Clear downloaded text cache",()->{
             textCache.clear();
             usage.setText(cacheUsage());
         }));
@@ -1051,11 +1240,7 @@ public final class MainActivity extends Activity {
         };
         cacheLimit.setOnFocusChangeListener((field,focused)->{if(!focused)saveCacheLimit.run();});
         cacheLimit.setOnEditorActionListener((v,action,event)->{saveCacheLimit.run();return false;});
-        finishMenuEdits=()->{
-            if(cacheLimit.hasFocus())saveCacheLimit.run();
-            appearanceEditor.finish.run();
-        };
-        change.run();
+        finishStorageEdits=()->{if(cacheLimit.hasFocus())saveCacheLimit.run();};
     }
 
     private String cacheUsage(){
@@ -1063,13 +1248,29 @@ public final class MainActivity extends Activity {
     }
 
     private void openPrint(){
-        if(!haveReading)return;
+        showMenuSection(Section.PRINT);
         finishTypeResize();
-        if(printPanel.getVisibility()==View.VISIBLE){
-            printPanel.setVisibility(View.GONE);
-            return;
-        }
+        if(!haveReading)return;
+        printPanel.removeAllViews();
         printPanel.setVisibility(View.VISIBLE);
+        menuButtons(printPanel,button("Print / Save PDF",this::openPassagePrint));
+        palette.apply(printPanel);
+    }
+
+    private void openPrintSample(){
+        basicPrintController().showSampleOnly(ServerOrigin.DEFAULT);
+    }
+
+    private PrintController basicPrintController(){
+        if(printController==null){
+            printController=new PrintController(this,catalog,library,null);
+            printControllers.add(printController);
+        }
+        return printController;
+    }
+
+    private void openPassagePrint(){
+        if(!haveReading)return;
         try{
             ServerOrigin origin=selectedServer();
             if(currentMetadata!=null&&!legacyReading){
@@ -1079,13 +1280,9 @@ public final class MainActivity extends Activity {
                 for(int i=0;i<entries.length();i++)sections.add(new JSONObject().put("book",title).put("chapter",i+1));
                 PrintController controller=new PrintController(this,sections,library,currentMetadata,hebrewEdition,englishEdition);
                 printControllers.add(controller);
-                controller.showInline(printPanel,title,""+(currentSection+1),""+currentParagraph,typeSp,columnMask,origin);
+                controller.showInline(null,title,""+(currentSection+1),""+currentParagraph,typeSp,columnMask,origin);
             }else{
-                if(printController==null){
-                    printController=new PrintController(this,catalog,library,null);
-                    printControllers.add(printController);
-                }
-                printController.showInline(printPanel,activeBook,chapter.getText().toString(),verse.getText().toString(),typeSp,columnMask,origin);
+                basicPrintController().showInline(null,activeBook,chapter.getText().toString(),verse.getText().toString(),typeSp,columnMask,origin);
             }
         }catch(Exception error){showFailure("Print / Save PDF",error.getMessage());}
     }
@@ -1211,11 +1408,21 @@ public final class MainActivity extends Activity {
         palette.apply(titles);
     }
 
-    private LinearLayout libraryBase(String title,String hebrew) {if(libraryPage!=null)page.removeView(libraryPage);libraryPage=new LinearLayout(this);libraryPage.setOrientation(LinearLayout.VERTICAL);libraryPage.setBackgroundColor(Color.rgb(9,12,16));page.addView(libraryPage,new FrameLayout.LayoutParams(-1,-1));
-        LinearLayout titles=bookTitleRow(24);
-        bindBookTitle(titles,hebrew,title);
-        libraryPage.addView(titles,new LinearLayout.LayoutParams(-1,-2));
-        return libraryPage;}
+    private LinearLayout libraryBase(String title,String hebrew){
+        if(libraryPage!=null)page.removeView(libraryPage);
+        libraryPage=new LinearLayout(this);
+        libraryPage.setOrientation(LinearLayout.VERTICAL);
+        libraryPage.setBackgroundColor(Color.rgb(9,12,16));
+        page.addView(libraryPage,new FrameLayout.LayoutParams(-1,-1));
+        if(title!=null){
+            LinearLayout titles=bookTitleRow(24);
+            bindBookTitle(titles,hebrew,title);
+            LinearLayout.LayoutParams heading=new LinearLayout.LayoutParams(-1,-2);
+            heading.bottomMargin=dp(8);
+            libraryPage.addView(titles,heading);
+        }
+        return libraryPage;
+    }
     private void cancelCatalogLoad(){
         libraryRequests.cancel();
         if(additionsLoad!=null){
@@ -1294,6 +1501,7 @@ public final class MainActivity extends Activity {
         libraryData=null;
         libraryRootPage=null;
         libraryRootDirty=false;
+        refreshLibraryRows=null;
         additionsOrigin="";
         catalogOrigin="";
         closeRenderedReader();
@@ -1311,7 +1519,12 @@ public final class MainActivity extends Activity {
         libraryShown=true;
         menuShown=false;
         libraryTrail.clear();
-        LinearLayout box=libraryBase("Private Reader · Library","ספרייה");
+        libraryRootPage=null;
+        refreshLibraryRows=null;
+        LinearLayout box=libraryBase(null,"");
+        LinearLayout actions=row();
+        actions.addView(button("Settings",this::readingSettings));
+        toolbar(box,actions);
         if(readerAccess.setupPending()){
             waitingForWire=true;
             libraryLabel(box,"Starting the private connection. First launch can take up to two minutes.",16);
@@ -1335,12 +1548,9 @@ public final class MainActivity extends Activity {
             box.addView(button("Retry connection",()->readerAccess.retrySavedAccess(()->ui.post(()->{
                 if(alive){updateConnectionRouteStatus();serverStatus.setText(serverLabel());showLibrary();}
             }))));
-            box.addView(button("Settings",this::readingSettings));
             updatePresentation();
             return;
         }
-        LinearLayout actions=row();
-        actions.addView(button("Settings",this::readingSettings));
         if(haveReading)actions.addView(button("Continue reading",this::showReader));
         else {
             android.content.SharedPreferences last=getPreferences(MODE_PRIVATE);
@@ -1353,8 +1563,6 @@ public final class MainActivity extends Activity {
                 });
             }));
         }
-        toolbar(box,actions);
-        libraryLabel(box,"Triple tap to open the reading menu.",14);
         libraryRootPage=box;
         libraryRootDirty=false;
         updatePresentation();
@@ -1364,7 +1572,7 @@ public final class MainActivity extends Activity {
             catalogOrigin=origin.cacheKey();
             library.useCatalog(null);
             libraryData=library.localCatalog();
-            libraryContents(libraryData.getJSONArray("toc"),"All books");
+            libraryContents(libraryData.getJSONArray("toc"));
             discoverServerAdditions(origin);
         }catch(Exception error){showFailure("Open library",error.getMessage());}
     }
@@ -1454,7 +1662,7 @@ public final class MainActivity extends Activity {
             library.useCatalog(data);
             libraryData=data;
             catalogOrigin=ticket.origin.cacheKey();
-            if(libraryShown&&libraryPage==box)libraryContents(data.getJSONArray("toc"),"All books");
+            if(libraryShown&&libraryPage==box)libraryContents(data.getJSONArray("toc"));
         }catch(JSONException error){libraryLabel(box,error.getMessage(),16);}
     }
 
@@ -1495,40 +1703,66 @@ public final class MainActivity extends Activity {
 
     private void refreshLibraryRootIfNeeded(){
         if(!libraryRootDirty||libraryData==null||libraryRootPage==null||!libraryShown
-                ||libraryPage!=libraryRootPage||!libraryTrail.isEmpty())return;
-        String search="";
-        if(libraryRootPage.getChildCount()>4&&libraryRootPage.getChildAt(4) instanceof EditText)
-            search=((EditText)libraryRootPage.getChildAt(4)).getText().toString();
-        while(libraryRootPage.getChildCount()>3)libraryRootPage.removeViewAt(3);
+                ||libraryPage!=libraryRootPage||!libraryTrail.isEmpty()||refreshLibraryRows==null)return;
         libraryRootDirty=false;
-        try{
-            libraryContents(libraryData.getJSONArray("toc"),"All books");
-            if(!search.isEmpty()&&libraryRootPage.getChildCount()>4
-                    &&libraryRootPage.getChildAt(4) instanceof EditText)
-                ((EditText)libraryRootPage.getChildAt(4)).setText(search);
-        }catch(JSONException error){
-            showFailure("Update library",error.getMessage());
-        }
+        refreshLibraryRows.run();
     }
 
-    private void libraryContents(JSONArray nodes,String path){
+    private void libraryContents(JSONArray nodes){
         // All UI mutations are on the Activity thread; response publication
         // keeps the immutable origin ticket until this runnable is enqueued.
-        if(Looper.myLooper()!=Looper.getMainLooper()){ui.post(()->libraryContents(nodes,path));return;}
+        if(Looper.myLooper()!=Looper.getMainLooper()){ui.post(()->libraryContents(nodes));return;}
         if(!alive||!libraryShown)return;
         LinearLayout box=libraryPage;
-        long total=library.sizes.libraryBytes(libraryData);
-        String summary=path;
-        if(libraryTrail.isEmpty()){
-            summary+=" · "+String.format(Locale.ROOT,"%,d works",library.works.size());
-            if(total>=0)summary+=" · "+ProgressUnits.bytes(total);
-        }
-        libraryLabel(box,summary,16);
-        EditText query=new EditText(this);query.setSingleLine(true);query.setHint("Search English / Hebrew titles");query.setTextColor(Color.WHITE);query.setContentDescription("Search every catalog work by title");box.addView(query);
-        ListView list=new ListView(this);box.addView(list,new LinearLayout.LayoutParams(-1,0,1));ArrayList<JSONObject> shown=new ArrayList<>();final int[] limit={200};
-        Runnable render=()->{shown.clear();ArrayList<String> labels=new ArrayList<>();String term=query.getText().toString().trim().toLowerCase(Locale.ROOT);
-            if(term.isEmpty()){for(int n=0;n<nodes.length();n++){JSONObject item=nodes.optJSONObject(n);if(item==null)continue;shown.add(item);labels.add(item.has("contents")?"▸ "+item.optString("category")+" · "+item.optString("heCategory"):item.optString("title")+"\n"+item.optString("heTitle"));}}
-            else{ArrayList<JSONObject> matches=new ArrayList<>();for(JSONObject w:library.works.values())if((w.optString("title")+" "+w.optString("heTitle")+" "+w.optString("aliases")+" "+w.optString("heAliases")).toLowerCase(Locale.ROOT).contains(term))matches.add(w);for(int n=0;n<Math.min(limit[0],matches.size());n++){JSONObject w=matches.get(n);shown.add(w);labels.add(w.optString("title")+"\n"+w.optString("heTitle"));}if(matches.size()>limit[0]){shown.add(null);labels.add("Show more results ("+matches.size()+" matches)");}}
+        boolean rootListing=box==libraryRootPage;
+        EditText query=new EditText(this);
+        query.setSingleLine(true);
+        query.setHint("Search English / Hebrew titles");
+        query.setTextColor(Color.WHITE);
+        query.setContentDescription("Search every catalog work by title");
+        query.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            |android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        box.addView(query);
+        ListView list=new ListView(this);
+        box.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        ArrayList<JSONObject> shown=new ArrayList<>();
+        final int[] limit={200};
+        Runnable render=()->{
+            shown.clear();
+            ArrayList<String> labels=new ArrayList<>();
+            String term=query.getText().toString().trim().toLowerCase(Locale.ROOT);
+            if(term.isEmpty()){
+                JSONArray contents=rootListing&&libraryData!=null?libraryData.optJSONArray("toc"):nodes;
+                if(contents==null)contents=nodes;
+                for(int n=0;n<contents.length();n++){
+                    JSONObject item=contents.optJSONObject(n);
+                    if(item==null)continue;
+                    shown.add(item);
+                    labels.add(item.has("contents")?"▸ "+item.optString("category")+" · "+item.optString("heCategory")
+                        :item.optString("title")+"\n"+item.optString("heTitle"));
+                }
+            }else{
+                ArrayList<JSONObject> matches=new ArrayList<>();
+                int exact=0;
+                for(JSONObject work:library.works.values()){
+                    String title=work.optString("title"),hebrew=work.optString("heTitle");
+                    if(title.equalsIgnoreCase(term)||hebrew.equalsIgnoreCase(term)){
+                        matches.add(exact++,work);
+                    }else if((title+" "+hebrew+" "+work.optString("aliases")+" "+work.optString("heAliases"))
+                            .toLowerCase(Locale.ROOT).contains(term)){
+                        matches.add(work);
+                    }
+                }
+                for(int n=0;n<Math.min(limit[0],matches.size());n++){
+                    JSONObject work=matches.get(n);
+                    shown.add(work);
+                    labels.add(work.optString("title")+"\n"+work.optString("heTitle"));
+                }
+                if(matches.size()>limit[0]){
+                    shown.add(null);
+                    labels.add("Show more results ("+matches.size()+" matches)");
+                }
+            }
             list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels) {
                 @Override public View getView(int position,View recycled,android.view.ViewGroup parent) {
                     JSONObject work=shown.get(position);
@@ -1539,16 +1773,23 @@ public final class MainActivity extends Activity {
                     }
                     LinearLayout titles=recycled instanceof LinearLayout?(LinearLayout)recycled:bookTitleRow(16);
                     if(work.has("contents"))bindBookTitle(titles,work.optString("heCategory"),"▸ "+work.optString("category"));
-                    else {
-                        long size=library.sizes.workBytes(work);
-                        bindBookTitle(titles,work.optString("heTitle"),work.optString("title")
-                            +(size>0?" · "+ProgressUnits.bytes(size):""));
-                    }
+                    else bindBookTitle(titles,work.optString("heTitle"),work.optString("title"));
                     return titles;
                 }
-            });};
+            });
+        };
         query.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){limit[0]=200;render.run();}public void afterTextChanged(android.text.Editable e){}});
-        list.setOnItemClickListener((p,v,n,id)->{JSONObject item=shown.get(n);if(item==null){limit[0]+=200;render.run();return;}if(item.has("contents")){libraryTrail.push(libraryPage);libraryBase(item.optString("category"),item.optString("heCategory"));libraryContents(item.optJSONArray("contents"),path+" / "+item.optString("category"));}else showWork(item.optString("title"));});render.run();
+        list.setOnItemClickListener((p,v,n,id)->{
+            JSONObject item=shown.get(n);
+            if(item==null){limit[0]+=200;render.run();return;}
+            if(item.has("contents")){
+                libraryTrail.push(libraryPage);
+                libraryBase(item.optString("category"),item.optString("heCategory"));
+                libraryContents(item.optJSONArray("contents"));
+            }else showWork(item.optString("title"));
+        });
+        if(rootListing)refreshLibraryRows=render;
+        render.run();
     }
     private void showWork(String title){
         withMetadata(title,title,metadata->showWork(title,metadata));
@@ -1564,7 +1805,7 @@ public final class MainActivity extends Activity {
             if(libraryPage!=null)libraryTrail.push(libraryPage);
             libraryShown=true;
             menuShown=false;
-            LinearLayout box=libraryBase(title,hebrewTitle(title));
+            LinearLayout box=libraryBase(null,"");
             updatePresentation();
             if(sections.length()==0){
                 libraryLabel(box,"This work has no readable sections in the verified server catalog.",16);
@@ -1693,6 +1934,8 @@ public final class MainActivity extends Activity {
         currentSectionSize=bytes>0?" · "+ProgressUnits.bytes(bytes):"";
         currentSection=index;
         currentParagraph=paragraph;
+        String sectionTitle=section.optString("ref",activeBook);
+        if(!sectionTitle.contentEquals(passageTitle.getText()))passageTitle.setText(sectionTitle);
         if(!chapter.hasFocus()||!menuShown)chapter.setText(section.optString("address"));
         if(!reference.hasFocus()||!menuShown)reference.setText(section.optString("ref"));
         if(!verse.hasFocus()||!menuShown)verse.setText(Integer.toString(paragraph));
@@ -1803,28 +2046,55 @@ public final class MainActivity extends Activity {
         int first=previous?bounds.getInt("first")-1:bounds.getInt("last")+1;
         if(first<1||(!legacyReading&&first>sections.length()))return;
         if(legacyReading&&chosen(activeBook,first)==null)return;
-        fetchAdjacent(base,metadata,activeBook,hebrewEdition,englishEdition,legacyReading,first,previous,count);
+        int[] chapters=new int[count];
+        for(int j=0;j<count;j++)chapters[j]=first+(previous?-j:j);
+        fetchAdjacent(base,metadata,activeBook,hebrewEdition,englishEdition,legacyReading,
+            chapters,previous?first+1:first-1,false);
+    }
+
+    private void warmNeighbors(JSONObject info)throws Exception{
+        RequestScope.Ticket base=baseTicket;
+        if(libraryShown||menuShown||currentMetadata==null||!requests.isCurrent(base)
+                ||fetchingAdjacent||neighborGeneration==base.generation)return;
+        JSONObject window=info.optJSONObject("window");
+        if(window==null||info.optInt("generation",-1)!=base.generation)return;
+        int current=window.optInt("current");
+        int count=legacyReading?Integer.MAX_VALUE:currentMetadata.getJSONArray("sections").length();
+        int[] chapters=AdjacentPolicy.neighbors(current,count);
+        neighborGeneration=base.generation;
+        if(chapters.length>0)fetchAdjacent(base,currentMetadata,activeBook,hebrewEdition,englishEdition,
+            legacyReading,chapters,current,true);
     }
 
     private void fetchAdjacent(RequestScope.Ticket base,JSONObject metadata,String title,
-                               String he,String en,boolean legacy,int first,boolean previous,int count){
+                               String he,String en,boolean legacy,int[] chapters,int current,boolean bothSides){
         fetchingAdjacent=true;
         RequestScope.Ticket ticket=adjacentRequests.beginPrefetch(base.origin);
         adjacentWorker.execute(()->{
             boolean failed=false;
             try{
                 int slots=metadata.getJSONArray("sections").length();
-                for(int j=0;j<count;j++){
+                for(int n:chapters){
                     if(!requests.isCurrent(base)||ticket.canceled())break;
-                    int n=first+(previous?-j:j);
-                    if(n<1||(!legacy&&n>slots))break;
+                    if(n<1||(!legacy&&n>slots)){
+                        if(bothSides)continue;
+                        break;
+                    }
                     JSONObject compiled=legacy?chosen(title,n):null;
-                    if(legacy&&compiled==null)break;
-                    byte[] body=legacy?library.legacy(ticket.origin,compiled,ticket):
-                        library.fetchEditionPair(ticket.origin,metadata,n-1,he,en,ticket);
-                    if(!alive||ticket.canceled()||!requests.isCurrent(base))break;
-                    String queued=nativeExtend(body,legacy?title:"",n,previous,base.generation);
-                    if(!new JSONObject(queued).optBoolean("queued"))break;
+                    if(legacy&&compiled==null){
+                        if(bothSides)continue;
+                        break;
+                    }
+                    try{
+                        byte[] body=legacy?library.legacy(ticket.origin,compiled,ticket):
+                            library.fetchEditionPair(ticket.origin,metadata,n-1,he,en,ticket);
+                        if(!alive||ticket.canceled()||!requests.isCurrent(base))break;
+                        String queued=nativeExtend(body,legacy?title:"",n,n<current,base.generation);
+                        if(!new JSONObject(queued).optBoolean("queued")&&!bothSides)break;
+                    }catch(Exception error){
+                        failed=true;
+                        if(!bothSides)break;
+                    }
                 }
             }catch(Exception error){failed=true;}
             finally{
@@ -1874,7 +2144,7 @@ public final class MainActivity extends Activity {
         if(enrollmentDialog!=null&&enrollmentDialog.isShowing())return;
         if(openingWork!=null){cancelOpeningWork();return;}
         if(readerOverlay.clearSelection())return;
-        if(menuShown){setReadingMenu(false);return;}
+        if(menuShown){backInMenu();return;}
         if(openFootnote!=null){nativeDismissFootnote();showFootnote(null);return;}
         if(libraryShown){popLibrary();return;}
         closeRenderedReader();
@@ -1884,11 +2154,11 @@ public final class MainActivity extends Activity {
     private void addServerControls(LinearLayout box){
         addressSettings=new ReaderAddressSettings(this,readerAccess,serverChecks,false,()->{
             if(!alive)return;
-            updates.addressChanged();
+            if(updates!=null)updates.addressChanged();
             addressSettings.refreshEnrollment();
             serverStatus.setText(serverLabel());
             serverChanged();
-            setReadingMenu(true);
+            showMenuSection(Section.NETWORK);
         });
         addressSettings.setVisibility(View.VISIBLE);
         box.addView(addressSettings);
@@ -2069,22 +2339,21 @@ public final class MainActivity extends Activity {
     }
     private Button logToggle;
 
-    private void addAppLog(){
+    private void addAppLog(LinearLayout box){
         logToggle=button("Full debug log ▸",()->{
             if(detailsText.getVisibility()==View.VISIBLE){collapseAppLog();return;}
             detailsText.setText(appLog());
             detailsText.setVisibility(View.VISIBLE);
             logToggle.setText("Full debug log ▾");
             logToggle.setContentDescription("Full debug log, expanded");
-            readingMenu.post(()->readingMenu.smoothScrollTo(0,
-                    Math.max(0,logToggle.getTop()+settingsPanel.getTop()-dp(8))));
+            menuPane.reveal(logToggle);
         });
         logToggle.setAllCaps(false);
         logToggle.setContentDescription("Full debug log, collapsed");
-        settingsPanel.addView(logToggle,new LinearLayout.LayoutParams(-1,-2));
+        box.addView(logToggle,new LinearLayout.LayoutParams(-1,-2));
         Button copy=ClipboardActionButton.copy(this,"Copy app log",this::copyAppLog);
-        settingsPanel.addView(copy,new LinearLayout.LayoutParams(-1,-2));
-        detailsText=settingLabel(settingsPanel,"");
+        box.addView(copy,new LinearLayout.LayoutParams(-1,-2));
+        detailsText=settingLabel(box,"");
         detailsText.setTextSize(12);
         detailsText.setTypeface(android.graphics.Typeface.MONOSPACE);
         detailsText.setTextIsSelectable(true);
@@ -2099,22 +2368,19 @@ public final class MainActivity extends Activity {
         logToggle.setContentDescription("Full debug log, collapsed");
     }
 
-    private void addUpdateSettings(){
-        settingLabel(settingsPanel,"App updates");
-        TextView updateStatus=settingLabel(settingsPanel,"");
+    private void addUpdateSettings(LinearLayout box){
+        TextView updateStatus=ReaderMenu.status(box,"Update status","");
         updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         ProgressBar updateBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         updateBar.setMax(100);
         updateBar.setVisibility(View.GONE);
-        settingsPanel.addView(updateBar,new LinearLayout.LayoutParams(-1,dp(12)));
+        box.addView(updateBar,new LinearLayout.LayoutParams(-1,dp(12)));
         SettingsCheckRow automatic=new SettingsCheckRow(this,"Automatic updates",updates.automatic(),
             (view,enabled)->updates.automatic(enabled));
-        settingsPanel.addView(automatic,new LinearLayout.LayoutParams(-1,dp(56)));
+        box.addView(automatic,new LinearLayout.LayoutParams(-1,dp(56)));
         Button action=button("Download update",()->updates.action(this));
-        LinearLayout controls=row();
-        controls.addView(button("Check for updates",updates::checkNow));
-        controls.addView(action);
-        settingsPanel.addView(controls);
+        menuButtons(box,button("Check for updates",updates::checkNow));
+        box.addView(action,new LinearLayout.LayoutParams(-1,-2));
         refreshUpdates=()->{
             updateStatus.setText(updates.status());
             updateBar.setVisibility(updates.progressVisible()?View.VISIBLE:View.GONE);
@@ -2175,9 +2441,9 @@ public final class MainActivity extends Activity {
     private void updateConnectionRouteStatus(){
         if(connectionRouteStatus==null)return;
         String access=readerAccess.enrollmentStatus();
-        String enrollment="Enrollment · "+Character.toUpperCase(access.charAt(0))+access.substring(1);
+        String enrollment=access.isEmpty()?"Checking…":Character.toUpperCase(access.charAt(0))+access.substring(1);
         if(!enrollment.contentEquals(enrollmentStatus.getText()))enrollmentStatus.setText(enrollment);
-        String label="Transport · "+readerAccess.statusText();
+        String label=readerAccess.statusText();
         if(!label.contentEquals(connectionRouteStatus.getText()))connectionRouteStatus.setText(label);
     }
 
@@ -2242,11 +2508,13 @@ public final class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration configuration){
         super.onConfigurationChanged(configuration);
         if(root==null||page==null)return;
+        finishLivePagePreview();
         root.requestApplyInsets();
         root.requestLayout();
         page.requestLayout();
         root.post(()->{
             if(!alive)return;
+            observeDisplayRotation();
             updateViewport();
             if(openFootnote!=null){
                 JSONArray note=openFootnote;
@@ -2254,7 +2522,7 @@ public final class MainActivity extends Activity {
                 showFootnote(note);
             }
             if(libraryPage!=null)libraryPage.requestLayout();
-            if(readingMenu!=null)readingMenu.requestLayout();
+            if(menuPane!=null)menuPane.requestLayout();
         });
     }
 
@@ -2494,7 +2762,7 @@ public final class MainActivity extends Activity {
             getHolder().addCallback(this);
             setFocusable(true);
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-            setContentDescription("Private Reader. Pinch to resize text within the columns. Flick to scroll. Triple tap to open the reading menu.");
+            setContentDescription("Private Reader. Pinch to resize text within the columns. Flick to scroll.");
         }
 
         void stopFling(){finishTypeResize();fling.stop();readingSpeed=0;}
@@ -2527,12 +2795,21 @@ public final class MainActivity extends Activity {
         public void surfaceCreated(SurfaceHolder holder){}
         public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){
             finishTypeResize();
-            if(attached)nativeResize(width,height);
+            if(attached)nativeResize(width,height,false);
             else{
                 attached=true;
                 nativeAttach(holder.getSurface(),width,height,getResources().getDisplayMetrics().density,typePixels());
             }
             updateViewport();
+            if(foreground)observeWindowRotation();
+            if(rotationNeedsRedraw)postOnAnimation(redrawAfterRotation);
+        }
+        boolean redrawForRotation(){
+            if(!attached)return false;
+            Rect frame=getHolder().getSurfaceFrame();
+            if(frame.isEmpty())return false;
+            nativeResize(frame.width(),frame.height(),true);
+            return true;
         }
         public void surfaceDestroyed(SurfaceHolder holder){
             finishTypeResize();

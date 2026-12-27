@@ -1,4 +1,5 @@
 use super::*;
+use control_proto::routes::RouteConfig;
 use std::fs;
 
 #[test]
@@ -124,6 +125,277 @@ fn profile_rotation_rejects_wrong_site_downgrade_and_identity_change() -> Result
     assert_eq!(node, restored.node_public());
     assert_eq!(descriptor, restored.discovery_descriptor());
     assert!(restored.rotate(&signed).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_signed_routes_preserve_the_cached_wireguard_lease() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let pin = public(&root);
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let first = profile(hub);
+    let mut reader = Reader::open(&dir.0, pin, hub)?;
+    reader.rotate(&first.sign(&root).unwrap())?;
+    reader
+        .connect(
+            None,
+            async |_, _, request| Ok(respond(&request, &[4; 32])),
+            async |_, _| Ok(()),
+            |_| {},
+        )
+        .await?;
+    let cached = reader.cached(first).unwrap();
+    let routes = RouteConfig {
+        hub,
+        bootstrap_epoch: first.epoch,
+        expires: first.expires,
+        nostr: None,
+        derp: Some(control_proto::routes::DerpRoute {
+            url: "https://relay.example/derp".to_owned(),
+            peer: x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES),
+        }),
+    };
+    assert!(reader.route_config().is_none());
+    reader.install_route_config(&routes.sign(&root).unwrap())?;
+    assert!(reader
+        .install_route_config(&routes.sign(&random()?).unwrap())
+        .is_err());
+    drop(reader);
+    let mut restored = Reader::open(&dir.0, pin, hub)?;
+    assert_eq!(
+        restored.route_config(),
+        Some(RelayConfig::from(routes.clone()))
+    );
+    let restored_lease = restored.cached(first).unwrap();
+    assert!(cached.lease == restored_lease.lease);
+    assert!(*cached.psk == *restored_lease.psk);
+
+    restored.rotate(&Bootstrap { epoch: 2, ..first }.sign(&root).unwrap())?;
+    assert!(restored.route_config().is_none());
+    Ok(())
+}
+
+#[test]
+fn relay_config_v39_accepts_multiple_derp_relays_and_legacy_v38_remains_readable() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let bootstrap = profile(hub);
+    let mut reader = Reader::open(&dir.0, public(&root), hub)?;
+    reader.rotate(&bootstrap.sign(&root).unwrap())?;
+
+    let routes = RelayConfig {
+        hub,
+        bootstrap_epoch: bootstrap.epoch,
+        expires: bootstrap.expires,
+        nostr: None,
+        derp: vec![
+            control_proto::routes::DerpRoute {
+                url: "https://relay-a.example/derp".to_owned(),
+                peer: x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES),
+            },
+            control_proto::routes::DerpRoute {
+                url: "https://relay-b.example/derp".to_owned(),
+                peer: x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES),
+            },
+        ],
+    };
+    let signed = routes.sign(&root).unwrap();
+    assert_eq!(signed.get(4), Some(&RelayConfig::PURPOSE));
+    reader.install_route_config(&signed)?;
+    assert_eq!(reader.route_config(), Some(routes.clone()));
+
+    let legacy = RouteConfig {
+        hub,
+        bootstrap_epoch: bootstrap.epoch,
+        expires: bootstrap.expires,
+        nostr: None,
+        derp: Some(control_proto::routes::DerpRoute {
+            url: "https://legacy.example/derp".to_owned(),
+            peer: x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES),
+        }),
+    };
+    let legacy_signed = legacy.sign(&root).unwrap();
+    assert_eq!(legacy_signed.get(4), Some(&RouteConfig::PURPOSE));
+    reader.install_route_config(&legacy_signed)?;
+    assert_eq!(reader.route_config(), Some(RelayConfig::from(legacy)));
+
+    let mut invalid = signed;
+    *invalid.last_mut().unwrap() ^= 1;
+    assert!(reader.install_route_config(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn route_install_rejects_http_frame_and_accepts_the_extracted_signed_body() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let bootstrap = profile(hub);
+    let mut reader = Reader::open(&dir.0, public(&root), hub)?;
+    reader.rotate(&bootstrap.sign(&root).unwrap())?;
+    let routes = RouteConfig {
+        hub,
+        bootstrap_epoch: bootstrap.epoch,
+        expires: bootstrap.expires,
+        nostr: None,
+        derp: Some(control_proto::routes::DerpRoute {
+            url: "https://relay.example/derp".to_owned(),
+            peer: x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES),
+        }),
+    };
+    let signed = routes.sign(&root).unwrap();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.len()
+    );
+    let mut http_frame = header.into_bytes();
+    http_frame.extend_from_slice(&signed);
+
+    assert!(reader.install_route_config(&http_frame).is_err());
+    let body_start = http_frame
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("HTTP header terminator")
+        + 4;
+    let extracted_body = &http_frame[body_start..];
+    assert_eq!(extracted_body, signed);
+    reader.install_route_config(extracted_body)?;
+    assert_eq!(reader.route_config(), Some(RelayConfig::from(routes)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_routes_precede_relay_and_tor_without_reenrollment() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let cfg = profile(hub);
+    let mut reader = Reader::open(&dir.0, public(&root), hub)?;
+    reader.rotate(&cfg.sign(&root).unwrap())?;
+    reader
+        .connect(
+            None,
+            async |_, _, request| Ok(respond(&request, &[4; 32])),
+            async |_, _| Ok(()),
+            |_| {},
+        )
+        .await?;
+    let cached = reader.cached(cfg).unwrap();
+    for (udp, derp, expected, order) in [
+        (true, true, Route::Cached, &["udp"][..]),
+        (false, true, Route::Derp, &["udp", "derp"][..]),
+        (
+            false,
+            false,
+            Route::TorFallback,
+            &["udp", "derp", "tor"][..],
+        ),
+    ] {
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let (actual, ()) = reader
+            .connect_pinned_with_recovery(
+                Pinned {
+                    invite: None,
+                    discovery: reader.id.discovery,
+                    hints: &[],
+                    coordinate: false,
+                    force_tor: false,
+                },
+                async |_, _, _, _, _| panic!("cached reader attempted to reenroll"),
+                async |_, _, _, _| panic!("coordination disabled"),
+                async |lease, _, _, _, _| {
+                    attempts.borrow_mut().push("udp");
+                    assert!(*lease.psk == *cached.psk);
+                    ensure!(udp, "simulated direct outage");
+                    Ok(())
+                },
+                (
+                    async |_, lease, _, budget, _| {
+                        attempts.borrow_mut().push("derp");
+                        assert!(budget <= RECOVERY_PATH_BUDGET);
+                        assert!(*lease.psk == *cached.psk);
+                        Ok(derp.then_some((Route::Derp, ())))
+                    },
+                    async |_, _, lease, _| {
+                        attempts.borrow_mut().push("tor");
+                        assert!(*lease.psk == *cached.psk);
+                        Ok(())
+                    },
+                ),
+                |_| {},
+            )
+            .await?;
+        assert_eq!(actual, expected);
+        assert_eq!(*attempts.borrow(), order);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_lease_tries_nostr_before_derp_and_tor_fallback() -> Result<()> {
+    let dir = TestDir::new()?;
+    let root = random()?;
+    let hub = x25519_dalek::x25519(random()?, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let cfg = profile(hub);
+    let mut reader = Reader::open(&dir.0, public(&root), hub)?;
+    reader.rotate(&cfg.sign(&root).unwrap())?;
+    reader
+        .connect(
+            None,
+            async |_, _, request| Ok(respond(&request, &[4; 32])),
+            async |_, _| Ok(()),
+            |_| {},
+        )
+        .await?;
+    let cached = reader.cached(cfg).unwrap();
+
+    let attempts = std::cell::RefCell::new(Vec::new());
+    let (route, ()) = reader
+        .connect_pinned_with_recovery(
+            Pinned {
+                invite: None,
+                discovery: reader.id.discovery,
+                hints: &[],
+                coordinate: false,
+                force_tor: false,
+            },
+            async |_, _, _, _, _| panic!("cached reader attempted to reenroll"),
+            async |_, _, _, _| panic!("coordination disabled"),
+            async |lease, _, _, _, _| {
+                attempts.borrow_mut().push("cached-udp");
+                assert!(*lease.psk == *cached.psk);
+                anyhow::bail!("simulated direct route outage")
+            },
+            (
+                async |_, lease, _, _, _| {
+                    let recovered = try_ordered_recovery(true, true, async |path| {
+                        match path {
+                            RecoveryPath::Nostr => attempts.borrow_mut().push("nostr"),
+                            RecoveryPath::Derp => attempts.borrow_mut().push("derp"),
+                        }
+                        assert!(*lease.psk == *cached.psk);
+                        Ok(None::<(Route, ())>)
+                    })
+                    .await?;
+                    Ok(recovered)
+                },
+                async |_, _, lease, _| {
+                    attempts.borrow_mut().push("tor-relay");
+                    assert!(*lease.psk == *cached.psk);
+                    Ok(())
+                },
+            ),
+            |_| {},
+        )
+        .await?;
+
+    assert_eq!(route, Route::TorFallback);
+    assert_eq!(
+        *attempts.borrow(),
+        ["cached-udp", "nostr", "derp", "tor-relay"]
+    );
     Ok(())
 }
 
@@ -442,13 +714,16 @@ async fn cached_route_loss_uses_tor_without_reregistering() -> Result<()> {
                 anyhow::bail!("simulated rendezvous outage")
             },
             async |_, _, _, _, _| -> Result<()> { anyhow::bail!("cached UDP interrupted") },
-            async |reader, site, lease, key| {
-                fallbacks += 1;
-                assert!(site == profile.primary);
-                assert_eq!(lease.lease.node, reader.node_public());
-                assert_eq!(key, reader.id.wireguard);
-                Ok(())
-            },
+            (
+                async |_, _, _, _, _| Ok(None),
+                async |reader, site, lease, key| {
+                    fallbacks += 1;
+                    assert!(site == profile.primary);
+                    assert_eq!(lease.lease.node, reader.node_public());
+                    assert_eq!(key, reader.id.wireguard);
+                    Ok(())
+                },
+            ),
             |stage| stages.push(stage),
         )
         .await?;
@@ -525,10 +800,13 @@ async fn signed_revocation_refusal_does_not_fall_back_to_cached_lease() -> Resul
                 Ok((rejection, None, Sockets::default(), request))
             },
             async |_, _, _, _, _| -> Result<()> { anyhow::bail!("cached UDP interrupted") },
-            async |_, _, _, _| -> Result<()> {
-                fallback_calls += 1;
-                anyhow::bail!("signed rejection must suppress cached Tor fallback")
-            },
+            (
+                async |_, _, _, _, _| Ok(None),
+                async |_, _, _, _| -> Result<()> {
+                    fallback_calls += 1;
+                    anyhow::bail!("signed rejection must suppress cached Tor fallback")
+                },
+            ),
             |_| {},
         )
         .await;
@@ -818,10 +1096,13 @@ async fn coordinated_cache_recovers_the_route_without_reregistering() -> Result<
                 &mut broker,
                 &mut recovery,
                 &mut route,
-                async |_, _, _, _| -> Result<()> {
-                    tor_attempts += 1;
-                    anyhow::bail!("simulated Tor path unavailable")
-                },
+                (
+                    async |_, _, _, _, _| Ok(None),
+                    async |_, _, _, _| -> Result<()> {
+                        tor_attempts += 1;
+                        anyhow::bail!("simulated Tor path unavailable")
+                    },
+                ),
                 |s| events.push(s),
             )
             .await?;
@@ -865,7 +1146,11 @@ async fn cached_recovery_uses_the_site_that_signed_the_lease() -> Result<()> {
                 force_tor: false,
             },
             async |_, site, request, _, _| {
-                let signer = if site == cfg.primary { [99; 32] } else { [6; 32] };
+                let signer = if site == cfg.primary {
+                    [99; 32]
+                } else {
+                    [6; 32]
+                };
                 Ok((
                     respond(&request, &signer),
                     None,
@@ -940,7 +1225,10 @@ async fn cached_recovery_uses_the_site_that_signed_the_lease() -> Result<()> {
                 }
                 Ok(())
             },
-            async |_, _, _, _| -> Result<()> { panic!("route recovery should succeed") },
+            (
+                async |_, _, _, _, _| Ok(None),
+                async |_, _, _, _| -> Result<()> { panic!("route recovery should succeed") },
+            ),
             |_| {},
         )
         .await?;
@@ -1008,12 +1296,17 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
             let reply = encode_binding_success(tx, observed).unwrap();
             stun.send_to(&reply, probe).await?;
             let mut echoes = 0;
+            let mut dropped_rekey = false;
             while echoes < 5 {
                 let (n, from) = socket.recv_from(&mut buf).await?;
                 assert_eq!(
                     from, probe,
                     "wire path changed between STUN and the cached dial"
                 );
+                if echoes == 2 && !dropped_rekey && buf[..n].starts_with(&[1, 0, 0, 0]) {
+                    dropped_rekey = true;
+                    continue;
+                }
                 let packet = match hub.receive_datagram(from, &buf[..n], &peers)? {
                     Action::SendToNetwork(response) => response,
                     Action::DeliverIpv4(mut ip) => {
@@ -1028,6 +1321,10 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
                 assert_eq!(packet.endpoint, from);
                 socket.send_to(&packet.bytes, from).await?;
             }
+            assert!(
+                dropped_rekey,
+                "the first same-socket rekey packet must be dropped"
+            );
             Ok::<_, anyhow::Error>(())
         };
         let pinned = || Pinned {
@@ -1073,7 +1370,9 @@ async fn reopened_lease_reuses_the_authenticated_udp_path() -> Result<()> {
                 .await?;
             assert_eq!(route, Route::Cached);
             probe(&mut resumed, b"back").await?;
-            resumed.recover_in_place(Duration::from_secs(2)).await?;
+            resumed
+                .recover_in_place(Duration::from_millis(1800))
+                .await?;
             probe(&mut resumed, b"same").await?;
             drop(resumed);
             // Cancelling an unconfirmed probe must leave the next request

@@ -1,10 +1,10 @@
 //! Bounded restricted-onion transport for normal, end-to-end WireGuard datagrams.
 use crate::{control::Controller, state::node_key};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use control_proto::relay::{self, Auth};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     net::UdpSocket,
     sync::Semaphore,
     time::timeout,

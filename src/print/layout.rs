@@ -73,22 +73,27 @@ pub(super) fn wrap(
     for unit in
         text.split_inclusive(|character: char| character.is_whitespace() || character == '־')
     {
-        let candidate = fonts.shape(&format!("{line}{unit}"), font, config.size, rtl)?;
+        let candidate = super::shape_for_print(fonts, &format!("{line}{unit}"), font, config.size, rtl)?;
         if candidate.width() > width && !line.is_empty() {
-            lines.push(fonts.shape(&line, font, config.size, rtl)?);
+            lines.push(super::shape_for_print(fonts, &line, font, config.size, rtl)?);
             line.clear();
         }
-        if fonts.shape(unit, font, config.size, rtl)?.width() <= width {
+        if super::shape_for_print(fonts, unit, font, config.size, rtl)?.width() <= width {
             line.push_str(unit);
         } else {
             for grapheme in unit.graphemes(true) {
-                if fonts
-                    .shape(&format!("{line}{grapheme}"), font, config.size, rtl)?
+                if super::shape_for_print(
+                    fonts,
+                    &format!("{line}{grapheme}"),
+                    font,
+                    config.size,
+                    rtl,
+                )?
                     .width()
                     > width
                     && !line.is_empty()
                 {
-                    lines.push(fonts.shape(&line, font, config.size, rtl)?);
+                    lines.push(super::shape_for_print(fonts, &line, font, config.size, rtl)?);
                     line.clear();
                 }
                 line.push_str(grapheme);
@@ -96,7 +101,7 @@ pub(super) fn wrap(
         }
     }
     if !line.is_empty() {
-        lines.push(fonts.shape(&line, font, config.size, rtl)?);
+        lines.push(super::shape_for_print(fonts, &line, font, config.size, rtl)?);
     }
     Ok(lines)
 }
@@ -130,8 +135,7 @@ fn english_breaks(
     bounds.dedup();
     let words = bounds.len() - 1;
     let rows = targets.len();
-    let natural = fonts
-        .shape(text, config.english_font, config.size, false)?
+    let natural = super::shape_for_print(fonts, text, config.english_font, config.size, false)?
         .advance;
     let desired = targets.iter().sum::<f32>() / natural.max(0.01);
     let mut widths = vec![vec![f32::NAN; words + 1]; words + 1];
@@ -155,7 +159,7 @@ fn english_breaks(
                 } else {
                     if widths[start][end].is_nan() {
                         let shown = crate::english::shown(text, bounds[start], bounds[end], hyphens);
-                        widths[start][end] = fonts.shape(&shown, config.english_font, config.size, false)?.width();
+                        widths[start][end] = super::shape_for_print(fonts, &shown, config.english_font, config.size, false)?.width();
                     }
                     let scale = targets[row] / widths[start][end];
                     let deviation = (scale / desired).ln();
@@ -180,7 +184,7 @@ fn english_breaks(
             None
         } else {
             let shown = crate::english::shown(text, bounds[start], bounds[end], hyphens);
-            Some(fonts.shape(&shown, config.english_font, config.size, false)?)
+            Some(super::shape_for_print(fonts, &shown, config.english_font, config.size, false)?)
         };
         let scale = shape
             .as_ref()
@@ -200,7 +204,7 @@ fn english_prefix(
     let mut ends = Vec::new();
     let mut offset = 0;
     for word in text.split_inclusive(char::is_whitespace) {
-        if minimum > 0. && fonts.shape(word, config.english_font, config.size, false)?.width() * minimum > *width {
+        if minimum > 0. && super::shape_for_print(fonts, word, config.english_font, config.size, false)?.width() * minimum > *width {
             ends.extend(word.grapheme_indices(true).skip(1).map(|(at, _)| offset + at));
         }
         offset += word.len();
@@ -223,7 +227,7 @@ fn english_prefix(
         for _ in 0..budget {
             let Some(&next) = cursors.peek() else { break; };
             let shown = crate::english::shown(text, start, next, hyphens);
-            let shape = fonts.shape(&shown, config.english_font, config.size, false)?;
+            let shape = super::shape_for_print(fonts, &shown, config.english_font, config.size, false)?;
             let scale = (width / shape.width().max(0.01)).min(1.);
             if scale < minimum {
                 break;
@@ -253,6 +257,14 @@ pub(super) fn plan(
     let minimum_transliteration_scale = settings
         .transliteration_compression_limit
         .map(|limit| 1. - limit.min(65) as f32 / 100.);
+    let track_sizes = settings.track_sizes_at(config.size);
+    let mut hebrew_config = config;
+    hebrew_config.size = track_sizes[0];
+    let mut latin_config = config;
+    latin_config.size = track_sizes[1];
+    let mut english_config = config;
+    english_config.size = track_sizes[2];
+    let row_size = settings.largest_visible_track_size(config.size, config.columns);
     let capacity = config.column();
     let mut candidates = Vec::new();
     for start in 0..units.len() {
@@ -263,11 +275,18 @@ pub(super) fn plan(
         for (end, unit) in units.iter().enumerate().skip(start) {
             hebrew.push_str(&unit.hebrew);
             latin.push_str(&unit.latin);
-            let hebrew_shape = fonts.shape(&hebrew, config.hebrew_font, config.size, true)?;
-            let latin_shape = fonts.shape(&latin, config.font(), config.size, false)?;
+            let hebrew_shape = super::shape_for_print(fonts, &hebrew, config.hebrew_font, hebrew_config.size, true)?;
+            let latin_shape = super::shape_for_print(fonts, &latin, config.font(), latin_config.size, false)?;
             let measure = |s: &Shape| s.width().max(s.advance).max(0.01);
             let hebrew_scale = (capacity / measure(&hebrew_shape)).min(1.);
             let required_latin_scale = (capacity / measure(&latin_shape)).min(1.);
+            let latin_marker = super::single_missing_grapheme(
+                fonts,
+                &latin,
+                config.font(),
+                latin_config.size,
+                false,
+            );
             let latin_fits_with_limit = minimum_transliteration_scale
                 .map_or(true, |minimum| required_latin_scale >= minimum);
             if (hebrew_scale < 1. || !latin_fits_with_limit) && end != start {
@@ -278,8 +297,12 @@ pub(super) fn plan(
                 hebrew: hebrew_shape,
                 latin: latin_shape,
                 hebrew_scale,
-                latin_scale: minimum_transliteration_scale
-                    .map_or(required_latin_scale, |minimum| required_latin_scale.max(minimum)),
+                latin_scale: if latin_marker {
+                    required_latin_scale
+                } else {
+                    minimum_transliteration_scale
+                        .map_or(required_latin_scale, |minimum| required_latin_scale.max(minimum))
+                },
                 hebrew_fits_without_compression: hebrew_scale >= 1.,
             });
             if hebrew_scale < 1. || !latin_fits_with_limit {
@@ -320,14 +343,14 @@ pub(super) fn plan(
     let uniform = vec![english_width; selected.len()];
     let small = english.split_whitespace().take(193).count() + hyphens.len() <= 192;
     let mut parts = if !uniform.is_empty() && small {
-        english_breaks(english, &uniform, fonts, config, cancel, &hyphens)?
+        english_breaks(english, &uniform, fonts, english_config, cancel, &hyphens)?
     } else {
         Vec::new()
     };
     let fits = |rows: &[(usize, Option<Shape>, f32)]|
         rows.iter().all(|(_, shape, scale)| shape.is_none() || *scale >= minimum_english_scale);
     if parts.is_empty() || !fits(&parts) {
-        parts = english_prefix(english, &uniform, fonts, config, minimum_english_scale, &hyphens)?;
+        parts = english_prefix(english, &uniform, fonts, english_config, minimum_english_scale, &hyphens)?;
     }
     let scale = fixed_scale.unwrap_or_else(|| parts.iter()
         .filter(|(_, shape, _)| shape.is_some())
@@ -345,7 +368,7 @@ pub(super) fn plan(
             Placed {
                 shape: hebrew.clone(),
                 x: config.column() - hebrew.hi * candidate.hebrew_scale,
-                baseline: config.size * 1.2,
+                baseline: row_size * 1.2,
                 scale_x: candidate.hebrew_scale,
                 color: config.ink(),
             },
@@ -358,7 +381,7 @@ pub(super) fn plan(
                 config.font(),
                 false,
                 fonts,
-                config,
+                latin_config,
                 capacity / candidate.latin_scale.max(0.01),
             )?
         } else {
@@ -369,18 +392,29 @@ pub(super) fn plan(
             text.push(Placed {
                 shape: latin.clone(),
                 x: latin_left - latin.lo * candidate.latin_scale,
-                baseline: config.size * 1.2,
+                baseline: row_size * 1.2,
                 scale_x: candidate.latin_scale,
                 color: config.ink(),
             });
             continuation_latin.extend(latin_lines.into_iter().skip(1));
         }
         if let Some(shape) = english_shape {
+            let english_scale = if super::single_missing_grapheme(
+                fonts,
+                &shape.text,
+                config.english_font,
+                english_config.size,
+                false,
+            ) {
+                (english_width / shape.width().max(0.01)).min(scale)
+            } else {
+                scale
+            };
             text.push(Placed {
-                x: english_left - shape.lo * scale,
+                x: english_left - shape.lo * english_scale,
                 shape,
-                baseline: config.size * 1.2,
-                scale_x: scale,
+                baseline: row_size * 1.2,
+                scale_x: english_scale,
                 color: config.ink(),
             });
         }
@@ -398,7 +432,7 @@ pub(super) fn plan(
                 text: vec![Placed {
                     x: latin_left - latin.lo * candidate.latin_scale,
                     shape: latin,
-                    baseline: config.size * 1.2,
+                    baseline: row_size * 1.2,
                     scale_x: candidate.latin_scale,
                     color: config.ink(),
                 }],
@@ -412,28 +446,50 @@ pub(super) fn plan(
         if cuts.is_empty() { break; }
         let cuts = cuts.iter().map(|point| point - english_offset).collect::<Vec<_>>();
         let Some((consumed, Some(shape), _)) =
-            english_prefix(remaining, &[english_width], fonts, config, scale, &cuts)?.into_iter().next()
+            english_prefix(remaining, &[english_width], fonts, english_config, scale, &cuts)?.into_iter().next()
         else { break; };
+        let line_scale = if super::single_missing_grapheme(
+            fonts,
+            &shape.text,
+            config.english_font,
+            english_config.size,
+            false,
+        ) {
+            (english_width / shape.width().max(0.01)).min(scale)
+        } else {
+            scale
+        };
         english_offset += consumed;
         result.push(Line {
             end: units.len(), english_end: english_offset,
             transliteration_continuation: false,
             text: vec![Placed {
-                x: english_left - shape.lo * scale, baseline: config.size * 1.2,
-                scale_x: scale, color: config.ink(), shape,
+                x: english_left - shape.lo * line_scale, baseline: row_size * 1.2,
+                scale_x: line_scale, color: config.ink(), shape,
             }],
         });
     }
     if english_offset < english.len() {
-        for shape in wrap(&english[english_offset..], config.english_font, false, fonts, config, english_width / scale)? {
+        for shape in wrap(&english[english_offset..], config.english_font, false, fonts, english_config, english_width / scale)? {
             english_offset += shape.text.len();
+            let line_scale = if super::single_missing_grapheme(
+                fonts,
+                &shape.text,
+                config.english_font,
+                english_config.size,
+                false,
+            ) {
+                (english_width / shape.width().max(0.01)).min(scale)
+            } else {
+                scale
+            };
             result.push(Line {
                 end: units.len(),
                 english_end: english_offset,
                 transliteration_continuation: false,
                 text: vec![Placed {
-                    x: english_left - shape.lo * scale, baseline: config.size * 1.2,
-                    scale_x: scale, color: config.ink(), shape,
+                    x: english_left - shape.lo * line_scale, baseline: row_size * 1.2,
+                    scale_x: line_scale, color: config.ink(), shape,
                 }],
             });
         }

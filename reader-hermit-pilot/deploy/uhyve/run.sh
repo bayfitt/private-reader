@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
 	cat >&2 <<'EOF'
-Usage: run-hermit-uhyve GUEST [--storage-dir DIR] [--tap NAME]
+Usage: run-hermit-uhyve GUEST [--storage-dir DIR] [--state-dir DIR]
+                           [--manifest-sha256 HEX] [--tap NAME]
                            [--ip ADDRESS] [--prefix LENGTH] [--gateway ADDRESS]
                            [--no-ipv4 | --ipv4-dhcp]
                            [--ipv6 ADDRESS --ipv6-prefix LENGTH --ipv6-gateway ADDRESS]
@@ -13,9 +14,11 @@ Usage: run-hermit-uhyve GUEST [--storage-dir DIR] [--tap NAME]
 
 Boot a Hermit ELF with Uhyve, KVM, TAP networking, and strict file isolation.
 When --storage-dir is provided, only manifest.bin and numbered shard files are
-mapped into the guest at /root. Additional regular files can be mapped with
---map-file. Every mapped input must be non-writable by DAC or on a read-only
-mount in this private namespace.
+mapped into the guest at /root. --state-dir maps a pre-provisioned private
+directory to /state; it must be mode 0700 and contain reader/ plus
+reader.slots. A host-side lock prevents two Uhyve processes from attaching the
+same state directory. Host writes use O_SYNC. Additional read-only regular
+files can be mapped with --map-file.
 EOF
 }
 
@@ -52,6 +55,8 @@ guest=$1
 shift
 
 storage_dir=
+state_dir=
+manifest_sha256=
 tap=${HERMIT_TAP:-prh1212}
 ip_address=${HERMIT_IP:-10.0.5.3}
 ip_prefix=${HERMIT_PREFIX:-24}
@@ -82,6 +87,16 @@ while (($#)); do
 		--storage-dir)
 			(($# >= 2)) || fail "--storage-dir requires a path"
 			storage_dir=$2
+			shift 2
+			;;
+		--state-dir)
+			(($# >= 2)) || fail "--state-dir requires a path"
+			state_dir=$2
+			shift 2
+			;;
+		--manifest-sha256)
+			(($# >= 2)) || fail "--manifest-sha256 requires a digest"
+			manifest_sha256=$2
 			shift 2
 			;;
 		--tap)
@@ -211,6 +226,33 @@ if [[ -n $storage_dir ]]; then
 	done
 fi
 
+if [[ -n $state_dir ]]; then
+	[[ -d $state_dir && ! -L $state_dir ]] || fail "state path must be a directory, not a symlink"
+	state_dir=$(readlink -f -- "$state_dir")
+	[[ $state_dir != *:* ]] || fail "state path cannot contain ':'"
+	[[ $(stat -c '%a' -- "$state_dir") == 700 ]] || fail "state directory must have mode 0700"
+	[[ -d $state_dir/reader && ! -L $state_dir/reader ]] || fail "state directory must contain reader/"
+	[[ -f $state_dir/reader.slots && ! -L $state_dir/reader.slots ]] || fail "state directory must contain reader.slots"
+	if find "$state_dir" -type l -print -quit | grep -q .; then
+		fail "state directory cannot contain symlinks"
+	fi
+	command -v flock >/dev/null 2>&1 || fail "flock is required to protect the state directory"
+	state_lock="$state_dir/.uhyve.lock"
+	[[ ! -L $state_lock ]] || fail "state lock cannot be a symlink"
+	(umask 077; : >> "$state_lock") || fail "cannot create state lock"
+	[[ -f $state_lock && ! -L $state_lock ]] || fail "state lock must be a regular file"
+	chmod 600 -- "$state_lock" || fail "cannot secure state lock"
+	exec {state_lock_fd}>>"$state_lock"
+	flock -n "$state_lock_fd" || fail "state directory is already attached by another Uhyve process"
+	if [[ -n $manifest_sha256 ]]; then
+		[[ $manifest_sha256 =~ ^[[:xdigit:]]{64}$ ]] || fail "invalid snapshot manifest SHA-256"
+		guest_args+=("$manifest_sha256")
+	fi
+	maps+=(--file-mapping "$state_dir:/state")
+elif [[ -n $manifest_sha256 ]]; then
+	fail "--manifest-sha256 requires --state-dir"
+fi
+
 tmp_base=${TMPDIR:-/tmp}
 [[ -d $tmp_base ]] || fail "temporary directory does not exist: $tmp_base"
 temp_dir=$(mktemp -d "$tmp_base/reader-hermit-uhyve.XXXXXX")
@@ -239,6 +281,7 @@ uhyve_args=(
 	--net="tap:$tap" \
 	--memory-size "$memory" \
 	--cpu-count "$cpus" \
+	--io-mode host=sync \
 	"${maps[@]}" \
 	"${extra_maps[@]}" \
 	"$guest" -- "${boot_addresses[@]}"

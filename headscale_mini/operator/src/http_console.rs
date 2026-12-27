@@ -34,6 +34,7 @@ struct Input {
 
 fn output(code: StatusCode, mime: &'static str, data: Bytes, head: bool) -> Reply {
     response(code,data.len() as u64).header(CONTENT_TYPE,mime)
+        .header("Cache-Control", "no-store")
         .header(CONTENT_SECURITY_POLICY,"default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         .header(REFERRER_POLICY,"no-referrer")
         .header("Cross-Origin-Resource-Policy","same-origin")
@@ -80,6 +81,26 @@ fn authenticated_origin(headers: &hyper::HeaderMap, host: &str, token: &str) -> 
                 .next()
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
         })
+}
+
+fn valid_browser_id(value: &str) -> bool {
+    value.len() == 35
+        && value.starts_with("bi-")
+        && value.as_bytes()[3..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(byte))
+        && value.as_bytes()[3..].iter().any(|byte| *byte != b'0')
+}
+
+fn browser_route(path: &str) -> Option<(Option<&str>, &str)> {
+    if path == "/console/api/browser-invites" {
+        return Some((None, "issue"));
+    }
+    let (id, action) = path
+        .strip_prefix("/console/api/browser-invites/")?
+        .split_once('/')?;
+    (valid_browser_id(id) && matches!(action, "copy" | "retry" | "revoke"))
+        .then_some((Some(id), action))
 }
 
 impl Dashboard {
@@ -157,7 +178,11 @@ impl Dashboard {
         if !authenticated_origin(req.headers(), &self.api.config.host, &self.api.csrf) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (serial, action) = if path == "/console/api/mint" {
+        let browser = browser_route(path);
+        let is_browser_route = browser.is_some();
+        let (serial, action) = if let Some((id, action)) = browser {
+            (id.map(str::to_owned), action.to_owned())
+        } else if path == "/console/api/mint" {
             (None, "mint".to_owned())
         } else {
             let (k, a) = path
@@ -177,12 +202,21 @@ impl Dashboard {
         .to_bytes();
         let input: Input = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
         if !valid_name(&input.name)
-            || (!matches!(action.as_str(), "name" | "mint") && !input.name.is_empty())
+            || (is_browser_route && !input.name.is_empty())
+            || (!is_browser_route
+                && !matches!(action.as_str(), "name" | "mint")
+                && !input.name.is_empty())
         {
             return Err(StatusCode::BAD_REQUEST);
         }
         match self
-            .run(move |api| api.change(serial.as_deref(), &action, &input.name))
+            .run(move |api| {
+                if is_browser_route {
+                    api.change_browser(serial.as_deref(), &action)
+                } else {
+                    api.change(serial.as_deref(), &action, &input.name)
+                }
+            })
             .await
         {
             Ok(data) => json(data),
@@ -215,5 +249,21 @@ mod tests {
         assert!(!authenticated_origin(&h, "mine.example", "wrong"));
         h.append("origin", "https://mine.example".parse().unwrap());
         assert!(!authenticated_origin(&h, "mine.example", "nonce"));
+    }
+
+    #[test]
+    fn browser_routes_accept_only_private_console_actions() {
+        let id = "bi-00112233445566778899AABBCCDDEEFF";
+        assert_eq!(
+            browser_route("/console/api/browser-invites"),
+            Some((None, "issue"))
+        );
+        assert_eq!(
+            browser_route(&format!("/console/api/browser-invites/{id}/copy")),
+            Some((Some(id), "copy"))
+        );
+        assert!(browser_route("/console/api/browser-invites/bi-bad/copy").is_none());
+        assert!(browser_route(&format!("/console/api/browser-invites/{id}/delete")).is_none());
+        assert!(browser_route(&format!("/console/api/browser-invites/{id}/copy/extra")).is_none());
     }
 }

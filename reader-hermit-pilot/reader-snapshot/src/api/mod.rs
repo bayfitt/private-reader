@@ -63,16 +63,31 @@ fn object(db: &Snapshot, path: &str) -> Result<Response> {
     };
     let body = inflate(&gzip, size.min(MAX_BODY))?;
     ensure!(body.len() == size, "snapshot object length differs");
-    let content_type = if path == "/library-data.js" {
-        "application/javascript"
-    } else {
-        "application/json"
-    };
     Ok(Response {
         code: 200,
-        content_type,
+        content_type: object_content_type(path),
         body,
     })
+}
+
+fn object_content_type(path: &str) -> &'static str {
+    match path {
+        "/library-data.js" | "/reader/app.js" | "/reader/sw.js" => "application/javascript",
+        "/reader/index.html" => "text/html; charset=utf-8",
+        "/reader/styles.css" => "text/css; charset=utf-8",
+        "/reader/manifest.webmanifest" => "application/manifest+json",
+        "/reader/transliteration.wasm" => "application/wasm",
+        "/reader/icons/reader-native.png" => "image/png",
+        "/reader/fonts/hebrew.ttf"
+        | "/reader/fonts/hebrew-serif.ttf"
+        | "/reader/fonts/ezra-sil-sr.ttf"
+        | "/reader/fonts/ezra-sil.ttf"
+        | "/reader/fonts/regular.ttf"
+        | "/reader/fonts/latin-serif.ttf"
+        | "/reader/fonts/trope-sans.ttf"
+        | "/reader/fonts/trope-serif.ttf" => "font/ttf",
+        _ => "application/json",
+    }
 }
 
 fn inflate(payload: &[u8], limit: usize) -> Result<Vec<u8>> {
@@ -93,4 +108,37 @@ fn arguments(query: &str) -> Option<Vec<(String, String)>> {
             .iter()
             .any(|(key, value)| key.chars().chain(value.chars()).any(char::is_control)))
     .then_some(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::object_content_type;
+
+    #[test]
+    fn reader_shell_objects_have_exact_mime_types() {
+        for (path, expected) in [
+            ("/reader/index.html", "text/html; charset=utf-8"),
+            ("/reader/styles.css", "text/css; charset=utf-8"),
+            ("/reader/app.js", "application/javascript"),
+            ("/reader/sw.js", "application/javascript"),
+            (
+                "/reader/manifest.webmanifest",
+                "application/manifest+json",
+            ),
+            ("/reader/transliteration.wasm", "application/wasm"),
+            ("/reader/icons/reader-native.png", "image/png"),
+            ("/reader/fonts/hebrew.ttf", "font/ttf"),
+            ("/reader/fonts/hebrew-serif.ttf", "font/ttf"),
+            ("/reader/fonts/ezra-sil-sr.ttf", "font/ttf"),
+            ("/reader/fonts/ezra-sil.ttf", "font/ttf"),
+            ("/reader/fonts/regular.ttf", "font/ttf"),
+            ("/reader/fonts/latin-serif.ttf", "font/ttf"),
+            ("/reader/fonts/trope-sans.ttf", "font/ttf"),
+            ("/reader/fonts/trope-serif.ttf", "font/ttf"),
+            ("/library-data.js", "application/javascript"),
+            ("/reader-data/library-pins.json", "application/json"),
+        ] {
+            assert_eq!(object_content_type(path), expected, "wrong MIME for {path}");
+        }
+    }
 }

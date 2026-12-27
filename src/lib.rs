@@ -420,6 +420,19 @@ impl LoadedFont {
 /// Stock Ezra SIL SR (SILEOTSR.ttf). Shared by Android and both PDF styles.
 pub const DEFAULT_HEBREW_FONT: usize = 6;
 
+fn is_arabic_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x0870..=0x089F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x1EE00..=0x1EEFF
+    )
+}
+
 pub struct Fonts(pub Vec<LoadedFont>);
 impl Fonts {
     pub fn load() -> Result<Self> {
@@ -490,16 +503,22 @@ impl Fonts {
             let id = if primary.glyph_index(ch).is_some() {
                 font
             } else {
-                [
+                let classic_fallbacks = [
                     DEFAULT_HEBREW_FONT,
                     if matches!(font, 3 | 4 | 5) { 4 } else { 0 },
                     if matches!(font, 3 | 4 | 5) { 5 } else { 1 },
                 ]
-                .into_iter()
-                // Source-script fonts follow the stable stock-font slots.
-                .chain(7..self.0.len())
-                .find(|i| self.0[*i].face.glyph_index(ch).is_some())
-                .ok_or_else(|| format!("No pinned font covers U+{:04X}", ch as u32))?
+                .into_iter();
+                let source_fallbacks = self
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| candidate.id.starts_with("source-fallback-"))
+                    .map(|(index, _)| index);
+                classic_fallbacks
+                    .chain(source_fallbacks)
+                    .find(|i| self.0[*i].face.glyph_index(ch).is_some())
+                    .ok_or_else(|| format!("No pinned font covers U+{:04X}", ch as u32))?
             };
             if let Some((last, span, _)) = spans.last_mut() {
                 if *last == id {
@@ -524,15 +543,23 @@ impl Fonts {
         };
         for (id, span, at) in spans {
             // Font fallback must retain the direction of an embedded script.
-            let right_script = span.chars().any(|c| {
-                ('\u{0590}'..='\u{05ff}').contains(&c)
-                    || ('\u{0600}'..='\u{08ff}').contains(&c)
-                    || ('\u{fb50}'..='\u{fdff}').contains(&c)
-                    || ('\u{fe70}'..='\u{feff}').contains(&c)
-                    || ('\u{1ee00}'..='\u{1eeff}').contains(&c)
+            let hebrew = span.chars().any(|c| ('\u{0590}'..='\u{05ff}').contains(&c));
+            let arabic = span.chars().any(is_arabic_char);
+            let other_right_script = span.chars().any(|c| ('\u{0700}'..='\u{08ff}').contains(&c));
+            let right_script = hebrew || arabic || other_right_script;
+            let left_script = span.chars().any(|c| {
+                c.is_ascii_alphabetic()
+                    || ('\u{00c0}'..='\u{024f}').contains(&c)
+                    || ('\u{0370}'..='\u{052f}').contains(&c)
+                    || ('\u{1e00}'..='\u{1eff}').contains(&c)
             });
-            let left_script = span.chars().any(|c| c.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&c) || ('\u{0370}'..='\u{052f}').contains(&c) || ('\u{1e00}'..='\u{1eff}').contains(&c));
-            let direction = if right_script && !left_script {true} else if left_script && !right_script {false} else {rtl};
+            let direction = if right_script && !left_script {
+                true
+            } else if left_script && !right_script {
+                false
+            } else {
+                rtl
+            };
             let sh = self.shape_single(&span, id, size, direction)?;
             let x = result.advance;
             result.lo = result.lo.min(x + sh.lo);

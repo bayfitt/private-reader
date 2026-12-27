@@ -20,8 +20,7 @@ if [[ ${1:-} == --inside ]]; then
     ip tuntap add dev guest mode tap user 0
     ip address add 10.0.2.2/24 dev guest
     ip link set guest up
-    # No arbitrary guest access to the LAN, metadata endpoints or host. The
-    # only allowed local peer is the test hub listening on the lab gateway.
+    # No arbitrary guest access to the LAN, metadata endpoints or host.
     nft -f - <<'NFT'
 table inet readerlab {
   set nonglobal {
@@ -32,8 +31,6 @@ table inet readerlab {
   chain input {
     type filter hook input priority filter; policy drop;
     iifname "lo" accept
-    iifname "guest" ip saddr 10.0.2.15 ip daddr 10.0.2.2 udp sport 9000 udp dport 51820 counter accept
-    iifname "guest" ip saddr 10.0.2.15 ip daddr 10.0.2.2 udp sport 32768-60999 udp dport 51820 counter accept
     iifname "uplink" ct state established,related accept
   }
   chain forwarding {
@@ -45,8 +42,6 @@ table inet readerlab {
   chain output {
     type filter hook output priority filter; policy drop;
     oifname "lo" accept
-    oifname "guest" ip daddr 10.0.2.15 udp sport 51820 udp dport 9000 accept
-    oifname "guest" ip saddr 10.0.2.2 ip daddr 10.0.2.15 udp sport 51820 udp dport 32768-60999 ct state established counter accept
     oifname "uplink" ip daddr @nonglobal drop
     oifname "uplink" meta l4proto tcp accept
   }
@@ -56,6 +51,15 @@ table inet readerlab {
   }
 }
 NFT
+    if [[ ${5:-} != --single-guest ]]; then
+        # The split-guest tests have one local test hub on the lab gateway.
+        nft -f - <<'NFT'
+add rule inet readerlab input iifname "guest" ip saddr 10.0.2.15 ip daddr 10.0.2.2 udp sport 9000 udp dport 51820 counter accept
+add rule inet readerlab input iifname "guest" ip saddr 10.0.2.15 ip daddr 10.0.2.2 udp sport 32768-60999 udp dport 51820 counter accept
+add rule inet readerlab output oifname "guest" ip daddr 10.0.2.15 udp sport 51820 udp dport 9000 accept
+add rule inet readerlab output oifname "guest" ip saddr 10.0.2.2 ip daddr 10.0.2.15 udp sport 51820 udp dport 32768-60999 ct state established counter accept
+NFT
+    fi
     echo 1 > /proc/sys/net/ipv4/ip_forward
     print_worker_pid=
     print_ipc_dir=
@@ -77,8 +81,16 @@ NFT
     program=live-guest.py
     role=/client
     mounts=()
+    print_env=()
     entry=(/usr/bin/setpriv --no-new-privs)
-    if [[ ${1:-} == --android-lab ]]; then
+    if [[ ${1:-} == --single-guest ]]; then
+        [[ ( $# == 7 || ( $# == 8 && $8 == --check-reconnect ) ) &&
+           -x $2 && -d $3 && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[a-f0-9]{64}$ && -x $6 && -x $7 ]]
+        program=single-guest.py
+        mounts=(--ro-bind "$(realpath "$2")" /hub --ro-bind "$(realpath "$3")" /corpus
+                --ro-bind "$(realpath "$6")" /mint --ro-bind "$(realpath "$7")" /packer)
+        set -- /hub /corpus "$4" "$5" /mint /packer "${@:8}"
+    elif [[ ${1:-} == --android-lab ]]; then
         [[ $# == 6 && -d $2 && $3 =~ ^[a-f0-9]{64}$ && -d $4 && -x $5/emulator/emulator && -x $5/platform-tools/adb ]]
         [[ $6 == boot || $6 == full || $6 == native || $6 == wifi || $6 == routed6 || $6 == arti-text ]]
         program=android_lab.py
@@ -88,7 +100,6 @@ NFT
         ip -6 address add 2001:db8:421::1/128 dev lo nodad
         mounts=(--ro-bind "$(realpath "$2")" /corpus --ro-bind "$(realpath "$4")" /kit
                 --ro-bind "$(realpath "$5")" /sdk --tmpfs /dev/shm --symlink /run /var/run)
-        print_env=()
         if [[ $6 == full ]]; then
             worker=${READER_PRINT_WORKER:-$(dirname "$cli")/reader-print}
             if [[ -n ${READER_PRINT_WORKER:-} ]]; then
@@ -180,7 +191,7 @@ PY
     fi
     exit
 fi
-[[ $# -ge 4 ]] || { echo 'usage: live-net.sh CANDIDATE_DIR BUILD_DIR CLIENT_OR_HUB OUT [--bootstrap-only|--restart|--servers-only SNAPSHOT SHA256 [FIXTURE_DIR GOLDEN]|--android-lab SNAPSHOT SHA256 KIT SDK boot/full/native/wifi/routed6/arti-text]' >&2; exit 2; }
+[[ $# -ge 4 ]] || { echo 'usage: live-net.sh CANDIDATE_DIR BUILD_DIR CLIENT_OR_HUB OUT [--bootstrap-only|--restart|--single-guest HUB SNAPSHOT MANIFEST_SHA256 PASSAGE_SHA256 MINT PACKER [--check-reconnect]|--servers-only SNAPSHOT SHA256 [FIXTURE_DIR GOLDEN]|--android-lab SNAPSHOT SHA256 KIT SDK boot/full/native/wifi/routed6/arti-text]' >&2; exit 2; }
 [[ $(id -u) != 0 ]] || { echo "Run without sudo" >&2; exit 1; }
 out=$(realpath -m "$4")
 mkdir "$out"

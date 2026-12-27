@@ -21,6 +21,96 @@ fn open_store(path: &Path, readonly: bool) -> Result<RedbStore> {
     RedbStore::from_path_and_mistrust(path, &mistrust, readonly)
 }
 
+#[test]
+fn in_memory_store_round_trips_and_is_discarded_on_restart() -> Result<()> {
+    let valid_after = OffsetDateTime::from(now());
+    let meta = consensus_meta(valid_after, 0xCD);
+    {
+        let mut store = RedbStore::in_memory(true)?;
+        assert!(store.is_readonly());
+        assert!(store.upgrade_to_readwrite()?);
+        store.store_consensus(
+            &meta,
+            ConsensusFlavor::Microdesc,
+            false,
+            "ephemeral test consensus",
+        )?;
+        assert_eq!(
+            store
+                .latest_consensus(ConsensusFlavor::Microdesc, Some(false))?
+                .unwrap()
+                .as_str()?,
+            "ephemeral test consensus"
+        );
+    }
+
+    let reopened = RedbStore::in_memory(false)?;
+    assert!(reopened
+        .latest_consensus(ConsensusFlavor::Microdesc, None)?
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_fails_closed_and_recovers_after_database_limit_is_exceeded() -> Result<()> {
+    // redb needs several MiB for its schema and metadata; leave enough room
+    // for normal setup while keeping the attempted record well over the cap.
+    const TEST_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+    let valid_after = OffsetDateTime::from(now());
+    let retained_meta = consensus_meta(valid_after, 0xA1);
+    let oversized_meta = consensus_meta(valid_after, 0xB1);
+    let recovery_meta = consensus_meta(valid_after, 0xC1);
+    let mut store = RedbStore::in_memory_with_limit(false, TEST_LIMIT_BYTES)?;
+    store.store_consensus(
+        &retained_meta,
+        ConsensusFlavor::Microdesc,
+        false,
+        "retained consensus",
+    )?;
+
+    let oversized_contents = "x".repeat(TEST_LIMIT_BYTES * 2);
+    assert!(store
+        .store_consensus(
+            &oversized_meta,
+            ConsensusFlavor::Microdesc,
+            false,
+            &oversized_contents,
+        )
+        .is_err());
+    drop(oversized_contents);
+
+    assert_eq!(
+        store
+            .latest_consensus(ConsensusFlavor::Microdesc, Some(false))?
+            .unwrap()
+            .as_str()?,
+        "retained consensus"
+    );
+    assert!(store
+        .consensus_by_sha3_digest_of_signed_part(oversized_meta.sha3_256_of_signed())?
+        .is_none());
+
+    // A rejected over-limit transaction must leave the database usable for a
+    // later write that fits. The bounded backend should reject the oversized
+    // growth before modifying committed records or poisoning redb's writer.
+    store.store_consensus(
+        &recovery_meta,
+        ConsensusFlavor::Microdesc,
+        false,
+        "recovered consensus",
+    )?;
+    assert_eq!(
+        store
+            .consensus_by_sha3_digest_of_signed_part(recovery_meta.sha3_256_of_signed())?
+            .unwrap()
+            .0
+            .as_str()?,
+        "recovered consensus"
+    );
+    Ok(())
+}
+
 fn now() -> SystemTime {
     SystemTime::get()
 }

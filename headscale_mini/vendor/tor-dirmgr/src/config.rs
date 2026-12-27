@@ -93,13 +93,17 @@ impl DirMgrConfig {
     /// Note that each time this is called, a new store object will be
     /// created: you probably only want to call this once.
     pub(crate) fn open_store(&self, readonly: bool) -> Result<DynStore> {
-        Ok(Box::new(
-            crate::storage::RedbStore::from_path_and_mistrust(
-                &self.cache_dir,
-                &self.cache_trust,
-                readonly,
-            )?,
-        ))
+        #[cfg(target_os = "hermit")]
+        let store = crate::storage::RedbStore::in_memory(readonly)?;
+
+        #[cfg(not(target_os = "hermit"))]
+        let store = crate::storage::RedbStore::from_path_and_mistrust(
+            &self.cache_dir,
+            &self.cache_trust,
+            readonly,
+        )?;
+
+        Ok(Box::new(store))
     }
 
     /// Return a slice of the configured authorities

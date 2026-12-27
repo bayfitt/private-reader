@@ -24,6 +24,10 @@ pub struct Settings {
     pub height: f32,
     pub landscape: bool,
     pub size: f32,
+    /// Optional point sizes for the Hebrew, transliteration, and English tracks.
+    /// These scale with the legacy base size and page-specific overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_sizes: Option<[f32; 3]>,
     pub serif: bool,
     pub columns: [bool; 3],
     pub top: f32,
@@ -48,6 +52,7 @@ impl Default for Settings {
             height: 792.,
             landscape: false,
             size: 18.,
+            track_sizes: None,
             serif: false,
             columns: [true; 3],
             top: 36.,
@@ -79,12 +84,25 @@ impl Settings {
             (self.outside, self.inside + self.gutter)
         }
     }
+    fn track_sizes_at(&self, page_size: f32) -> [f32; 3] {
+        self.track_sizes.map_or([page_size; 3], |sizes| {
+            sizes.map(|size| (size * (page_size / self.size)).clamp(8., 48.))
+        })
+    }
+    fn largest_visible_track_size(&self, page_size: f32, visible: [bool; 3]) -> f32 {
+        let sizes = self.track_sizes_at(page_size);
+        (0..3)
+            .filter(|track| visible[*track])
+            .map(|track| sizes[track])
+            .fold(0., f32::max)
+            .max(if visible.iter().any(|lane| *lane) { 0. } else { page_size })
+    }
     pub fn validate(&self) -> Result<()> {
         let (w, h) = self.dimensions();
         if !self.columns.iter().any(|v| *v) {
             return Err("Enable at least one print column".into());
         }
-        // min/max can mask one NaN when orienting the paper.
+        // Validate stored values before min/max can mask a NaN.
         for n in [
             self.width,
             self.height,
@@ -108,6 +126,13 @@ impl Settings {
                 .any(|(p, s)| *p == 0 || !s.is_finite() || !(8. ..=48.).contains(s))
         {
             return Err("Paper must be 144–2000 pt; text 8–48 pt".into());
+        }
+        if self.track_sizes.is_some_and(|sizes| {
+            sizes
+                .iter()
+                .any(|size| !size.is_finite() || !(8. ..=48.).contains(size))
+        }) {
+            return Err("Track text sizes must be 8–48 pt".into());
         }
         if w - self.inside - self.gutter - self.outside < 100. || h - self.top - self.bottom < 100.
         {
@@ -161,6 +186,97 @@ fn check(cancel: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
+fn missing_glyph_error(error: &str) -> bool {
+    error.starts_with("No pinned font covers U+")
+}
+fn print_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{034f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+        )
+}
+
+/// Shape print text through the pinned font fallback chain. If no supplied
+/// font covers a codepoint, render a compact ASCII marker for that character
+/// and map the marker's glyphs back to the source byte offset.
+pub(super) fn shape_for_print(
+    fonts: &Fonts,
+    text: &str,
+    font: usize,
+    size: f32,
+    rtl: bool,
+) -> Result<Shape> {
+    match fonts.shape(text, font, size, rtl) {
+        Ok(shape) => return Ok(shape),
+        Err(error) if missing_glyph_error(&error) => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut expanded = String::with_capacity(text.len());
+    let mut source_clusters = Vec::<(usize, usize)>::new();
+    for (source_offset, character) in text.char_indices() {
+        if print_invisible(character) {
+            continue;
+        }
+        let missing = match fonts.shape(&character.to_string(), font, size, rtl) {
+            Ok(_) => false,
+            Err(error) if missing_glyph_error(&error) => true,
+            Err(error) => return Err(error),
+        };
+        if missing {
+            // A compact marker stays inside narrow print columns while making
+            // the unsupported character visible in the saved PDF.
+            let marker = "[X]";
+            let marker_offset = expanded.len();
+            source_clusters.extend(
+                marker
+                    .char_indices()
+                    .map(|(offset, _)| (marker_offset + offset, source_offset)),
+            );
+            expanded.push_str(marker);
+        } else {
+            source_clusters.push((expanded.len(), source_offset));
+            expanded.push(character);
+        }
+    }
+
+    let mut shape = fonts.shape(&expanded, font, size, rtl)?;
+    shape.text = text.to_owned();
+    for glyph in &mut shape.glyphs {
+        let index = source_clusters
+            .partition_point(|(expanded_offset, _)| *expanded_offset <= glyph.cluster as usize)
+            .saturating_sub(1);
+        if let Some((_, source_offset)) = source_clusters.get(index) {
+            glyph.cluster = *source_offset as u32;
+        }
+    }
+    Ok(shape)
+}
+
+pub(super) fn single_missing_grapheme(
+    fonts: &Fonts,
+    text: &str,
+    font: usize,
+    size: f32,
+    rtl: bool,
+) -> bool {
+    let text = text.trim();
+    let mut graphemes = text.graphemes(true);
+    let single_grapheme = graphemes.next().is_some() && graphemes.next().is_none();
+    !text.is_empty()
+        && single_grapheme
+        && matches!(
+            fonts.shape(text, font, size, rtl),
+            Err(error) if missing_glyph_error(&error)
+        )
+}
+
 fn append_footnotes(
     verse: &Verse,
     settings: &Settings,
@@ -198,7 +314,7 @@ fn append_footnotes(
             while offset < text.len() {
                 check(cancel)?;
                 let mut config = settings.layout(page.number);
-                config.size = (config.size * 0.82).max(6.);
+                config.size = (settings.track_sizes_at(config.size)[track] * 0.82).max(6.);
                 let width = (config.width - 2. * config.margin()).max(12.);
                 let lines = layout::wrap(&text[offset..], match track {
                     0 => config.hebrew_font,
@@ -316,6 +432,9 @@ fn new_page(s: &Settings, n: usize) -> Page {
         title: s.title.clone(),
         text: vec![],
     }
+}
+fn body_line_height(settings: &Settings, config: Layout, visible: [bool; 3]) -> f32 {
+    config.line() * settings.largest_visible_track_size(config.size, visible) / config.size
 }
 fn collapse_print_whitespace(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
@@ -446,7 +565,7 @@ pub fn paginate(
                 }
                 while !pending_rows.is_empty() {
                     check(cancel)?;
-                    let row_height = c.line();
+                    let row_height = body_line_height(&settings, c, c.columns);
                     if y + row_height > c.height && !page.text.is_empty() {
                         break;
                     }
@@ -457,7 +576,8 @@ pub fn paginate(
                     }
                     let row = pending_rows.pop_front().unwrap();
                     if cursor == 0 {
-                        let mark = fonts.shape(
+                        let mark = shape_for_print(
+                            fonts,
                             v.reference.rsplit(':').next().unwrap_or("?"),
                             c.english_font,
                             c.size * 0.52,
@@ -490,20 +610,22 @@ pub fn paginate(
             if settings.columns[0] {
                 if let Some(label) = &v.section_label {
                     let c = settings.layout(page.number);
-                    if y + c.line() * 0.6 > c.height {
+                    let row_height = body_line_height(&settings, c, c.columns);
+                    let section_size = settings.track_sizes_at(c.size)[0];
+                    if y + row_height * 0.6 > c.height {
                         write_page(dir, &page)?;
                         page = new_page(&settings, page.number + 1);
                         y = 0.;
                     }
-                    let sh = fonts.shape(label, c.hebrew_font, c.size * 0.65, true)?;
+                    let sh = shape_for_print(fonts, label, c.hebrew_font, section_size * 0.65, true)?;
                     page.text.push(Placed {
                         x: page.left - sh.lo,
                         shape: sh,
-                        baseline: settings.top + y + c.size * 0.65,
+                        baseline: settings.top + y + section_size * 0.65,
                         scale_x: 1.,
                         color: [0., 0., 0., 1.],
                     });
-                    y += c.line() * 0.6;
+                    y += row_height * 0.6;
                 }
             }
             append_footnotes(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
@@ -545,16 +667,42 @@ pub fn paginate(
         ];
         let usable = p.width - p.left - p.right;
         for (text, font, rtl, pos) in labels {
-            let mut sh = fonts.shape(&text, font, 9., rtl)?;
-            let max = usable / 3. - 6.;
+            let mut sh = shape_for_print(fonts, &text, font, 9., rtl)?;
+            // Give each footer label its full, non-overlapping third before
+            // shrinking it; the old 6 pt buffer rejected valid narrow pages.
+            let max = usable / 3.;
             if sh.width() > max {
-                sh = fonts.shape(&text, font, (9. * max / sh.width()).max(4.), rtl)?;
+                sh = shape_for_print(fonts, &text, font, (9. * max / sh.width()).max(4.), rtl)?;
             }
             while sh.width() > max && sh.size > 4.01 {
-                sh = fonts.shape(&text, font, (sh.size - 0.1).max(4.), rtl)?;
+                sh = shape_for_print(fonts, &text, font, (sh.size - 0.1).max(4.), rtl)?;
             }
             if sh.width() > max + 0.01 {
-                return Err("Required footer does not fit this paper and margins; increase the usable width".into());
+                let mut footer_layout = layout;
+                footer_layout.size = sh.size;
+                let mut lines = layout::wrap(&text, font, rtl, fonts, footer_layout, max)?;
+                if lines.is_empty() {
+                    lines.push(sh);
+                }
+                let line_height = footer_layout.size * 1.2;
+                let line_count = lines.len();
+                for (index, line) in lines.into_iter().enumerate() {
+                    let scale = (max / line.width().max(0.01)).min(1.);
+                    let width = line.width() * scale;
+                    let x = match pos {
+                        0 => p.left - line.lo * scale,
+                        1 => p.left + (usable - width) / 2. - line.lo * scale,
+                        _ => p.width - p.right - line.hi * scale,
+                    };
+                    p.text.push(Placed {
+                        shape: line,
+                        x,
+                        baseline: base - (line_count - index - 1) as f32 * line_height,
+                        scale_x: scale,
+                        color: [0., 0., 0., 1.],
+                    });
+                }
+                continue;
             }
             let x = match pos {
                 0 => p.left - sh.lo,
@@ -612,13 +760,15 @@ fn independent_print(
     }
     let mut offsets = [0usize; 3];
     let initial = s.layout(page.number);
-    if *y + initial.line() * 2. > initial.height && !page.text.is_empty() {
+    let initial_line_height = body_line_height(s, initial, visible);
+    if *y + initial_line_height * 2. > initial.height && !page.text.is_empty() {
         write_page(dir, page)?;
         *page = new_page(s, page.number + 1);
         *y = 0.;
     }
     let initial = s.layout(page.number);
-    let mark = fonts.shape(
+    let mark = shape_for_print(
+        fonts,
         v.reference.rsplit(':').next().unwrap_or("?"),
         initial.english_font,
         initial.size * 0.52,
@@ -641,16 +791,20 @@ fn independent_print(
         }
         let mut c = s.layout(page.number);
         c.columns = visible;
-        if *y + c.line() > c.height && !page.text.is_empty() {
+        let mut row_height = body_line_height(s, c, visible);
+        if *y + row_height > c.height && !page.text.is_empty() {
             write_page(dir, page)?;
             *page = new_page(s, page.number + 1);
             *y = 0.;
             c = s.layout(page.number);
             c.columns = visible;
+            row_height = body_line_height(s, c, visible);
         }
-        if c.line() > c.height {
+        if row_height > c.height {
             return Err("Text row exceeds page".into());
         }
+        let track_sizes = s.track_sizes_at(c.size);
+        let row_size = s.largest_visible_track_size(c.size, visible);
         for i in 0..3 {
             if !c.columns[i] || offsets[i] >= texts[i].len() {
                 continue;
@@ -663,6 +817,8 @@ fn independent_print(
             };
             let rtl = i == 0 || (i == 1 && latin_fallback);
             let transliteration = i == 1 && !latin_fallback;
+            let mut lane_config = c;
+            lane_config.size = track_sizes[i];
             let minimum_transliteration_scale = s
                 .transliteration_compression_limit
                 .map_or(0.35, |limit| 1. - limit.min(65) as f32 / 100.);
@@ -675,7 +831,7 @@ fn independent_print(
                         .split_inclusive(char::is_whitespace)
                         .next()
                     {
-                        let word = fonts.shape(first_word, font, c.size, false)?;
+                        let word = shape_for_print(fonts, first_word, font, lane_config.size, false)?;
                         let word_width = word.width().max(word.advance).max(0.01);
                         // Unlimited mode packs ordinary words to a 35% target,
                         // while a single wider word may shrink further.
@@ -688,11 +844,11 @@ fn independent_print(
                 font,
                 rtl,
                 fonts,
-                c,
+                lane_config,
                 wrap_width,
             )?;
             if let Some(sh) = lines.first() {
-                let scale = if transliteration {
+                let mut scale = if transliteration {
                     let required = (c.column() / sh.width().max(0.01)).min(1.);
                     s.transliteration_compression_limit.map_or(required, |limit| {
                         required.max(1. - limit.min(65) as f32 / 100.)
@@ -701,7 +857,11 @@ fn independent_print(
                     1.
                 };
                 if sh.width() * scale > c.column() + 0.01 {
-                    return Err("A source glyph exceeds its print column; reduce text size or increase usable paper width".into());
+                    if single_missing_grapheme(fonts, &sh.text, font, lane_config.size, rtl) {
+                        scale = (c.column() / sh.width().max(0.01)).min(scale);
+                    } else {
+                        return Err("A source glyph exceeds its print column; reduce text size or increase usable paper width".into());
+                    }
                 }
                 offsets[i] += sh.text.len();
                 let filled = if rtl && !texts[i][offsets[i]..].trim_start().is_empty() {
@@ -717,13 +877,13 @@ fn independent_print(
                     } else {
                         -sh.lo * scale
                     },
-                    baseline: s.top + *y + c.size * 1.2,
+                    baseline: s.top + *y + row_size * 1.2,
                     scale_x: scale,
                     color: [0., 0., 0., 1.],
                 });
             }
         }
-        *y += c.line();
+        *y += row_height;
     }
     Ok(())
 }
@@ -732,6 +892,16 @@ pub fn pdf(
     numbers: &[usize],
     fonts: &Fonts,
     cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    pdf_with_size_limit(snapshot, numbers, fonts, cancel, None)
+}
+
+fn pdf_with_size_limit(
+    snapshot: &Snapshot,
+    numbers: &[usize],
+    fonts: &Fonts,
+    cancel: &AtomicBool,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<u8>> {
     snapshot.settings.validate()?;
     let pf: Vec<Font> = fonts
@@ -809,8 +979,11 @@ pub fn pdf(
         page.finish();
     }
     check(cancel)?;
-    doc.finish()
-        .map_err(|e| format!("PDF serialization: {e:?}"))
+    let result = match max_bytes {
+        Some(limit) => doc.finish_with_max_size(limit),
+        None => doc.finish(),
+    };
+    result.map_err(|e| format!("PDF serialization: {e:?}"))
 }
 
 #[cfg(test)]
@@ -897,10 +1070,39 @@ mod tests {
             directory: root.clone(),
             notices: vec![],
         };
+        assert!(pdf_with_size_limit(
+            &snapshot,
+            &[1],
+            f,
+            &AtomicBool::new(false),
+            Some(1)
+        )
+        .is_err());
         let bytes = pdf(&snapshot, &[1], f, &AtomicBool::new(false)).unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(bytes.len() > 1024, "PDF contains the shaped Arabic source glyphs");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn track_sizes_scale_with_page_overrides_and_default_legacy_settings() {
+        let settings = Settings {
+            track_sizes: Some([12., 20., 30.]),
+            overrides: [(2, 36.)].into_iter().collect(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.track_sizes_at(settings.layout(1).size), [12., 20., 30.]);
+        assert_eq!(settings.track_sizes_at(settings.layout(2).size), [24., 40., 48.]);
+
+        let legacy: Settings = serde_json::from_str(r#"{"size":18.0}"#).unwrap();
+        assert_eq!(legacy.track_sizes, None);
+        assert_eq!(legacy.track_sizes_at(36.), [36.; 3]);
+        assert!(Settings {
+            track_sizes: Some([12., 7., 24.]),
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

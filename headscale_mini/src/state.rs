@@ -1,14 +1,17 @@
 //! Only the controller owns this file. Readers receive authenticated public keys.
+#[path = "state/management.rs"]
 mod management;
 use anyhow::{bail, ensure, Context, Result};
+use control_proto::admin::BrowserId;
 use peer_wire::Peer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "hermit"))]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     net::SocketAddr,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,10 +23,12 @@ const MAX_STATE_BYTES: usize = 512 * 1024;
 const MAX_SERIALS: usize = 2048;
 const MAX_REVOKED_NODES: usize = 2048;
 const MAX_INVITES: usize = 253;
-// Match the signed Reader profile. A cached node is authenticated separately
-// and can reconnect after its one-use enrollment ticket has expired.
-const INVITE_LIFETIME: u64 = 365 * 86400;
+const MAX_BROWSER_CREDENTIALS: usize = 1024;
+const MAX_BROWSER_INVITE_LIFETIME: u64 = 90 * 24 * 60 * 60;
+const MAX_BROWSER_SESSION_LIFETIME: u64 = 365 * 24 * 60 * 60;
 const MAX_DISCOVERY_KEY_BYTES: usize = 256;
+const BROWSER_INVITE_PREFIX: &str = "browser-invite-";
+const BROWSER_SESSION_PREFIX: &str = "browser-session-";
 /// Distinguish a rejected bearer from an uncertain storage/transport outcome.
 #[derive(Debug)]
 pub struct InviteRejected;
@@ -108,11 +113,23 @@ struct Records {
     invites: Vec<Key>,
     serials: Vec<SerialRecord>,
     revoked_nodes: Vec<Key>,
+    browser_credentials: Vec<BrowserCredentialRecord>,
 }
 
-// HSM1 is the pre-serial state layout. Keep its exact schema for a one-time,
-// checkpointed migration instead of making new readers guess at old bytes.
-#[derive(Deserialize)]
+// Keep each legacy layout exact. Postcard encodes structs positionally, so
+// adding fields to Records must use an explicit migration rather than asking a
+// new decoder to infer the shape of old bytes.
+#[derive(Serialize, Deserialize)]
+struct Hsm2Records {
+    magic: [u8; 4],
+    generation: u64,
+    devices: Vec<Device>,
+    invites: Vec<Key>,
+    serials: Vec<SerialRecord>,
+    revoked_nodes: Vec<Key>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Hsm1Records {
     magic: [u8; 4],
     generation: u64,
@@ -135,6 +152,59 @@ struct SerialRecord {
     discovery_key: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct BrowserCredentialRecord {
+    invite_id: BrowserId,
+    invite_digest: Key,
+    issued_at: u64,
+    expires_at: u64,
+    redeemed_at: Option<u64>,
+    revoked_at: Option<u64>,
+    session: Option<BrowserSessionRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BrowserSessionRecord {
+    id: BrowserId,
+    digest: Key,
+    issued_at: u64,
+    expires_at: u64,
+    revoked_at: Option<u64>,
+}
+
+/// A newly issued PWA invitation. The token is returned only at issuance; the
+/// Registry persists only its SHA-256 digest.
+#[derive(Debug, Serialize)]
+pub struct BrowserInvite {
+    pub id: String,
+    pub token: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+/// Public browser-invite metadata. It never contains the invite digest.
+#[derive(Debug, Serialize)]
+pub struct BrowserInviteInfo {
+    pub id: String,
+    pub status: &'static str,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub redeemed_at: Option<u64>,
+    pub revoked_at: Option<u64>,
+    pub session_id: Option<String>,
+}
+
+/// Public browser-session metadata. It never contains the session digest.
+#[derive(Debug, Serialize)]
+pub struct BrowserSessionInfo {
+    pub id: String,
+    pub status: &'static str,
+    pub invite_id: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub revoked_at: Option<u64>,
+}
+
 #[derive(Serialize)]
 pub struct SerialInfo {
     pub serial: String,
@@ -154,18 +224,32 @@ pub struct Registry {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("new");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    File::open(path.parent().context("no directory")?)?.sync_all()?;
+    #[cfg(target_os = "hermit")]
+    {
+        // Hermit's current Uhyve filesystem does not implement rename. Write
+        // the mapped file in place; callers that persist mutable state must
+        // commit it through raw::checkpoint before acknowledging the change.
+        // Uhyve opens the production state mapping with host=sync, and attach
+        // restores the last committed slot before this file is read again.
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(data)?;
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        let tmp = path.with_extension("new");
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut f = options.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(path.parent().context("no directory")?)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -190,6 +274,89 @@ fn serial_from_text(value: &str) -> Result<Serial> {
     Ok(serial)
 }
 
+const BROWSER_INVITE_ID_PREFIX: &str = "bi-";
+const BROWSER_SESSION_ID_PREFIX: &str = "bs-";
+
+fn browser_id_text(prefix: &str, id: &BrowserId) -> String {
+    format!("{prefix}{}", hex::encode_upper(id))
+}
+
+fn browser_id_from_text(value: &str, prefix: &str) -> Result<BrowserId> {
+    ensure!(
+        value.len() == prefix.len() + 32
+            && value.starts_with(prefix)
+            && value[prefix.len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)),
+        "invalid browser credential id"
+    );
+    let mut id = [0; 16];
+    hex::decode_to_slice(&value[prefix.len()..], &mut id)
+        .context("invalid browser credential id")?;
+    Ok(id)
+}
+
+fn browser_token_digest(value: &str, prefix: &str) -> Result<Key> {
+    ensure!(
+        value.len() == prefix.len() + 64
+            && value.starts_with(prefix)
+            && value[prefix.len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "invalid browser credential"
+    );
+    Ok(Sha256::digest(value.as_bytes()).into())
+}
+
+fn random_browser_id() -> Result<BrowserId> {
+    let value = random()?;
+    Ok(value[..16].try_into().expect("fixed browser id prefix"))
+}
+
+fn browser_invite_info(record: &BrowserCredentialRecord, now: u64) -> BrowserInviteInfo {
+    BrowserInviteInfo {
+        id: browser_id_text(BROWSER_INVITE_ID_PREFIX, &record.invite_id),
+        status: if record.revoked_at.is_some() {
+            "revoked"
+        } else if record.session.is_some() {
+            "redeemed"
+        } else if now >= record.expires_at {
+            "expired"
+        } else {
+            "issued"
+        },
+        issued_at: record.issued_at,
+        expires_at: record.expires_at,
+        redeemed_at: record.redeemed_at,
+        revoked_at: record.revoked_at,
+        session_id: record
+            .session
+            .as_ref()
+            .map(|session| browser_id_text(BROWSER_SESSION_ID_PREFIX, &session.id)),
+    }
+}
+
+fn browser_session_info(
+    credential: &BrowserCredentialRecord,
+    session: &BrowserSessionRecord,
+    now: u64,
+) -> BrowserSessionInfo {
+    BrowserSessionInfo {
+        id: browser_id_text(BROWSER_SESSION_ID_PREFIX, &session.id),
+        status: if credential.revoked_at.is_some() || session.revoked_at.is_some() {
+            "revoked"
+        } else if now >= session.expires_at {
+            "expired"
+        } else {
+            "active"
+        },
+        invite_id: browser_id_text(BROWSER_INVITE_ID_PREFIX, &credential.invite_id),
+        issued_at: session.issued_at,
+        expires_at: session.expires_at,
+        revoked_at: session.revoked_at.or(credential.revoked_at),
+    }
+}
+
 pub fn device_id(key: &Key) -> String {
     let digest = Sha256::digest(key);
     hex::encode_upper(&digest[..12])
@@ -201,7 +368,7 @@ fn unix_seconds() -> Result<u64> {
 
 fn validate_records(records: &Records) -> Result<()> {
     ensure!(
-        records.magic == *b"HSM2"
+        records.magic == *b"HSM3"
             && records.generation > 0
             && records.devices.len() <= 253
             && records.invites.len() <= MAX_INVITES
@@ -277,7 +444,88 @@ fn validate_records(records: &Records) -> Result<()> {
             "invalid invitation table"
         );
     }
+    ensure!(
+        records.browser_credentials.len() <= MAX_BROWSER_CREDENTIALS,
+        "browser credential table is full"
+    );
+    for (i, credential) in records.browser_credentials.iter().enumerate() {
+        let has_session = credential.session.is_some();
+        ensure!(
+            credential.invite_id != [0; 16]
+                && credential.invite_digest != [0; 32]
+                && credential.expires_at > credential.issued_at
+                && credential.expires_at - credential.issued_at <= MAX_BROWSER_INVITE_LIFETIME
+                && credential.redeemed_at.is_some() == has_session
+                && credential.redeemed_at.map_or(true, |redeemed| {
+                    redeemed >= credential.issued_at && redeemed < credential.expires_at
+                })
+                && credential.revoked_at.map_or(true, |revoked| {
+                    revoked >= credential.issued_at
+                        && credential
+                            .redeemed_at
+                            .map_or(true, |redeemed| revoked >= redeemed)
+                })
+                && !records.browser_credentials[..i].iter().any(|other| {
+                    other.invite_id == credential.invite_id
+                        || other
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.id == credential.invite_id)
+                        || other.invite_digest == credential.invite_digest
+                        || other
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.digest == credential.invite_digest)
+                })
+                && !records.invites.contains(&credential.invite_digest)
+                && !records
+                    .serials
+                    .iter()
+                    .any(|serial| serial.digest == credential.invite_digest),
+            "invalid browser invitation table"
+        );
+        if let Some(session) = &credential.session {
+            ensure!(
+                session.id != [0; 16]
+                    && session.id != credential.invite_id
+                    && session.digest != [0; 32]
+                    && session.digest != credential.invite_digest
+                    && session.issued_at == credential.redeemed_at.unwrap()
+                    && session.expires_at > session.issued_at
+                    && session.expires_at - session.issued_at <= MAX_BROWSER_SESSION_LIFETIME
+                    && session
+                        .revoked_at
+                        .map_or(true, |revoked| revoked >= session.issued_at)
+                    && credential.revoked_at == session.revoked_at
+                    && !records.browser_credentials[..i].iter().any(|other| {
+                        other.invite_id == session.id
+                            || other.invite_digest == session.digest
+                            || other.session.as_ref().is_some_and(|other_session| {
+                                other_session.digest == session.digest
+                                    || other_session.id == session.id
+                            })
+                    })
+                    && !records.invites.contains(&session.digest)
+                    && !records
+                        .serials
+                        .iter()
+                        .any(|serial| serial.digest == session.digest),
+                "invalid browser session table"
+            );
+        }
+    }
     Ok(())
+}
+
+fn checkpoint_migration(path: &Path, records: Records, from: &str) -> Result<Records> {
+    validate_records(&records)?;
+    let migrated = postcard::to_allocvec(&records)?;
+    ensure!(migrated.len() <= MAX_STATE_BYTES, "invalid state size");
+    atomic_write(path, &migrated).with_context(|| format!("migrating {from} registry"))?;
+    crate::raw::checkpoint().with_context(|| {
+        format!("{from} migration checkpoint outcome is uncertain; restart required")
+    })?;
+    Ok(records)
 }
 
 fn revoke_node(records: &mut Records, key: Key, at: u64) -> Result<()> {
@@ -344,12 +592,6 @@ fn bind_invite(records: &mut Records, digest: Key, key: Key, at: u64) -> Result<
         serial.enrolled_at.is_none() && serial.device_key.is_none() && serial.revoked_at.is_none(),
         "invitation serial is unavailable"
     );
-    if serial
-        .issued_at
-        .is_some_and(|issued| at.saturating_sub(issued) >= INVITE_LIFETIME)
-    {
-        return Err(InviteRejected.into());
-    }
     records.invites.swap_remove(invite_index);
     serial.enrolled_at = Some(at);
     serial.device_key = Some(key);
@@ -359,11 +601,16 @@ fn bind_invite(records: &mut Records, digest: Key, key: Key, at: u64) -> Result<
 impl Registry {
     pub fn open(dir: &Path, init: bool) -> Result<Self> {
         let path = dir.join("registry.postcard");
+        #[cfg(not(target_os = "hermit"))]
         let lock = File::open(dir)?;
+        #[cfg(target_os = "hermit")]
+        let lock = File::open(&path)?;
+        #[cfg(not(target_os = "hermit"))]
         ensure!(
             lock.metadata()?.permissions().mode() & 0o077 == 0,
             "private state directory must have mode 0700"
         );
+        #[cfg(not(target_os = "hermit"))]
         lock.try_lock().context("state already in use")?;
         let db = if init {
             ensure!(
@@ -375,12 +622,13 @@ impl Registry {
                 "state exists"
             );
             let records = Records {
-                magic: *b"HSM2",
+                magic: *b"HSM3",
                 generation: 1,
                 devices: Vec::new(),
                 invites: Vec::new(),
                 serials: Vec::new(),
                 revoked_nodes: Vec::new(),
+                browser_credentials: Vec::new(),
             };
             validate_records(&records)?;
             atomic_write(&dir.join("noise.key"), &random()?)?;
@@ -395,16 +643,32 @@ impl Registry {
                 "invalid state size"
             );
             let bytes = fs::read(&path)?;
-            if bytes.starts_with(b"HSM2") {
+            if bytes.starts_with(b"HSM3") {
                 let (records, rest) = postcard::take_from_bytes::<Records>(&bytes)?;
                 ensure!(rest.is_empty(), "invalid state");
                 validate_records(&records)?;
                 records
+            } else if bytes.starts_with(b"HSM2") {
+                let (legacy, rest) = postcard::take_from_bytes::<Hsm2Records>(&bytes)?;
+                ensure!(rest.is_empty() && legacy.magic == *b"HSM2", "invalid state");
+                checkpoint_migration(
+                    &path,
+                    Records {
+                        magic: *b"HSM3",
+                        generation: legacy.generation,
+                        devices: legacy.devices,
+                        invites: legacy.invites,
+                        serials: legacy.serials,
+                        revoked_nodes: legacy.revoked_nodes,
+                        browser_credentials: Vec::new(),
+                    },
+                    "HSM2",
+                )?
             } else {
                 let (legacy, rest) = postcard::take_from_bytes::<Hsm1Records>(&bytes)?;
                 ensure!(rest.is_empty() && legacy.magic == *b"HSM1", "invalid state");
                 let records = Records {
-                    magic: *b"HSM2",
+                    magic: *b"HSM3",
                     generation: legacy.generation,
                     devices: legacy.devices,
                     invites: legacy.invites.clone(),
@@ -423,14 +687,9 @@ impl Registry {
                         })
                         .collect(),
                     revoked_nodes: Vec::new(),
+                    browser_credentials: Vec::new(),
                 };
-                validate_records(&records)?;
-                let migrated = postcard::to_allocvec(&records)?;
-                ensure!(migrated.len() <= MAX_STATE_BYTES, "invalid state size");
-                atomic_write(&path, &migrated).context("migrating HSM1 registry")?;
-                crate::raw::checkpoint()
-                    .context("HSM1 migration checkpoint outcome is uncertain; restart required")?;
-                records
+                checkpoint_migration(&path, records, "HSM1")?
             }
         };
         Ok(Self {
@@ -548,6 +807,320 @@ impl Registry {
             device_key: None,
             discovery_key: discovery_key.map(str::to_owned),
         });
+        self.commit(next, false)
+    }
+
+    /// Issue a purpose-separated PWA invite. The caller chooses a lifetime up
+    /// to 90 days. Its random bearer is returned once; only a digest is stored.
+    pub fn issue_browser_invite(&mut self, lifetime_seconds: u64) -> Result<BrowserInvite> {
+        self.issue_browser_invite_at(lifetime_seconds, unix_seconds()?)
+    }
+
+    fn issue_browser_invite_at(
+        &mut self,
+        lifetime_seconds: u64,
+        now: u64,
+    ) -> Result<BrowserInvite> {
+        self.ensure_healthy()?;
+        ensure!(
+            (1..=MAX_BROWSER_INVITE_LIFETIME).contains(&lifetime_seconds),
+            "invalid browser invitation lifetime"
+        );
+        ensure!(
+            self.db.browser_credentials.len() < MAX_BROWSER_CREDENTIALS,
+            "browser credential metadata is full"
+        );
+        let expires_at = now
+            .checked_add(lifetime_seconds)
+            .context("browser invitation expiry exhausted")?;
+        let mut unique = None;
+        for _ in 0..8 {
+            let token = format!("{BROWSER_INVITE_PREFIX}{}", hex::encode(random()?));
+            let digest: Key = Sha256::digest(token.as_bytes()).into();
+            let id = random_browser_id()?;
+            if self.db.browser_credentials.iter().any(|record| {
+                record.invite_id == id
+                    || record
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == id)
+                    || record.invite_digest == digest
+                    || record
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.digest == digest)
+            }) || self.db.invites.contains(&digest)
+                || self.db.serials.iter().any(|record| record.digest == digest)
+            {
+                continue;
+            }
+            unique = Some((id, token, digest));
+            break;
+        }
+        let (id, token, digest) =
+            unique.context("could not allocate a unique browser invitation")?;
+        let mut next = self.db.clone();
+        next.browser_credentials.push(BrowserCredentialRecord {
+            invite_id: id,
+            invite_digest: digest,
+            issued_at: now,
+            expires_at,
+            redeemed_at: None,
+            revoked_at: None,
+            session: None,
+        });
+        // Browser credential changes persist with the registry but do not
+        // change the WireGuard peer-table generation.
+        self.commit(next, false)?;
+        Ok(BrowserInvite {
+            id: browser_id_text(BROWSER_INVITE_ID_PREFIX, &id),
+            token,
+            issued_at: now,
+            expires_at,
+        })
+    }
+
+    /// Atomically spend a browser invite and bind it to a client-generated
+    /// session token. The session token doubles as a stable retry identity: a
+    /// repeated exchange with the same invite and token returns the same
+    /// session, while a different token cannot claim a spent invite.
+    pub fn redeem_browser_invite(
+        &mut self,
+        invite_token: &str,
+        session_token: &str,
+        session_lifetime_seconds: u64,
+    ) -> Result<BrowserSessionInfo> {
+        self.redeem_browser_invite_at(
+            invite_token,
+            session_token,
+            session_lifetime_seconds,
+            unix_seconds()?,
+        )
+    }
+
+    fn redeem_browser_invite_at(
+        &mut self,
+        invite_token: &str,
+        session_token: &str,
+        session_lifetime_seconds: u64,
+        now: u64,
+    ) -> Result<BrowserSessionInfo> {
+        self.ensure_healthy()?;
+        let invite_digest = browser_token_digest(invite_token, BROWSER_INVITE_PREFIX)
+            .map_err(|_| anyhow::Error::new(InviteRejected))?;
+        let session_digest = browser_token_digest(session_token, BROWSER_SESSION_PREFIX)
+            .map_err(|_| anyhow::Error::new(InviteRejected))?;
+        let index = self
+            .db
+            .browser_credentials
+            .iter()
+            .position(|record| bool::from(record.invite_digest.ct_eq(&invite_digest)))
+            .ok_or(InviteRejected)?;
+        let credential = &self.db.browser_credentials[index];
+        if let Some(session) = &credential.session {
+            if bool::from(session.digest.ct_eq(&session_digest))
+                && credential.revoked_at.is_none()
+                && session.revoked_at.is_none()
+                && now < session.expires_at
+            {
+                return Ok(browser_session_info(credential, session, now));
+            }
+            return Err(InviteRejected.into());
+        }
+        if credential.revoked_at.is_some() || now >= credential.expires_at {
+            return Err(InviteRejected.into());
+        }
+        ensure!(
+            (1..=MAX_BROWSER_SESSION_LIFETIME).contains(&session_lifetime_seconds),
+            "invalid browser session lifetime"
+        );
+        if self.db.browser_credentials.iter().any(|record| {
+            bool::from(record.invite_digest.ct_eq(&session_digest))
+                || record
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| bool::from(session.digest.ct_eq(&session_digest)))
+        }) || self
+            .db
+            .invites
+            .iter()
+            .any(|digest| bool::from(digest.ct_eq(&session_digest)))
+            || self
+                .db
+                .serials
+                .iter()
+                .any(|record| bool::from(record.digest.ct_eq(&session_digest)))
+        {
+            return Err(InviteRejected.into());
+        }
+        let expires_at = now
+            .checked_add(session_lifetime_seconds)
+            .context("browser session expiry exhausted")?;
+        let mut session_id = None;
+        for _ in 0..8 {
+            let candidate = random_browser_id()?;
+            if !self.db.browser_credentials.iter().any(|record| {
+                record.invite_id == candidate
+                    || record
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == candidate)
+            }) {
+                session_id = Some(candidate);
+                break;
+            }
+        }
+        let session_id = session_id.context("could not allocate a unique browser session id")?;
+        let mut next = self.db.clone();
+        let credential = &mut next.browser_credentials[index];
+        credential.redeemed_at = Some(now);
+        credential.session = Some(BrowserSessionRecord {
+            id: session_id,
+            digest: session_digest,
+            issued_at: now,
+            expires_at,
+            revoked_at: None,
+        });
+        self.commit(next, false)?;
+        let credential = &self.db.browser_credentials[index];
+        Ok(browser_session_info(
+            credential,
+            credential
+                .session
+                .as_ref()
+                .context("browser session missing after commit")?,
+            now,
+        ))
+    }
+
+    /// Return active session metadata for a bearer, without exposing its digest.
+    pub fn lookup_browser_session(&self, token: &str) -> Result<Option<BrowserSessionInfo>> {
+        self.lookup_browser_session_at(token, unix_seconds()?)
+    }
+
+    /// Return the durable state of a known session bearer. This lets an HTTP
+    /// adapter distinguish an expired credential from one explicitly revoked.
+    pub fn lookup_browser_session_status(&self, token: &str) -> Result<Option<BrowserSessionInfo>> {
+        self.lookup_browser_session_status_at(token, unix_seconds()?)
+    }
+
+    fn lookup_browser_session_at(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<Option<BrowserSessionInfo>> {
+        Ok(self
+            .lookup_browser_session_status_at(token, now)?
+            .filter(|session| session.status == "active"))
+    }
+
+    fn lookup_browser_session_status_at(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<Option<BrowserSessionInfo>> {
+        self.ensure_healthy()?;
+        let Ok(digest) = browser_token_digest(token, BROWSER_SESSION_PREFIX) else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .browser_credentials
+            .iter()
+            .find(|credential| {
+                credential
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| bool::from(session.digest.ct_eq(&digest)))
+            })
+            .and_then(|credential| {
+                let session = credential.session.as_ref()?;
+                Some(browser_session_info(credential, session, now))
+            }))
+    }
+
+    pub fn list_browser_invites(&self) -> Result<Vec<BrowserInviteInfo>> {
+        self.ensure_healthy()?;
+        let now = unix_seconds()?;
+        let mut invites: Vec<_> = self
+            .db
+            .browser_credentials
+            .iter()
+            .map(|record| browser_invite_info(record, now))
+            .collect();
+        invites.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(invites)
+    }
+
+    pub fn list_browser_sessions(&self) -> Result<Vec<BrowserSessionInfo>> {
+        self.ensure_healthy()?;
+        let now = unix_seconds()?;
+        let mut sessions: Vec<_> = self
+            .db
+            .browser_credentials
+            .iter()
+            .filter_map(|credential| {
+                credential
+                    .session
+                    .as_ref()
+                    .map(|session| browser_session_info(credential, session, now))
+            })
+            .collect();
+        sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(sessions)
+    }
+
+    /// Revoke the invite and, if redeemed, the browser session it created.
+    pub fn revoke_browser_invite(&mut self, value: &str) -> Result<()> {
+        self.ensure_healthy()?;
+        let id = browser_id_from_text(value, BROWSER_INVITE_ID_PREFIX)?;
+        let index = self
+            .db
+            .browser_credentials
+            .iter()
+            .position(|record| record.invite_id == id)
+            .context("unknown browser invitation")?;
+        if self.db.browser_credentials[index].revoked_at.is_some() {
+            return Ok(());
+        }
+        let revoked_at = unix_seconds()?;
+        let mut next = self.db.clone();
+        let credential = &mut next.browser_credentials[index];
+        credential.revoked_at = Some(revoked_at);
+        if let Some(session) = &mut credential.session {
+            session.revoked_at = Some(revoked_at);
+        }
+        self.commit(next, false)
+    }
+
+    /// Revoke a browser session and its spent invite so the same exchange
+    /// cannot be retried to restore the revoked cookie.
+    pub fn revoke_browser_session(&mut self, value: &str) -> Result<()> {
+        self.ensure_healthy()?;
+        let id = browser_id_from_text(value, BROWSER_SESSION_ID_PREFIX)?;
+        let index = self
+            .db
+            .browser_credentials
+            .iter()
+            .position(|record| {
+                record
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+            })
+            .context("unknown browser session")?;
+        if self.db.browser_credentials[index].revoked_at.is_some() {
+            return Ok(());
+        }
+        let revoked_at = unix_seconds()?;
+        let mut next = self.db.clone();
+        let credential = &mut next.browser_credentials[index];
+        credential.revoked_at = Some(revoked_at);
+        credential
+            .session
+            .as_mut()
+            .context("browser session missing")?
+            .revoked_at = Some(revoked_at);
         self.commit(next, false)
     }
 
@@ -864,6 +1437,7 @@ pub fn update_keys(dir: &Path) -> Result<()> {
     )
 }
 
+#[cfg(not(target_os = "hermit"))]
 pub fn init_hub(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(dir)?;
@@ -892,23 +1466,20 @@ mod tests {
     }
 
     #[test]
-    fn expired_unused_ticket_cannot_enroll_even_without_client_validation() -> Result<()> {
+    fn old_unused_invite_remains_valid_and_is_still_single_use() -> Result<()> {
         let dir = private_dir()?;
         let mut registry = Registry::open(&dir, true)?;
         let token = registry.issue()?;
         let digest: Key = Sha256::digest(token.as_bytes()).into();
         let at = registry.db.serials[0].issued_at.unwrap();
-        let mut on_time = registry.db.clone();
-        bind_invite(&mut on_time, digest, [7; 32], at + INVITE_LIFETIME - 1)?;
-        assert!(on_time.invites.is_empty());
-        let mut late = registry.db.clone();
-        let err = bind_invite(&mut late, digest, [7; 32], at + INVITE_LIFETIME).unwrap_err();
+        registry.db.serials[0].issued_at = Some(at.saturating_sub(10 * 365 * 86400));
+        assert_eq!(
+            registry.register([6; 32], [7; 32], &token)?,
+            [100, 64, 0, 2]
+        );
+        assert!(registry.db.invites.is_empty());
+        let err = bind_invite(&mut registry.db.clone(), digest, [8; 32], at).unwrap_err();
         assert!(err.is::<InviteRejected>());
-        assert_eq!(late.invites.len(), 1);
-        assert_eq!(late.serials[0].enrolled_at, None);
-        registry.db.serials[0].issued_at = Some(at.saturating_sub(INVITE_LIFETIME));
-        assert!(registry.register([6; 32], [7; 32], &token).is_err());
-        assert!(registry.db.devices.is_empty());
         drop(registry);
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -979,7 +1550,220 @@ mod tests {
     }
 
     #[test]
-    fn hsm1_migration_preserves_issued_invite_and_checkpoints_hsm2() -> Result<()> {
+    fn browser_redemption_is_purpose_separated_durable_and_retry_safe() -> Result<()> {
+        let dir = private_dir()?;
+        let mut registry = Registry::open(&dir, true)?;
+        let wireguard_invite = registry.issue()?;
+        registry.register([71; 32], [72; 32], &wireguard_invite)?;
+        let generation = registry.table().0;
+        let now = unix_seconds()?;
+        let invite = registry.issue_browser_invite_at(600, now)?;
+        let session_token = format!("{BROWSER_SESSION_PREFIX}{}", "a".repeat(64));
+
+        assert_eq!(registry.table().0, generation);
+        let wrong_purpose = registry
+            .redeem_browser_invite_at(&wireguard_invite, &session_token, 3600, now + 1)
+            .unwrap_err();
+        assert!(wrong_purpose.is::<InviteRejected>());
+        let wrong_purpose = registry
+            .register([73; 32], [74; 32], &invite.token)
+            .unwrap_err();
+        assert!(wrong_purpose.is::<InviteRejected>());
+        let first =
+            registry.redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 1)?;
+        assert_eq!(first.status, "active");
+        assert_eq!(registry.table().0, generation);
+        let retry =
+            registry.redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 2)?;
+        assert_eq!(retry.id, first.id);
+        assert_eq!(retry.expires_at, first.expires_at);
+        assert_eq!(registry.list_browser_sessions()?.len(), 1);
+
+        let different_retry = format!("{BROWSER_SESSION_PREFIX}{}", "b".repeat(64));
+        let replay = registry
+            .redeem_browser_invite_at(&invite.token, &different_retry, 3600, now + 2)
+            .unwrap_err();
+        assert!(replay.is::<InviteRejected>());
+        assert!(registry
+            .lookup_browser_session_at(&session_token, now + 2)?
+            .is_some());
+        assert!(registry
+            .lookup_browser_session_at(&different_retry, now + 2)?
+            .is_none());
+
+        let bytes = fs::read(dir.join("registry.postcard"))?;
+        assert!(!bytes
+            .windows(invite.token.len())
+            .any(|window| window == invite.token.as_bytes()));
+        assert!(!bytes
+            .windows(session_token.len())
+            .any(|window| window == session_token.as_bytes()));
+        assert!(bytes.starts_with(b"HSM3"));
+        drop(registry);
+
+        let mut restored = Registry::open(&dir, false)?;
+        let recovered = restored
+            .lookup_browser_session_at(&session_token, now + 3)?
+            .unwrap();
+        assert_eq!(recovered.id, first.id);
+        let retry_after_restart =
+            restored.redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 3)?;
+        assert_eq!(retry_after_restart.id, first.id);
+        assert_eq!(restored.table().0, generation);
+        drop(restored);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn browser_invite_and_session_expiry_and_revocation_persist() -> Result<()> {
+        let dir = private_dir()?;
+        let mut registry = Registry::open(&dir, true)?;
+        let now = unix_seconds()?.saturating_sub(60);
+        let expired = registry.issue_browser_invite_at(10, now)?;
+        let expired_session = format!("{BROWSER_SESSION_PREFIX}{}", "c".repeat(64));
+        assert!(registry
+            .redeem_browser_invite_at(&expired.token, &expired_session, 30, now + 10)
+            .unwrap_err()
+            .is::<InviteRejected>());
+        assert!(registry.list_browser_sessions()?.is_empty());
+        let expired_info = registry
+            .list_browser_invites()?
+            .into_iter()
+            .find(|item| item.id == expired.id)
+            .unwrap();
+        assert_eq!(expired_info.status, "expired");
+
+        let generation = registry.table().0;
+        let invite = registry.issue_browser_invite_at(600, now)?;
+        let session_token = format!("{BROWSER_SESSION_PREFIX}{}", "d".repeat(64));
+        let session =
+            registry.redeem_browser_invite_at(&invite.token, &session_token, 20, now + 1)?;
+        assert_eq!(
+            registry
+                .lookup_browser_session_status_at(&session_token, now + 20)?
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert!(registry
+            .lookup_browser_session_at(&session_token, now + 20)?
+            .is_some());
+        assert_eq!(
+            registry
+                .lookup_browser_session_status_at(&session_token, now + 21)?
+                .unwrap()
+                .status,
+            "expired"
+        );
+        assert!(registry
+            .lookup_browser_session_at(&session_token, now + 21)?
+            .is_none());
+
+        registry.revoke_browser_session(&session.id)?;
+        assert!(registry.lookup_browser_session(&session_token)?.is_none());
+        assert_eq!(
+            registry
+                .lookup_browser_session_status(&session_token)?
+                .unwrap()
+                .status,
+            "revoked"
+        );
+        assert_eq!(registry.table().0, generation);
+        assert!(registry
+            .redeem_browser_invite_at(&invite.token, &session_token, 20, now + 2)
+            .unwrap_err()
+            .is::<InviteRejected>());
+        let revoked = registry.list_browser_sessions()?.remove(0);
+        assert_eq!(revoked.status, "revoked");
+        drop(registry);
+
+        let mut restored = Registry::open(&dir, false)?;
+        assert!(restored.lookup_browser_session(&session_token)?.is_none());
+        assert_eq!(
+            restored
+                .lookup_browser_session_status(&session_token)?
+                .unwrap()
+                .status,
+            "revoked"
+        );
+        assert_eq!(
+            restored.list_browser_sessions()?.remove(0).status,
+            "revoked"
+        );
+        let invite_info = restored
+            .list_browser_invites()?
+            .into_iter()
+            .find(|item| item.id == invite.id)
+            .unwrap();
+        assert_eq!(invite_info.status, "revoked");
+        assert!(restored.revoke_browser_session(&session.id).is_ok());
+        drop(restored);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn revoking_browser_invite_revokes_its_session_and_blocks_retry() -> Result<()> {
+        let dir = private_dir()?;
+        let mut registry = Registry::open(&dir, true)?;
+        let now = unix_seconds()?.saturating_sub(60);
+        let invite = registry.issue_browser_invite_at(600, now)?;
+        let session_token = format!("{BROWSER_SESSION_PREFIX}{}", "e".repeat(64));
+        let session =
+            registry.redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 1)?;
+        registry.revoke_browser_invite(&invite.id)?;
+        assert!(registry.lookup_browser_session(&session_token)?.is_none());
+        assert_eq!(registry.list_browser_invites()?[0].status, "revoked");
+        assert_eq!(registry.list_browser_sessions()?[0].status, "revoked");
+        assert!(registry
+            .redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 2)
+            .unwrap_err()
+            .is::<InviteRejected>());
+        drop(registry);
+
+        let mut restored = Registry::open(&dir, false)?;
+        assert!(restored.lookup_browser_session(&session_token)?.is_none());
+        assert_eq!(restored.list_browser_sessions()?[0].status, "revoked");
+        assert!(restored.revoke_browser_invite(&invite.id).is_ok());
+        assert!(restored.revoke_browser_session(&session.id).is_ok());
+        drop(restored);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_browser_redemption_is_poisoned_then_retryable_after_reopen() -> Result<()> {
+        let dir = private_dir()?;
+        let mut registry = Registry::open(&dir, true)?;
+        let now = unix_seconds()?;
+        let invite = registry.issue_browser_invite_at(600, now)?;
+        let session_token = format!("{BROWSER_SESSION_PREFIX}{}", "f".repeat(64));
+
+        let mut recovery = registry.monitor_writes();
+        crate::raw::fail_next_checkpoint_for_test();
+        assert!(registry
+            .redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 1)
+            .is_err());
+        assert_eq!(recovery.try_recv(), Ok(()));
+        assert!(registry
+            .redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 2)
+            .is_err());
+        drop(registry);
+
+        let mut restored = Registry::open(&dir, false)?;
+        let recovered =
+            restored.redeem_browser_invite_at(&invite.token, &session_token, 3600, now + 2)?;
+        assert_eq!(restored.list_browser_sessions()?.len(), 1);
+        assert_eq!(restored.list_browser_sessions()?[0].id, recovered.id);
+        assert_eq!(restored.table().0, 1);
+        drop(restored);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hsm1_migration_preserves_issued_invite_and_checkpoints_hsm3() -> Result<()> {
         #[derive(Serialize)]
         struct LegacyRecords {
             magic: [u8; 4],
@@ -1008,7 +1792,7 @@ mod tests {
         assert_eq!(issued[0].serial, serial_text(&serial_for_digest(&digest)));
         assert_eq!(issued[0].status, "issued");
         assert_eq!(issued[0].issued_at, None);
-        assert!(fs::read(dir.join("registry.postcard"))?.starts_with(b"HSM2"));
+        assert!(fs::read(dir.join("registry.postcard"))?.starts_with(b"HSM3"));
 
         let machine = [41; 32];
         let node = [42; 32];
@@ -1018,6 +1802,53 @@ mod tests {
         let restored = Registry::open(&dir, false)?;
         assert_eq!(restored.table().1[0].key, node);
         assert_eq!(restored.list_serials()?[0].enrolled_at.is_some(), true);
+        drop(restored);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hsm2_migration_preserves_wireguard_state_and_checkpoints_hsm3() -> Result<()> {
+        let dir = private_dir()?;
+        let mut registry = Registry::open(&dir, true)?;
+        let enrolled = registry.issue()?;
+        let machine = [81; 32];
+        let node = [82; 32];
+        registry.register(machine, node, &enrolled)?;
+        let outstanding = registry.issue()?;
+        let revoked_invite = registry.issue()?;
+        let revoked_node = [83; 32];
+        registry.register([84; 32], revoked_node, &revoked_invite)?;
+        registry.revoke(revoked_node)?;
+        let generation = registry.table().0;
+        let legacy = Hsm2Records {
+            magic: *b"HSM2",
+            generation,
+            devices: registry.db.devices.clone(),
+            invites: registry.db.invites.clone(),
+            serials: registry.db.serials.clone(),
+            revoked_nodes: registry.db.revoked_nodes.clone(),
+        };
+        fs::write(
+            dir.join("registry.postcard"),
+            postcard::to_allocvec(&legacy)?,
+        )?;
+        drop(registry);
+
+        let mut restored = Registry::open(&dir, false)?;
+        assert!(fs::read(dir.join("registry.postcard"))?.starts_with(b"HSM3"));
+        assert_eq!(restored.table().0, generation);
+        assert_eq!(restored.table().1.len(), 1);
+        assert_eq!(restored.table().1[0].key, node);
+        let serials = restored.list_serials()?;
+        assert_eq!(serials.len(), 3);
+        assert!(serials.iter().any(|serial| serial.status == "enrolled"));
+        assert!(serials.iter().any(|serial| serial.status == "revoked"));
+        assert!(serials.iter().any(|serial| serial.status == "issued"));
+        assert_eq!(
+            restored.register([85; 32], [86; 32], &outstanding)?,
+            [100, 64, 0, 3]
+        );
         drop(restored);
         fs::remove_dir_all(dir)?;
         Ok(())

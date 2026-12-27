@@ -17,6 +17,7 @@ final class ConnectionDiagnosticsView extends LinearLayout {
     private final TextView heading, log;
     private final TextView[] labels;
     private final ProgressBar[] bars;
+    private final LinearLayout[] rows;
     private final Button copyLog;
     private final GradientDrawable logBackground = new GradientDrawable();
     private final boolean compact;
@@ -28,18 +29,29 @@ final class ConnectionDiagnosticsView extends LinearLayout {
         steps = ReaderConnectionStatus.Step.values();
         setOrientation(VERTICAL);
         setPadding(dp(12), dp(6), dp(12), dp(8));
-        heading = label(17);
-        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading = compact ? label(17) : ReaderMenu.status(this, "Connection checks", "");
+        if (compact) heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         labels = new TextView[steps.length];
         bars = new ProgressBar[steps.length];
+        rows = new LinearLayout[steps.length];
         for (int i = 0; i < steps.length; i++) {
-            labels[i] = label(13);
-            labels[i].setPadding(0, dp(3), 0, 0);
+            LinearLayout row = new LinearLayout(context);
+            row.setOrientation(VERTICAL);
+            rows[i] = row;
+            addView(row, new LayoutParams(-1, -2));
+            if (compact) {
+                labels[i] = new TextView(context);
+                labels[i].setTextSize(13);
+                labels[i].setPadding(0, dp(3), 0, 0);
+                row.addView(labels[i], new LayoutParams(-1, -2));
+            } else {
+                labels[i] = ReaderMenu.status(row, steps[i].title, "");
+            }
             ProgressBar bar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
             bar.setMax(100);
             bar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             bars[i] = bar;
-            addView(bar, new LayoutParams(-1, dp(6)));
+            row.addView(bar, new LayoutParams(-1, dp(6)));
         }
         log = label(compact ? 11 : 12);
         log.setTextColor(Color.WHITE);
@@ -57,7 +69,13 @@ final class ConnectionDiagnosticsView extends LinearLayout {
         copyLog.setContentDescription("Copy full app debug log");
         addView(copyLog, new LayoutParams(-1, -2));
         copyLog.setVisibility(GONE);
-        if (compact) heading.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (compact) {
+            heading.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            // The compact startup console has no separate transport-status
+            // field, so announce route changes in its connection row.
+            labels[ReaderConnectionStatus.Step.CONNECT.ordinal()]
+                    .setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        }
     }
 
     void update(ReaderConnectionStatus.Snapshot state, AppPalette palette, boolean standardServer) {
@@ -65,30 +83,31 @@ final class ConnectionDiagnosticsView extends LinearLayout {
             logBackground.setColor(palette.panel);
         if (!standardServer) {
             setLabel(heading, "Custom server connection");
-            for (int i = 0; i < steps.length; i++) {
-                labels[i].setVisibility(GONE);
-                bars[i].setVisibility(GONE);
-            }
+            for (LinearLayout row : rows) row.setVisibility(GONE);
             log.setVisibility(GONE);
             copyLog.setVisibility(GONE);
             return;
         }
         int completed = 0;
         for (int step : state.progress) if (step == ReaderConnectionStatus.COMPLETE) completed++;
-        String title = compact ? (state.cachedCatalog ? "Using saved catalog" : "Connecting to library")
-                : "Private connection";
-        setLabel(heading, title + " · " + completed + "/" + steps.length + " steps · "
+        String title = compact ? (state.cachedCatalog ? "Using saved catalog · " : "Connecting to library · ") : "";
+        setLabel(heading, title + completed + "/" + steps.length + " steps · "
                 + ProgressUnits.percent(completed, steps.length) + "%");
         for (int i = 0; i < steps.length; i++) {
             ReaderConnectionStatus.Step step = steps[i];
             int index = step.ordinal(), progress = state.progress[index];
             long elapsed = state.elapsed[index];
-            String label = step.title + " · " + state.labels[index];
+            String label = compact ? step.title + " · " + state.labels[index] : state.labels[index];
             if (progress == ReaderConnectionStatus.COMPLETE) label += " · 100%";
-            if (elapsed >= 100) label += String.format(Locale.ROOT, " · %.1f s", elapsed / 1000.0);
+            // A working connection is polled while a request is in flight.
+            // Keep its live announcement stable instead of speaking a new
+            // elapsed-time value on every progress refresh.
+            if (elapsed >= 100 && !(index == ReaderConnectionStatus.Step.CONNECT.ordinal()
+                    && progress == ReaderConnectionStatus.WORKING)) {
+                label += String.format(Locale.ROOT, " · %.1f s", elapsed / 1000.0);
+            }
             setLabel(labels[i], label);
-            labels[i].setVisibility(VISIBLE);
-            bars[i].setVisibility(VISIBLE);
+            rows[i].setVisibility(VISIBLE);
             bars[i].setProgress(Math.max(0, progress));
         }
         StringBuilder buffer = new StringBuilder();

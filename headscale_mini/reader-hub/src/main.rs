@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 use anyhow::{Result, bail};
+#[cfg(not(target_os = "hermit"))]
+use reader_hub::service_adapter;
 use reader_hub::{catalog, service};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "hermit"))]
+use std::net::{SocketAddr, SocketAddrV6};
 use std::path::Path;
 
 fn serve_args(args: &[String]) -> Option<(&str, &str, &str, &str, Option<&str>)> {
@@ -14,8 +18,46 @@ fn serve_args(args: &[String]) -> Option<(&str, &str, &str, &str, Option<&str>)>
     }
 }
 
+#[cfg(not(target_os = "hermit"))]
+fn serve_adapter_args(args: &[String]) -> Option<(&str, &str, &str, &str, &str, &str, &str)> {
+    match args {
+        [op, keys, root, pin, bind4, adapter_peer, public_v6, stun] if op == "serve-adapter" => {
+            Some((keys, root, pin, bind4, adapter_peer, public_v6, stun))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "hermit"))]
+fn optional_public_v6(value: &str) -> Result<Option<SocketAddrV6>> {
+    if value == "-" {
+        return Ok(None);
+    }
+    match value.parse::<SocketAddr>()? {
+        SocketAddr::V6(address) => Ok(Some(address)),
+        SocketAddr::V4(_) => bail!("PUBLIC_V6 must be an IPv6 socket address or -"),
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(not(target_os = "hermit"))]
+    if let Some((keys, root, pin, bind4, adapter_peer, public_v6, stun)) = serve_adapter_args(&args)
+    {
+        let db = catalog::load_for_adapter(Path::new(root), pin)?;
+        let bind4 = bind4.parse()?;
+        let adapter_peer = adapter_peer.parse()?;
+        let public_v6 = optional_public_v6(public_v6)?;
+        let stun = (stun != "-").then_some(stun);
+        return service_adapter::serve_adapter(
+            Path::new(keys),
+            db,
+            bind4,
+            adapter_peer,
+            public_v6,
+            stun,
+        );
+    }
     if let Some((keys, root, pin, bind4, bind6)) = serve_args(&args) {
         let db = catalog::load(Path::new(root), pin, true)?;
         let bind4 = bind4.parse()?;
@@ -38,7 +80,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "usage: reader-hub verify SNAPSHOT MANIFEST_SHA256 [TARGET ...] | serve KEYS SNAPSHOT MANIFEST_SHA256 BIND_IPV4 [BIND_IPV6]"
+            "usage: reader-hub verify SNAPSHOT MANIFEST_SHA256 [TARGET ...] | serve KEYS SNAPSHOT MANIFEST_SHA256 BIND_IPV4 [BIND_IPV6] | serve-adapter KEYS SNAPSHOT MANIFEST_SHA256 BIND_IPV4 ADAPTER_PEER PUBLIC_V6|- STUN|-"
         ),
     }
 }

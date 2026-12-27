@@ -1,6 +1,6 @@
-//! Narrow, signed commands for the private operator link. Only the hash of an
-//! invite and its public descriptor key cross the VM boundary. The dashboard
-//! creates and retains the bearer locally. A receipt is bound to one command.
+//! Narrow, signed commands for the private operator link. Invitation digests
+//! and public metadata cross the VM boundary; the dashboard creates and
+//! retains each bearer locally. A receipt is bound to one command.
 use crate::{Error, Key, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,13 +9,24 @@ pub const GUEST_PORT: u16 = 9002;
 pub const HOST_PORT: u16 = 9003;
 pub const VALID_FOR: u64 = 60;
 pub type Serial = [u8; 12];
+pub type BrowserId = [u8; 16];
 pub type Descriptor = heapless::String<72>;
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Change {
-    Issue { digest: Key, descriptor: Descriptor },
+    Issue {
+        digest: Key,
+        descriptor: Descriptor,
+    },
     Inspect(Serial),
     Revoke(Serial),
+    BrowserIssue {
+        id: BrowserId,
+        digest: Key,
+        expires_at: u64,
+    },
+    BrowserInspect(BrowserId),
+    BrowserRevoke(BrowserId),
 }
 impl Change {
     pub fn serial(&self) -> Serial {
@@ -26,7 +37,19 @@ impl Change {
                 id
             }
             Self::Inspect(id) | Self::Revoke(id) => *id,
+            Self::BrowserIssue { id, .. } | Self::BrowserInspect(id) | Self::BrowserRevoke(id) => {
+                let mut serial = [0; 12];
+                serial.copy_from_slice(&id[..12]);
+                serial
+            }
         }
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(
+            self,
+            Self::BrowserIssue { .. } | Self::BrowserInspect(_) | Self::BrowserRevoke(_)
+        )
     }
 }
 
@@ -117,5 +140,30 @@ mod tests {
         data[10] ^= 1;
         assert!(Request::verify(&data, &key).is_err());
         assert!(ack.check(&data).is_err());
+    }
+
+    #[test]
+    fn browser_commands_round_trip_with_a_stable_management_id() {
+        let id = [11; 16];
+        let change = Change::BrowserIssue {
+            id,
+            digest: [12; 32],
+            expires_at: 1_900_000_000,
+        };
+        assert!(change.is_browser());
+        assert_eq!(&change.serial()[..], &id[..12]);
+        let command = Request {
+            hub: [1; 32],
+            nonce: [2; 32],
+            expires: 60,
+            change: change.clone(),
+        };
+        let bytes = command.sign(&[3; 32]).unwrap();
+        let verified = Request::verify(&bytes, &crate::public(&[3; 32])).unwrap();
+        assert_eq!(verified.change, change);
+        assert!(verified.check(&[1; 32], 1).is_ok());
+        assert!(Change::BrowserInspect(id).is_browser());
+        assert!(Change::BrowserRevoke(id).is_browser());
+        assert!(!Change::Inspect([0; 12]).is_browser());
     }
 }

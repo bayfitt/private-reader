@@ -72,8 +72,18 @@ fn main() -> Result<()> {
                 file.write_all(code.as_bytes())?;
                 file.sync_all()?;
             }
-            let index = fs::read_to_string(base.join("names.json"))?;
-            ensure!(!index.contains(code), "cleartext invite in console");
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = base.join(format!("reader-operator.db{suffix}"));
+                if path.try_exists()? {
+                    let persisted = fs::read(path)?;
+                    ensure!(
+                        !persisted
+                            .windows(code.len())
+                            .any(|window| window == code.as_bytes()),
+                        "cleartext invite in Turso storage"
+                    );
+                }
+            }
             println!("issued single-use signed invitation, encrypted at rest");
         }
         "inspect" => {}

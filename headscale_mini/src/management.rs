@@ -18,7 +18,8 @@ fn apply(
     app: &Controller,
     command: &Request,
     keys: &watch::Sender<Vec<String>>,
-) -> Result<(Status, u64)> {
+) -> Result<(Status, u64, bool)> {
+    let browser = command.change.is_browser();
     let mut db = app
         .db
         .lock()
@@ -26,7 +27,7 @@ fn apply(
     let status = db.manage(&command.change, &app.config)?;
     let table = db.table();
     let generation = table.0;
-    if !matches!(command.change, Change::Inspect(_)) {
+    if !browser && !matches!(command.change, Change::Inspect(_)) {
         app.updates.send_if_modified(|old| {
             if old.0 == generation {
                 return false;
@@ -43,7 +44,7 @@ fn apply(
             true
         });
     }
-    Ok((status, generation))
+    Ok((status, generation, browser))
 }
 
 async fn serve(
@@ -71,14 +72,14 @@ async fn serve(
         // off the relay and sync tasks. Timeouts never spawn duplicate work.
         let outcome =
             tokio::task::spawn_blocking(move || apply(&controller, &command, &updates)).await;
-        let (status, generation) = match outcome {
+        let (status, generation, browser) = match outcome {
             Ok(Ok(reply)) => reply,
             _ => {
                 eprintln!("headscale_mini: administration could not confirm a durable update");
-                (Status::Unavailable, 0)
+                (Status::Unavailable, 0, false)
             }
         };
-        let applied = generation != 0 && sync::acknowledged(generation);
+        let applied = browser || (generation != 0 && sync::acknowledged(generation));
         let response = Receipt::new(body, status, generation, applied)
             .sign(signer)
             .map_err(|_| anyhow::anyhow!("cannot sign receipt"))?;
@@ -230,13 +231,83 @@ mod tests {
         assert_eq!(rx.borrow().len(), 1);
         let replay = exchange(&host, &issue, &lease, Status::Revoked).await?;
         assert_eq!(replay.generation, revoked.generation);
+        let browser_id = control_proto::admin::BrowserId::from([83; 16]);
+        let browser_digest: Key = Sha256::digest(b"browser invite digest fixture").into();
+        let browser_issue = sign(Change::BrowserIssue {
+            id: browser_id,
+            digest: browser_digest,
+            expires_at: now + 600,
+        });
+        let browser_receipt = exchange(&host, &browser_issue, &lease, Status::Issued).await?;
+        assert!(browser_receipt.hub_applied);
+        assert_eq!(browser_receipt.generation, revoked.generation);
+        assert_eq!(peers.borrow().1.len(), 0);
+        assert_eq!(rx.borrow().len(), 1);
         task.abort();
         let _ = task.await;
         drop(app);
         let mut reopened = Registry::open(&dir, false)?;
         assert_eq!(reopened.list_serials()?[0].status, "revoked");
+        assert_eq!(reopened.list_browser_invites()?.len(), 1);
         assert!(reopened.register(machine, node, &token).is_err());
         drop(reopened);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn browser_management_is_durable_without_peer_or_relay_sync() -> Result<()> {
+        use crate::state::{random, read_key};
+        use control_proto::admin::BrowserId;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = std::env::temp_dir().join(hex::encode(random()?));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let db = Registry::open(&dir, true)?;
+        let generation = db.table().0;
+        let hub = x25519_dalek::x25519([8; 32], x25519_dalek::X25519_BASEPOINT_BYTES);
+        let config = Config {
+            hub_key: format!("nodekey:{}", hex::encode(hub)),
+            endpoint: "203.0.113.2:51820".parse()?,
+            sync_bind: "127.0.0.1:9002".parse()?,
+            sync_hub: "127.0.0.2:9003".parse()?,
+            discovery: vec![format!("descriptor:x25519:{}", "a".repeat(52))],
+            nickname: None,
+        };
+        let (updates, mut peers) = watch::channel(db.table());
+        let (keys, mut subscriptions) = watch::channel(config.discovery.clone());
+        let app = Controller {
+            traversal: crate::rendezvous::channel().0,
+            psk_root: read_key(&dir, "psk-root.key")?,
+            secret: read_key(&dir, "lease.key")?,
+            config,
+            db: Mutex::new(db),
+            updates,
+        };
+        let command = Request {
+            hub,
+            nonce: random()?,
+            expires: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + VALID_FOR,
+            change: Change::BrowserIssue {
+                id: BrowserId::from([71; 16]),
+                digest: random()?,
+                expires_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 600,
+            },
+        };
+
+        let (status, returned_generation, browser) = apply(&app, &command, &keys)?;
+        assert_eq!(status, Status::Issued);
+        assert_eq!(returned_generation, generation);
+        assert!(browser, "browser mutations are acknowledged locally");
+        assert!(!peers.has_changed()?);
+        assert!(!subscriptions.has_changed()?);
+        assert_eq!(app.db.lock().unwrap().table().0, generation);
+
+        drop(app);
+        let restored = Registry::open(&dir, false)?;
+        assert_eq!(restored.table().0, generation);
+        assert_eq!(restored.list_browser_invites()?.len(), 1);
+        drop(restored);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

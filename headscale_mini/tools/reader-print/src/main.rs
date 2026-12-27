@@ -164,13 +164,17 @@ fn serve(mode: &str, pin: &str) -> Result<()> {
             }
         }
     } else {
-        ensure!(mode == "hermit", "listener");
-        // Only the private host-to-unikernel link, inside the isolated namespace.
-        let listener = TcpListener::bind((Ipv4Addr::new(10, 0, 4, 1), 51821))?;
+        let (host, guest) = match mode {
+            "hermit" => (Ipv4Addr::new(10, 0, 4, 1), Ipv4Addr::new(10, 0, 4, 2)),
+            "asterinas" => (Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 15)),
+            _ => anyhow::bail!("invalid print listener mode"),
+        };
+        // This listener is reachable only from the matching guest on the isolated link.
+        let listener = TcpListener::bind((host, 51821))?;
         eprintln!("print worker ready on private link");
         for s in listener.incoming() {
             let s = s?;
-            if s.peer_addr()?.ip() != Ipv4Addr::new(10, 0, 4, 2) {
+            if s.peer_addr()?.ip() != guest {
                 continue;
             }
             s.set_read_timeout(Some(READ_TIME))?;
@@ -184,7 +188,7 @@ fn serve(mode: &str, pin: &str) -> Result<()> {
 }
 fn main() -> Result<()> {
     let mut a = env::args().skip(1);
-    let mode = a.next().context("reader-print unix|hermit PIN")?;
+    let mode = a.next().context("reader-print unix|hermit|asterinas PIN")?;
     let pin = a.next().context("manifest pin")?;
     ensure!(
         a.next().is_none() && pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),

@@ -21,16 +21,61 @@ use tokio::{
 use tor_hscrypto::pk::HsId;
 use wg_link::{Action, Client};
 
+#[cfg(feature = "derp")]
+use control_proto::{relay::valid_wireguard_datagram, routes::DerpRoute};
+#[cfg(feature = "derp")]
+use reader_derp::{
+    node_key_pair_from_private_bytes, node_public_key_from_bytes, DerpTransport, NodePublicKey,
+    PeerSet,
+};
+
 // The WireGuard initiator should rekey after 120 seconds of key age. Only
 // check this at the start of a real request, never on an idle-reader timer.
 const REKEY_AFTER: Duration = Duration::from_secs(120);
+const HANDSHAKE_RETRY: Duration = Duration::from_secs(2);
 
 enum PacketPath {
     Udp(UdpSocket),
     Onion(PacketStream),
+    #[cfg(feature = "derp")]
+    Derp(Box<DerpPath>),
 }
 
-/// A session owns just one connected UDP socket. Dropping it ends all traffic.
+#[cfg(feature = "derp")]
+struct DerpPath {
+    transport: DerpTransport,
+    peer: NodePublicKey,
+    membership: PeerSet,
+}
+
+#[cfg(feature = "derp")]
+impl DerpPath {
+    async fn send(&self, packet: &[u8]) -> Result<()> {
+        ensure!(
+            valid_wireguard_datagram(packet),
+            "invalid DERP WireGuard datagram"
+        );
+        self.transport
+            .send(self.peer, &self.membership, packet)
+            .await?;
+        Ok(())
+    }
+
+    async fn receive(&self) -> Result<Vec<u8>> {
+        loop {
+            match self.transport.recv_from(self.peer, &self.membership).await {
+                Ok(packet) if valid_wireguard_datagram(&packet) => return Ok(packet),
+                Ok(_)
+                | Err(reader_derp::Error::WrongSource)
+                | Err(reader_derp::Error::UnauthorizedSource)
+                | Err(reader_derp::Error::InvalidPacketLength) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+/// A session owns one packet path and its WireGuard state.
 pub struct DirectSession {
     path: PacketPath,
     counters: &'static Counters,
@@ -101,7 +146,7 @@ impl DirectSession {
         expires: u64,
     ) -> Result<Self> {
         let mut session = Self::udp(socket, endpoint, secret, lease, psk, expires).await?;
-        session.handshake().await?;
+        session.handshake(HANDSHAKE_RETRY).await?;
         Ok(session)
     }
 
@@ -195,7 +240,52 @@ impl DirectSession {
             last_link_check: SystemTime::now(),
             next_service: Instant::now(),
         };
-        session.handshake().await?;
+        session.handshake(HANDSHAKE_RETRY).await?;
+        Ok(session)
+    }
+
+    #[cfg(feature = "derp")]
+    pub(crate) async fn dial_derp(
+        lease: &reader_kem::Session,
+        secret: Key,
+        route: &DerpRoute,
+        budget: Duration,
+    ) -> Result<Self> {
+        let mapping = lease.lease;
+        let link = Client::from_signed_mapping(
+            mapping.endpoint,
+            secret,
+            mapping.hub,
+            mapping.assigned.into(),
+            *lease.psk,
+        )?;
+        ensure!(
+            link.node_key() == &mapping.node,
+            "lease does not belong to this device"
+        );
+        let identity = node_key_pair_from_private_bytes(secret);
+        let peer = node_public_key_from_bytes(route.peer);
+        let transport = DerpTransport::connect(identity, &route.url, budget).await?;
+        let mut session = Self {
+            path: PacketPath::Derp(Box::new(DerpPath {
+                transport,
+                peer,
+                membership: PeerSet::single(peer),
+            })),
+            counters: diagnostics::derp(),
+            link,
+            peer: [Peer {
+                key: mapping.node,
+                ip: mapping.assigned,
+            }],
+            buf: vec![0; 65535],
+            endpoint: mapping.endpoint,
+            expires: lease.valid_until(),
+            rekey_at: Instant::now(),
+            last_link_check: SystemTime::now(),
+            next_service: Instant::now(),
+        };
+        session.handshake(HANDSHAKE_RETRY).await?;
         Ok(session)
     }
 
@@ -266,7 +356,7 @@ impl DirectSession {
 
     // The first initiation can race the private peer-table update. Retry
     // packet loss within the caller's dial or request deadline.
-    async fn handshake(&mut self) -> Result<()> {
+    async fn handshake(&mut self, retry_after: Duration) -> Result<()> {
         loop {
             // Advance BoringTun's timers and cookie budget before an idle
             // rekey. The forced initiation supersedes any scheduled one.
@@ -275,7 +365,7 @@ impl DirectSession {
             let initial = self.link.begin_handshake()?.bytes;
             self.send_datagram(initial).await?;
             self.counters.initiations.fetch_add(1, Relaxed);
-            let retry = Instant::now() + Duration::from_secs(2);
+            let retry = Instant::now() + retry_after;
             while let Ok(next) = time::timeout_at(retry, self.process()).await {
                 next?;
                 if self.link.handshake_complete() {
@@ -322,9 +412,15 @@ impl DirectSession {
     /// The caller serializes this with TCP operations, including print requests.
     pub async fn recover_in_place(&mut self, budget: Duration) -> Result<()> {
         self.rekey_at = Instant::now();
+        // Leave room for a retry inside a short direct read deadline.
+        let retry_after = if matches!(self.path, PacketPath::Udp(_)) {
+            (budget / 2).clamp(Duration::from_millis(500), HANDSHAKE_RETRY)
+        } else {
+            HANDSHAKE_RETRY
+        };
         time::timeout(budget, async {
             self.drain_before_rekey().await;
-            self.handshake().await
+            self.handshake(retry_after).await
         })
         .await
         .map_err(|_| anyhow!("WireGuard key refresh timed out"))?
@@ -395,6 +491,8 @@ impl DirectSession {
                     .inspect_err(|e| self.counters.io_error(e))?;
             }
             PacketPath::Onion(stream) => stream.send(packet).await?,
+            #[cfg(feature = "derp")]
+            PacketPath::Derp(path) => path.send(&packet).await?,
         }
         self.counters.sent.fetch_add(1, Relaxed);
         self.counters.sent_bytes.fetch_add(length as u64, Relaxed);
@@ -411,6 +509,8 @@ impl DirectSession {
                 self.buf[..n].to_vec()
             }
             PacketPath::Onion(stream) => stream.receive().await?,
+            #[cfg(feature = "derp")]
+            PacketPath::Derp(path) => path.receive().await?,
         };
         self.counters.received.fetch_add(1, Relaxed);
         self.counters

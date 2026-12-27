@@ -24,7 +24,24 @@ use zeroize::Zeroizing;
 pub(crate) mod enrollment;
 
 static NETWORK: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_CANCEL: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
 const GET_OPERATION_BUDGET: Duration = Duration::from_secs(125);
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn cancel_prefetch(id: u64) {
+    PREFETCH_CANCEL.send_if_modified(|current| {
+        if id <= *current {
+            return false;
+        }
+        *current = id;
+        true
+    });
+}
+
+pub(crate) async fn prefetch_cancelled(id: u64) {
+    let _ = PREFETCH_CANCEL.subscribe().wait_for(|latest| *latest >= id).await;
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NetworkEpoch(u64);
 impl NetworkEpoch {
@@ -47,7 +64,8 @@ fn path_failure(error: &anyhow::Error) -> bool {
             error.to_string().as_str(),
             "virtual TCP connection timed out"
                 | "virtual TCP connection closed before a complete HTTP response"
-                | "virtual TCP response stalled"
+                | "virtual TCP first response byte timed out"
+                | "virtual TCP response body stalled"
                 | "virtual WireGuard receive failed"
                 | "WireGuard link check timed out"
                 | "WireGuard key refresh timed out"
@@ -123,7 +141,7 @@ struct Traffic {
     read_errors: u64,
     reused: u64,
     dial: u64,
-    connected: [u64; 3],
+    connected: [u64; 4],
     retries: u64,
     rekeys: u64,
     authorizations: u64,
@@ -157,7 +175,7 @@ impl Traffic {
         self.reused += u64::from(had_session);
         category
     }
-    fn read_failed(&mut self, error: &anyhow::Error) {
+    fn read_failed(&mut self, error: &anyhow::Error) -> &'static str {
         // Match only our small, typed vocabulary. Never record the error
         // string, which can contain a path, an endpoint or user input.
         let why = match error.to_string().as_str() {
@@ -166,7 +184,8 @@ impl Traffic {
             "Tor WireGuard relay closed" => "Tor relay closed",
             "Tor WireGuard relay backpressure timeout" => "Tor relay send timeout",
             "virtual TCP connection timed out" => "in-tunnel TCP connect timeout",
-            "virtual TCP response stalled" => "in-tunnel response stalled",
+            "virtual TCP first response byte timed out" => "in-tunnel HTTP first-byte timeout",
+            "virtual TCP response body stalled" => "in-tunnel HTTP body stalled",
             "virtual TCP connection closed before a complete HTTP response" => {
                 "in-tunnel TCP closed early"
             }
@@ -176,10 +195,11 @@ impl Traffic {
         };
         self.read_errors += 1;
         self.last_problem = Some((why, Instant::now()));
+        why
     }
     fn report(&self) -> String {
         let [catalog, texts, links, print, updates, other] = self.library;
-        let [ipv6, ipv4, tor] = self.connected;
+        let [ipv6, ipv4, tor, derp] = self.connected;
         let mut out = format!(
             "WireGuard since transport start\n  App requests={} (catalog={catalog}, text={texts}, links={links}, print={print}, updates={updates}, other={other})\n  Started on existing tunnel={} · retries={}\n  In-place key refreshes={}\n  Tunnel connection attempts={} · established={} (IPv6={ipv6}, IPv4={ipv4}, Tor relay={tor}) · failed={}\n  Tor authorization attempts={} · legacy route refreshes={}\n  Tunnel discarded after network change={} · lease expiry={}\n  HTTP responses={} · payload bytes={}\n",
             self.library.iter().sum::<u64>(),
@@ -196,6 +216,9 @@ impl Traffic {
             self.responses,
             self.bytes
         );
+        if derp > 0 {
+            out.push_str(&format!("  DERP relay connections={derp}\n"));
+        }
         out.push_str(&format!("  Route-only Tor assists={} · same-socket recoveries={} · direct probes={} · returned from relay={}\n",
             self.recoveries,self.repaired,self.probes,self.failbacks));
         let [catalog, text, links, print, updates, other] = self.http_errors;
@@ -205,6 +228,7 @@ impl Traffic {
                 let path = match kind {
                     0 => "IPv6 UDP",
                     1 => "IPv4 UDP",
+                    3 => "DERP relay",
                     _ => "Tor relay",
                 };
                 let lease = if expires == u64::MAX {
@@ -412,6 +436,10 @@ fn stage_status(s: Stage) {
         _ => {}
     }
     match s {
+        Stage::TryingNostr => note("Recovering the direct route over Nostr", true),
+        Stage::NostrUnavailable => note("Nostr could not restore the direct route", false),
+        Stage::TryingDerp => note("Connecting to an encrypted DERP relay", true),
+        Stage::DerpUnavailable => note("DERP relay unavailable", false),
         Stage::Recovering(_) => {
             count(|c| c.recoveries += 1);
             note("Tor route refresh · device already enrolled", true);
@@ -448,6 +476,9 @@ fn stage_status(s: Stage) {
         Stage::Connected(Route::TorFallback) => {
             note("Encrypted Tor WireGuard relay handshake complete", false)
         }
+        Stage::Connected(Route::Derp) => {
+            note("Encrypted DERP WireGuard relay handshake complete", false)
+        }
         Stage::Connected(_) => note("WireGuard handshake complete · sealed lease saved", false),
     }
 }
@@ -457,6 +488,8 @@ enum ConnectPhase {
     CachedUdp,
     Registration,
     Recovery,
+    Nostr,
+    Derp,
     DirectUdp,
     TorRelay,
 }
@@ -484,6 +517,10 @@ impl ConnectTiming {
             return;
         };
         let label = match (phase, outcome) {
+            (ConnectPhase::Nostr, ConnectOutcome::Completed) => "Nostr restored direct WireGuard",
+            (ConnectPhase::Nostr, _) => "Nostr route recovery unavailable",
+            (ConnectPhase::Derp, ConnectOutcome::Completed) => "DERP WireGuard handshake completed",
+            (ConnectPhase::Derp, _) => "DERP WireGuard handshake unavailable",
             (ConnectPhase::CachedUdp, ConnectOutcome::Completed) => {
                 "cached UDP handshake completed"
             }
@@ -511,6 +548,17 @@ impl ConnectTiming {
     }
     fn observe(&mut self, stage: Stage) {
         match stage {
+            Stage::TryingNostr => {
+                self.finish(ConnectOutcome::Unavailable);
+                self.start(ConnectPhase::Nostr, "Nostr route recovery started");
+            }
+            Stage::TryingDerp => {
+                self.finish(ConnectOutcome::Unavailable);
+                self.start(ConnectPhase::Derp, "DERP WireGuard handshake started");
+            }
+            Stage::NostrUnavailable | Stage::DerpUnavailable => {
+                self.finish(ConnectOutcome::Unavailable);
+            }
             Stage::Recovering(_) => {
                 self.finish(ConnectOutcome::Unavailable);
                 self.start(ConnectPhase::Recovery, "Tor route refresh started");
@@ -585,6 +633,9 @@ impl ConnectTiming {
             Stage::Connected(Route::TorFallback) => {
                 self.finish(ConnectOutcome::Completed);
             }
+            Stage::Connected(Route::Derp) => {
+                self.finish(ConnectOutcome::Completed);
+            }
             Stage::Connected(_) => {
                 self.finish(ConnectOutcome::Completed);
             }
@@ -614,12 +665,13 @@ impl ConnectTiming {
             Some(ConnectPhase::TorRelay) => ConnectOutcome::Unavailable,
             Some(ConnectPhase::Registration | ConnectPhase::Recovery) => ConnectOutcome::Failed,
             Some(ConnectPhase::CachedUdp | ConnectPhase::DirectUdp) => ConnectOutcome::Unavailable,
+            Some(ConnectPhase::Nostr | ConnectPhase::Derp) => ConnectOutcome::Unavailable,
             None => return,
         };
         self.finish(outcome);
     }
 }
-fn connection_stage(label: &str, elapsed: Option<Duration>) {
+pub(crate) fn connection_stage(label: &str, elapsed: Option<Duration>) {
     let message = if let Some(elapsed) = elapsed {
         let ms = elapsed.as_millis().min(86_400_000);
         format!("Connection stage · {label} · {ms} ms")
@@ -677,6 +729,11 @@ pub struct Transport {
 }
 
 impl Transport {
+    #[cfg(target_os = "android")]
+    pub(crate) fn install_routes(&self, signed: &[u8]) -> Result<()> {
+        self.reader.install_route_config(signed)
+    }
+
     pub fn configure(
         slot: &mut Option<Self>,
         dir: &Path,
@@ -880,7 +937,7 @@ impl Transport {
             }
         };
         self.next_probe =
-            (route == Route::TorFallback).then(|| Instant::now() + Duration::from_secs(3));
+            is_relay(route).then(|| Instant::now() + Duration::from_secs(3));
         self.active_route = Some(route);
         if self.pair.token.is_some() {
             self.pair.clear_token();
@@ -892,6 +949,8 @@ impl Transport {
                 "Tor WireGuard relay · same signed hub membership · Tor active",
                 true,
             );
+        } else if route == Route::Derp {
+            note("DERP WireGuard relay · cached hub membership · Tor off", true);
         } else {
             let family = if direct.endpoint().is_ipv6() {
                 "IPv6"
@@ -908,10 +967,10 @@ impl Transport {
                 true,
             );
         }
-        let transport = if route == Route::TorFallback {
-            2
-        } else {
-            usize::from(direct.endpoint().is_ipv4())
+        let transport = match route {
+            Route::TorFallback => 2,
+            Route::Derp => 3,
+            _ => usize::from(direct.endpoint().is_ipv4()),
         };
         count(|c| {
             c.connected[transport] += 1;
@@ -928,7 +987,11 @@ impl Transport {
         self.next_probe = Some(Instant::now() + Duration::from_secs(15));
         count(|c| c.probes += 1);
         let (response, pending) = {
-            let read = tcp::get(self.session.as_mut().context("no relay")?, target);
+            let read = tcp::get_with_route(
+                self.session.as_mut().context("no relay")?,
+                target,
+                self.active_route,
+            );
             let probe = self.reader.probe_udp(self.pair.endpoints());
             tokio::pin!(read, probe);
             tokio::select! {
@@ -983,8 +1046,9 @@ impl Transport {
 
     /// Prefetch may reuse an authenticated UDP session. It must neither open
     /// a socket nor turn a speculative read into a connection retry.
-    pub async fn prefetch(&mut self, hub: &str, target: &str) -> Result<Vec<u8>> {
+    pub async fn prefetch(&mut self, hub: &str, target: &str, id: u64) -> Result<Vec<u8>> {
         ensure!(hub == self.id(), "unrecognized Reader hub");
+        ensure!(id > *PREFETCH_CANCEL.borrow(), "prefetch canceled");
         ensure!(
             !self.network.changed_since(NETWORK.load(Ordering::Acquire)),
             "network changed"
@@ -997,8 +1061,7 @@ impl Transport {
             .context("no warm direct WireGuard session")?;
         let category = count(|c| c.request(target, true));
         let started = Instant::now();
-        let response =
-            tokio::time::timeout(Duration::from_secs(2), tcp::get(session, target)).await??;
+        let response = tcp::get_prefetch(session, target, id).await?;
         format_response(response, category, started)
     }
 
@@ -1139,7 +1202,7 @@ impl Transport {
                 .await
             }
             None if !force_tor
-                && previous_route == Some(Route::TorFallback)
+                && previous_route.is_some_and(is_relay)
                 // The matching hub keeps the relay's endpoint until it sees
                 // a UDP confirmation. Legacy hubs can migrate on initiation.
                 && self.session.as_ref().is_some_and(|s| s.expires() == u64::MAX)
@@ -1149,10 +1212,10 @@ impl Transport {
                 self.relayed_read(target).await
             }
             None => {
-                tcp::get_with_previous_route(
+                tcp::get_with_route(
                     self.session.as_mut().context("no direct session")?,
                     target,
-                    previous_route,
+                    self.active_route,
                 )
                 .await
             }
@@ -1180,7 +1243,7 @@ impl Transport {
             let mut repaired = false;
             if !attempted_rekey
                 && !force_tor
-                && self.active_route != Some(Route::TorFallback)
+                && !self.active_route.is_some_and(is_relay)
                 && !self.network.changed_since(NETWORK.load(Ordering::Acquire))
                 && let Some(direct) = self.session.as_mut()
                 && direct
@@ -1210,28 +1273,60 @@ impl Transport {
                 }
                 self.network.observe(retry_generation);
             }
-            response = tcp::get(self.session.as_mut().context("no direct session")?, target).await;
+            response = tcp::get_with_route(
+                self.session.as_mut().context("no direct session")?,
+                target,
+                self.active_route,
+            )
+            .await;
         }
-        let Ok(r) = response else {
-            if let Err(error) = &response {
-                let failed = path_failure(error);
-                count(|c| {
-                    c.read_failed(error);
+        let r = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let failed = path_failure(&error);
+                let reason = count(|c| {
+                    let reason = c.read_failed(&error);
                     if failed {
                         c.tunnel = None;
                     }
+                    reason
                 });
                 if failed {
                     self.session = None;
                     self.active_route = None;
                 }
+                connection_stage("HTTP request failed", Some(started.elapsed()));
+                let message = format!("Private read interrupted · {reason}");
+                note(&message, true);
+                bail!(message)
             }
-            connection_stage("HTTP request failed", Some(started.elapsed()));
-            note("WireGuard connected · library request failed", true);
-            bail!("Reader request failed")
         };
         format_response(r, category, started)
     }
+}
+
+#[tokio::test]
+async fn prefetch_cancellation_releases_a_waiter_and_preserves_new_jobs() {
+    let old = 2;
+    let new = 3;
+    let canceled = prefetch_cancelled(old);
+    tokio::pin!(canceled);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut canceled)
+            .await
+            .is_err()
+    );
+    cancel_prefetch(old);
+    tokio::time::timeout(Duration::from_millis(50), canceled)
+        .await
+        .unwrap();
+    cancel_prefetch(1);
+    assert_eq!(*PREFETCH_CANCEL.borrow(), old);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), prefetch_cancelled(new))
+            .await
+            .is_err()
+    );
 }
 
 fn format_response(r: tcp::Response, category: usize, started: Instant) -> Result<Vec<u8>> {
@@ -1265,4 +1360,8 @@ fn format_response(r: tcp::Response, category: usize, started: Instant) -> Resul
     let mut raw=format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.status,r.content_type,r.body.len()).into_bytes();
     raw.extend_from_slice(&r.body);
     Ok(raw)
+}
+
+fn is_relay(route: Route) -> bool {
+    matches!(route, Route::Derp | Route::TorFallback)
 }

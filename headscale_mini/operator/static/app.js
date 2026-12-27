@@ -25,6 +25,16 @@
     emptyState: byId("empty-state"),
     emptyTitle: byId("empty-title"),
     emptyCopy: byId("empty-copy"),
+    browserIssueButton: byId("browser-issue-button"),
+    browserCaption: byId("browser-caption"),
+    browserNote: byId("browser-note"),
+    browserInviteList: byId("browser-invite-list"),
+    browserEmpty: byId("browser-empty"),
+    browserCodeDialog: byId("browser-code-dialog"),
+    browserCodeValue: byId("browser-code-value"),
+    browserCodeCopy: byId("browser-code-copy"),
+    browserCodeClose: byId("browser-code-close"),
+    browserCodeDone: byId("browser-code-done"),
     detailDialog: byId("detail-dialog"),
     detailClose: byId("detail-close"),
     detailSerial: byId("detail-serial"),
@@ -68,6 +78,8 @@
     queued: "Queued",
   };
   const serialPattern = /^[A-F0-9]{24}$/;
+  const browserIdPattern = /^bi-[A-F0-9]{32}$/;
+  const browserCodePattern = /^browser-invite-[a-f0-9]{64}$/;
   let currentState = null;
   let selectedSerial = null;
   let revokeSerial = null;
@@ -77,6 +89,8 @@
   let mintBusy = false;
   let nameBusy = false;
   let revokeBusy = false;
+  let browserBusy = false;
+  let browserCode = "";
 
   function makeElement(tag, className, text) {
     const node = document.createElement(tag);
@@ -368,6 +382,74 @@
     elements.inviteList.append(fragment);
   }
 
+  function browserItems() {
+    return currentState && Array.isArray(currentState.browser_invites)
+      ? currentState.browser_invites.slice()
+      : [];
+  }
+
+  function browserStatusLabel(status) {
+    const labels = {
+      issued: "Issued",
+      enrolled: "Enrolled",
+      expired: "Expired",
+      revoked: "Revoked",
+      declined: "Declined",
+      missing: "Not confirmed",
+      unavailable: "Unavailable",
+      pending: "Confirmation pending",
+    };
+    return labels[status] || "Unknown status";
+  }
+
+  function browserActionButton(id, action, label, danger = false) {
+    const button = makeElement("button", `browser-action-button${danger ? " browser-action-danger" : ""}`, label);
+    button.type = "button";
+    button.dataset.browserAction = action;
+    button.dataset.browserId = id;
+    button.disabled = browserBusy;
+    button.setAttribute("aria-label", `${label} browser invitation ${id}`);
+    return button;
+  }
+
+  function renderBrowserInvites() {
+    const items = browserItems().filter((item) => item && typeof item === "object");
+    elements.browserInviteList.replaceChildren();
+    elements.browserIssueButton.disabled = browserBusy || !currentState || currentState.can_issue_browser !== true;
+    elements.browserIssueButton.setAttribute("aria-busy", browserBusy ? "true" : "false");
+    elements.browserEmpty.hidden = items.length > 0;
+    elements.browserCaption.textContent = items.length
+      ? `${countLabel(items.length, "browser invitation")} · codes are never included in the list.`
+      : "Short lived codes for the Reader web app. Codes are shown only when you create or copy one.";
+    if (currentState && currentState.can_issue_browser !== true) {
+      elements.browserNote.textContent = "Browser code creation needs a provisioned private control link and available invitation capacity.";
+    } else {
+      elements.browserNote.textContent = "Browser codes expire after seven days. Revoking an enrolled browser also closes its session.";
+    }
+    const fragment = document.createDocumentFragment();
+    for (const item of items) {
+      const id = typeof item.id === "string" && browserIdPattern.test(item.id) ? item.id : "";
+      if (!id) continue;
+      const row = makeElement("li", "browser-invite-item");
+      const summary = makeElement("div", "browser-invite-summary");
+      summary.append(makeElement("span", "browser-invite-id", id));
+      const status = makeElement("span", `browser-status browser-status-${String(item.status || "unknown")}`,
+        item.pending ? browserStatusLabel("pending") : browserStatusLabel(item.status));
+      summary.append(status);
+      const dates = makeElement("div", "browser-invite-dates");
+      dates.append(makeElement("span", "browser-date", `Created ${timestamp(item.created_at)}`));
+      dates.append(makeElement("span", "browser-date", `Expires ${timestamp(item.expires_at)}`));
+      const actions = makeElement("div", "browser-invite-actions");
+      if (item.pending === true) actions.append(browserActionButton(id, "retry", "Retry"));
+      else if (item.copyable === true) actions.append(browserActionButton(id, "copy", "Copy code"));
+      if (item.revocable === true) actions.append(browserActionButton(id, "revoke", "Revoke", true));
+      if (actions.childElementCount === 0) actions.append(makeElement("span", "browser-no-actions", "No actions available"));
+      row.append(summary, dates, actions);
+      fragment.append(row);
+    }
+    elements.browserInviteList.append(fragment);
+  }
+
   function renderOverview() {
     const items = sortedItems();
     const enrolled = items.filter((item) => item.status === "enrolled").length;
@@ -503,6 +585,7 @@
     renderOverview();
     updateMintForm();
     renderList();
+    renderBrowserInvites();
     if (selectedSerial && elements.detailDialog.open) renderDetail(true);
   }
 
@@ -527,6 +610,7 @@
         if (!payload || typeof payload !== "object" || !Array.isArray(payload.items)) {
           throw new Error("The invitation list could not be read.");
         }
+        if (!Array.isArray(payload.browser_invites)) payload.browser_invites = [];
         currentState = payload;
         elements.listStatus.hidden = true;
         renderAll();
@@ -546,6 +630,74 @@
       refreshPromise = null;
       const hasWork = currentState && currentState.items.some((item) => item && (item.status === "queued" || item.status === "building"));
       scheduleRefresh(currentState ? (hasWork ? 2800 : 15000) : 6000);
+    }
+  }
+
+  function clearBrowserCode() {
+    browserCode = "";
+    elements.browserCodeValue.value = "";
+  }
+
+  function showBrowserCode(code) {
+    if (typeof code !== "string" || !browserCodePattern.test(code)) {
+      throw new Error("The browser code response was invalid.");
+    }
+    if (elements.browserCodeDialog.open) elements.browserCodeDialog.close();
+    browserCode = code;
+    elements.browserCodeValue.value = code;
+    elements.browserCodeDialog.showModal();
+    elements.browserCodeValue.focus();
+    elements.browserCodeValue.select();
+  }
+
+  async function copyBrowserCode() {
+    if (!browserCode) return;
+    try {
+      await navigator.clipboard.writeText(browserCode);
+      setToast("Browser code copied. Share it privately.");
+    } catch {
+      elements.browserCodeValue.focus();
+      elements.browserCodeValue.select();
+      setToast("Select the displayed code and copy it.", "error");
+    }
+  }
+
+  async function issueBrowserInvite() {
+    if (browserBusy || !currentState || currentState.can_issue_browser !== true) return;
+    browserBusy = true;
+    renderBrowserInvites();
+    try {
+      const result = await postJson("./api/browser-invites", {});
+      if (result && typeof result.code === "string") showBrowserCode(result.code);
+      await refreshState();
+      if (!result || result.status !== "issued") setToast("The guest did not issue a shareable browser code.", "error");
+    } catch (error) {
+      await refreshState();
+      setToast(error instanceof Error ? error.message : "The browser code could not be created.", "error");
+    } finally {
+      browserBusy = false;
+      renderBrowserInvites();
+    }
+  }
+
+  async function runBrowserAction(id, action) {
+    if (browserBusy || !browserIdPattern.test(id) || !["copy", "retry", "revoke"].includes(action)) return;
+    if (action === "revoke" && !window.confirm("Revoke this browser invitation? This also ends the browser session if it has already enrolled.")) return;
+    browserBusy = true;
+    renderBrowserInvites();
+    try {
+      const result = await postJson(`./api/browser-invites/${encodeURIComponent(id)}/${action}`, {});
+      if (result && typeof result.code === "string") showBrowserCode(result.code);
+      await refreshState();
+      if (action === "revoke") setToast("Browser access revoked.");
+      else if (result && result.status === "issued") setToast(action === "retry" ? "The original browser code is ready." : "Browser code retrieved.");
+      else setToast("Browser invitation status updated.");
+    } catch (error) {
+      await refreshState();
+      setToast(error instanceof Error ? error.message : "The browser invitation could not be updated.", "error");
+    } finally {
+      browserBusy = false;
+      renderBrowserInvites();
     }
   }
 
@@ -661,6 +813,18 @@
 
   elements.detailDialog.addEventListener("close", clearCode);
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearCode(); });
+  elements.browserCodeDialog.addEventListener("close", clearBrowserCode);
+  elements.browserCodeClose.addEventListener("click", () => elements.browserCodeDialog.close());
+  elements.browserCodeDone.addEventListener("click", () => elements.browserCodeDialog.close());
+  elements.browserCodeCopy.addEventListener("click", copyBrowserCode);
+  elements.browserIssueButton.addEventListener("click", issueBrowserInvite);
+  elements.browserInviteList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-browser-action][data-browser-id]");
+    if (button) runBrowserAction(button.dataset.browserId || "", button.dataset.browserAction || "");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && elements.browserCodeDialog.open) elements.browserCodeDialog.close();
+  });
   elements.codeAction.addEventListener("click", async () => {
     const item = getSelectedItem();
     if (!item || (!item.pending && !item.copyable)) return;

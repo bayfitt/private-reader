@@ -3,6 +3,7 @@
 //! The caller supplies and receives decrypted IPv4 packets. This module owns
 //! no host sockets, interfaces, routes, or files.
 
+pub use crate::catalog::QueryRequest;
 use peer_wire::Peer;
 use reader_snapshot::api::Response;
 use smoltcp::{
@@ -31,6 +32,8 @@ const TCP_RX_BYTES: usize = MAX_REQUEST_BYTES;
 const TCP_TX_BYTES: usize = 32 * 1024;
 const MAX_RESPONSE_BYTES: usize = 12_000_000;
 const PRINT_ROUTE: &str = "/api/print/v1/render";
+const ROUTES_ROUTE: &str = "/api/private-reader/routes";
+const MAX_ROUTE_PROFILE_BYTES: usize = 64 * 1024;
 const IDLE_TIMEOUT_MS: i64 = 30_000;
 const REQUEST_TIMEOUT_MS: i64 = 20_000;
 const WORKER_TIMEOUT_MS: i64 = 100_000;
@@ -45,6 +48,7 @@ pub struct Web {
     connections: Vec<Connection>,
     next_ticket: Option<u64>,
     last_now_ms: i64,
+    route_profile: Option<Vec<u8>>,
 }
 
 impl Web {
@@ -58,9 +62,23 @@ impl Web {
             device,
             next_ticket: Some(1),
             last_now_ms: 0,
+            route_profile: None,
         };
         web.init_sockets();
         web
+    }
+
+    /// Install an already signed route profile for authenticated WireGuard
+    /// readers. The app verifies its signature and bootstrap binding.
+    pub fn set_route_profile(&mut self, profile: Option<Vec<u8>>) -> anyhow::Result<()> {
+        if profile
+            .as_ref()
+            .is_some_and(|bytes| bytes.is_empty() || bytes.len() > MAX_ROUTE_PROFILE_BYTES)
+        {
+            anyhow::bail!("invalid signed route profile size");
+        }
+        self.route_profile = profile;
+        Ok(())
     }
 
     /// Drop all sockets and pending work on loss of all grants.
@@ -280,6 +298,20 @@ impl Web {
                     self.connections[index].phase = Phase::Sending(response);
                 }
                 RequestAction::Submit(query) => {
+                    if query.target == ROUTES_ROUTE {
+                        let response = self.route_profile.as_ref().map_or_else(
+                            || empty_response(404),
+                            |profile| {
+                                response_with_parts(
+                                    200,
+                                    "application/octet-stream",
+                                    profile.clone(),
+                                )
+                            },
+                        );
+                        self.connections[index].phase = Phase::Sending(response);
+                        continue;
+                    }
                     let peer = self.connections[index].peer;
                     let active_jobs = self
                         .connections
@@ -525,14 +557,6 @@ impl Connection {
     }
 }
 
-/// A bounded request from an authenticated WireGuard peer. `peer` is copied
-/// from the decrypted TCP endpoint, not from HTTP headers or request JSON.
-pub struct QueryRequest {
-    pub(crate) peer: [u8; 4],
-    pub(crate) target: String,
-    pub(crate) body: Option<Vec<u8>>,
-}
-
 enum Phase {
     Listening,
     Reading,
@@ -722,7 +746,13 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 
 fn target_allowed(target: &str) -> bool {
     target == "/library-data.js"
+        || target == ROUTES_ROUTE
         || target.starts_with("/api/")
+        || target.starts_with("/reader-data/")
+        // The snapshot API applies a second, exact allowlist to every shell
+        // file. Keep this outer parser check prefix-only so `/reader/` can
+        // resolve to its index document while unknown assets still return 404.
+        || target.starts_with("/reader/")
         || target.starts_with("/static/js/font-cantillation-data/")
 }
 
@@ -783,9 +813,17 @@ impl WireResponse {
 
 fn validated_response(response: Response) -> WireResponse {
     let content_type = match response.content_type {
-        "application/json" | "application/javascript" | "application/pdf" | "text/plain" => {
-            response.content_type
-        }
+        "application/json"
+        | "application/javascript"
+        | "text/html; charset=utf-8"
+        | "text/css; charset=utf-8"
+        | "application/manifest+json"
+        | "application/wasm"
+        | "image/png"
+        | "font/ttf"
+        | "application/pdf"
+        | "text/plain"
+        | "application/octet-stream" => response.content_type,
         _ => "text/plain",
     };
     if response.body.len() > MAX_RESPONSE_BYTES {
@@ -1015,6 +1053,34 @@ mod tests {
     }
 
     #[test]
+    fn private_route_profile_is_served_to_the_wireguard_reader_only() {
+        let profile = b"signed-route-fixture".to_vec();
+        let mut web = Web::new(11);
+        web.set_route_profile(Some(profile.clone())).unwrap();
+        let server_seq = connect(&mut web, 1);
+        let (packets, submitted) = get(&mut web, 3, server_seq, ROUTES_ROUTE, true);
+        assert!(submitted.is_empty(), "route profiles bypass catalog lookup");
+        let response = payloads(&packets);
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            response
+                .windows(profile.len())
+                .any(|window| window == profile)
+        );
+    }
+
+    #[test]
+    fn private_route_profile_rejects_empty_and_oversized_data() {
+        let mut web = Web::new(13);
+        assert!(web.set_route_profile(Some(Vec::new())).is_err());
+        assert!(
+            web.set_route_profile(Some(vec![0; MAX_ROUTE_PROFILE_BYTES + 1]))
+                .is_err()
+        );
+        web.set_route_profile(None).unwrap();
+    }
+
+    #[test]
     fn unsupported_path_and_rejected_job_return_bounded_statuses() {
         let mut web = Web::new(9);
         let server_seq = connect(&mut web, 1);
@@ -1128,14 +1194,42 @@ mod tests {
     }
 
     #[test]
-    fn route_allowlist_includes_font_data_but_not_health() {
+    fn route_allowlist_includes_reader_shell_data_and_font_data_but_not_health() {
         assert!(target_allowed("/api/catalog.json"));
+        assert!(target_allowed(ROUTES_ROUTE));
         assert!(target_allowed("/library-data.js"));
+        assert!(target_allowed("/reader-data/private-reader-config.json"));
+        assert!(target_allowed("/reader-data/library-pins.json"));
+        assert!(target_allowed(
+            "/reader-data/library/0123456789abcdef01234567.json"
+        ));
+        assert!(target_allowed("/reader/"));
+        assert!(target_allowed("/reader/styles.css"));
         assert!(target_allowed(
             "/static/js/font-cantillation-data/0123456789abcdef.json"
         ));
         assert!(!target_allowed("/health"));
         assert!(!target_allowed("/static/other.js"));
+    }
+
+    #[test]
+    fn response_whitelist_preserves_pwa_shell_content_types() {
+        for content_type in [
+            "text/html; charset=utf-8",
+            "text/css; charset=utf-8",
+            "application/manifest+json",
+            "application/wasm",
+            "image/png",
+            "font/ttf",
+        ] {
+            let response = validated_response(Response {
+                code: 200,
+                content_type,
+                body: Vec::new(),
+            });
+            let header = String::from_utf8(response.header).unwrap();
+            assert!(header.contains(&format!("Content-Type: {content_type}\r\n")));
+        }
     }
 
     #[test]

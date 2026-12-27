@@ -6,8 +6,8 @@ license = "MIT"
 publish = false
 
 [workspace]
-exclude = ["vendor/tor-dirmgr"]
-members = ["reader-kem", "peer-wire", "control-proto", "reader-client", "wg-link"]
+exclude = ["vendor/tor-dirmgr", "vendor/ts_tls_util", "reader-hub"]
+members = ["reader-kem", "peer-wire", "control-proto", "reader-client", "reader-derp", "reader-nostr", "wg-link"]
 resolver = "2"
 
 [lints.rust]
@@ -15,28 +15,58 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [features]
 default = []
-asterinas = []
-arti-probe = ["asterinas", "dep:redb", "dep:tor-keymgr"]
-ts2021 = ["dep:snow", "dep:chacha20poly1305", "dep:base64", "dep:httparse", "dep:h2", "dep:http", "dep:ruzstd", "dep:bytes"]
+http-only = []
+full-network = [
+    "nostr-backend",
+    "derp",
+    "reader-hub/direct-hub",
+    "dep:arti-client",
+    "dep:tor-hsservice",
+    "dep:tor-proto",
+    "dep:tor-cell",
+    "dep:futures-util",
+]
+asterinas = ["full-network"]
+nostr-backend = ["dep:reader-nostr"]
+derp = ["dep:reader-derp"]
+arti-probe = ["full-network", "dep:redb", "dep:tor-keymgr"]
+e2e-support = ["arti-probe"]
+ts2021 = ["full-network", "dep:snow", "dep:chacha20poly1305", "dep:base64", "dep:httparse", "dep:h2", "dep:http", "dep:ruzstd", "dep:bytes"]
+
+[[bin]]
+name = "headscale_mini"
+path = "src/main.rs"
+required-features = ["full-network"]
+
+[[bin]]
+name = "reader-hermit"
+path = "src/bin/reader-hermit-http.rs"
+required-features = ["http-only"]
+
+[[bin]]
+name = "reader-hermit-full"
+path = "src/bin/reader-hermit.rs"
+required-features = ["full-network"]
 
 [dependencies]
 redb = { version = "2", optional = true }
 tor-keymgr = { version = "=0.49.0", default-features = false, optional = true }
 reader-kem = { path = "reader-kem" }
+reader-derp = { path = "reader-derp", optional = true }
+reader-nostr = { path = "reader-nostr", optional = true }
 control-proto = { path = "control-proto" }
 rustls = { version = "0.23", default-features = false, features = ["ring","tls12","std"] }
+reader-hub = { path = "reader-hub", default-features = false }
 peer-wire = { path = "peer-wire" }
 safelog = "0.10.2"
 anyhow = "1"
-arti-client = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls", "restricted-discovery", "vanguards"] }
-tor-hsservice = { version = "=0.49.0", default-features = false, features = ["restricted-discovery"] }
-tor-proto = { version = "=0.49.0", default-features = false, features = ["tokio", "hs-service"] }
+arti-client = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls", "restricted-discovery", "vanguards"], optional = true }
+tor-hsservice = { version = "=0.49.0", default-features = false, features = ["restricted-discovery"], optional = true }
+tor-proto = { version = "=0.49.0", default-features = false, features = ["tokio", "hs-service"], optional = true }
 chacha20poly1305 = { version = "0.11", optional = true }
-tor-cell = { version = "=0.49.0", default-features = false }
-futures-util = { version = "0.3" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tor-cell = { version = "=0.49.0", default-features = false, optional = true }
+futures-util = { version = "0.3", optional = true }
 libc = "0.2"
-seccompiler = "=0.5.0"
 bytes = { version = "1", optional = true }
 h2 = { version = "0.4", optional = true }
 http = { version = "1", optional = true }
@@ -53,6 +83,15 @@ x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 base64 = { version = "0.22", optional = true }
 httparse = { version = "1", optional = true }
 
+[target.'cfg(target_os = "hermit")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler = "=0.5.0"
+
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+
 [profile.release]
 strip = "symbols"
 opt-level = 2
@@ -65,3 +104,12 @@ incremental = false
 
 [patch.crates-io]
 tor-dirmgr = { path = "vendor/tor-dirmgr" }
+ts_tls_util = { path = "vendor/ts_tls_util" }
+socket2 = { path = "vendor/socket2" }
+tokio = { path = "vendor/tokio" }
+async_executors = { path = "vendor/async_executors" }
+coarsetime = { path = "vendor/coarsetime" }
+dirs-sys = { path = "vendor/dirs-sys" }
+boringtun = { path = "vendor/boringtun" }
+ring = { path = "third_party/ring" }
+krilla = { path = "../vendor/krilla" }

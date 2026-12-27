@@ -18,6 +18,45 @@ pub const MAX_PAGES: usize = 2048;
 const MAX_CATALOG_SHARDS: usize = 64;
 const MAX_INDEX_SHARDS: usize = 512;
 const MAX_OBJECTS_PER_SECTION_BYTES: usize = 12 * 1024 * 1024;
+/// Bound all catalogue, index, and passage responses accepted for one render.
+/// The per-section cap still permits a small number of large sections while
+/// this aggregate cap prevents a 128-section request from multiplying it.
+pub const MAX_RENDER_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RENDER_FETCH_BYTES: usize = MAX_OBJECTS_PER_SECTION_BYTES;
+
+#[derive(Default)]
+struct RenderInputBudget {
+    fetched: usize,
+}
+
+impl RenderInputBudget {
+    fn account(&mut self, bytes: usize) -> Result<()> {
+        if bytes > MAX_RENDER_FETCH_BYTES {
+            return Err("One public print object exceeds the 12 MiB response limit".into());
+        }
+        self.fetched = self
+            .fetched
+            .checked_add(bytes)
+            .ok_or("Remote print input size overflow")?;
+        if self.fetched > MAX_RENDER_INPUT_BYTES {
+            return Err("Remote print inputs exceed the 32 MiB per-render limit".into());
+        }
+        Ok(())
+    }
+}
+
+fn fetch_bounded<F>(
+    fetch: &mut F,
+    budget: &mut RenderInputBudget,
+    path: &str,
+) -> Result<String>
+where
+    F: FnMut(&str) -> Result<String>,
+{
+    let response = fetch(path)?;
+    budget.account(response.len())?;
+    Ok(response)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -498,8 +537,10 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err("Canceled".into());
     }
-    let (work, metadata) = catalog_work(&request.sources[0].book, &mut fetch)?;
-    let sections = section_index(&work, &metadata, &request.sources, &mut fetch)?;
+    let mut budget = RenderInputBudget::default();
+    let mut bounded_fetch = |path: &str| fetch_bounded(&mut fetch, &mut budget, path);
+    let (work, metadata) = catalog_work(&request.sources[0].book, &mut bounded_fetch)?;
+    let sections = section_index(&work, &metadata, &request.sources, &mut bounded_fetch)?;
     let sources_dir = workspace.join("remote-sources");
     let pages_dir = workspace.join("remote-pages");
     let _ = fs::remove_dir_all(&sources_dir);
@@ -514,7 +555,7 @@ where
         if section["ref"] != source.reference {
             return Err("Print section reference differs from pinned index".into());
         }
-        let verses = selected_verses(source, section, &metadata, &mut fetch)?;
+        let verses = selected_verses(source, section, &metadata, &mut bounded_fetch)?;
         let path = sources_dir.join(format!("section-{number}.json"));
         fs::write(&path, serde_json::to_vec(&verses).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -555,7 +596,7 @@ pub fn pdf(
     {
         return Err("Invalid selected PDF page list".into());
     }
-    let bytes = super::pdf(snapshot, pages, fonts, cancel)?;
+    let bytes = super::pdf_with_size_limit(snapshot, pages, fonts, cancel, Some(MAX_PDF_BYTES))?;
     if bytes.len() > MAX_PDF_BYTES {
         return Err("PDF exceeds the 12 MiB remote response limit; use local printing".into());
     }
@@ -580,6 +621,22 @@ mod tests {
             from: 1,
             to: 0,
         }
+    }
+
+    #[test]
+    fn render_input_budget_bounds_single_and_aggregate_fetches() {
+        let mut budget = RenderInputBudget::default();
+        budget.account(MAX_RENDER_FETCH_BYTES).unwrap();
+        budget.account(MAX_RENDER_FETCH_BYTES).unwrap();
+        budget
+            .account(MAX_RENDER_INPUT_BYTES - 2 * MAX_RENDER_FETCH_BYTES)
+            .unwrap();
+        assert_eq!(budget.fetched, MAX_RENDER_INPUT_BYTES);
+        assert!(budget.account(1).is_err());
+
+        let mut budget = RenderInputBudget::default();
+        assert!(budget.account(MAX_RENDER_FETCH_BYTES + 1).is_err());
+        assert!(budget.account(usize::MAX).is_err());
     }
 
     #[test]

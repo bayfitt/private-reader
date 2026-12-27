@@ -2,8 +2,8 @@
 //! A dropped receipt retries the same signed ticket, never adds another peer.
 use crate::sync::Keys;
 use control_proto::{
-    punch::{Claim, Paths, Punch, Receipt, RECEIPT},
     Key, Message,
+    punch::{Claim, Paths, Punch, RECEIPT, Receipt},
 };
 use peer_wire::Peer;
 use std::time::Duration;
@@ -219,8 +219,9 @@ mod tests {
         ));
         queue.flush(&socket, &keys(), None, &(0, vec![]), 120).await;
         assert!(queue.0.is_empty());
-        assert!(open
-            .iter_mut()
-            .all(|r| r.try_recv() == Err(oneshot::error::TryRecvError::Closed)));
+        assert!(
+            open.iter_mut()
+                .all(|r| r.try_recv() == Err(oneshot::error::TryRecvError::Closed))
+        );
     }
 }

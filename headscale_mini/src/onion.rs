@@ -1,13 +1,13 @@
 //! Incoming v3 onion streams feed the handshake in memory. No local TCP proxy.
 use crate::control::Controller;
 use anyhow::{Context, Result};
-use arti_client::{config::TorClientConfigBuilder, TorClient};
+use arti_client::{TorClient, config::TorClientConfigBuilder};
 use futures_util::StreamExt;
 use safelog::DisplayRedacted;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tor_cell::relaycell::msg::Connected;
-use tor_hsservice::{handle_rend_requests, OnionServiceConfig};
+use tor_hsservice::{OnionServiceConfig, handle_rend_requests};
 use tor_proto::stream::IncomingStreamRequest;
 
 const MAX_RENDEZVOUS_TASKS: usize = 32;

@@ -7,6 +7,7 @@ mod paths;
 mod stun;
 use anyhow::{anyhow, ensure, Result};
 use control_proto::punch::Paths;
+use control_proto::routes::RelayConfig;
 use control_proto::{public, Bootstrap, InviteRejected, Key, Message, RegisterRequest, Site};
 pub use diagnostics::path_diagnostics;
 pub use direct::DirectSession;
@@ -15,7 +16,7 @@ use safelog::DisplayRedacted;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -68,6 +69,40 @@ struct Pinned<'a> {
 }
 
 const SESSION_SETUP_BUDGET: Duration = Duration::from_secs(120);
+#[cfg(feature = "nostr")]
+const NOSTR_RECOVERY_BUDGET: Duration = Duration::from_secs(6);
+#[cfg(feature = "derp")]
+const DERP_RECOVERY_BUDGET: Duration = Duration::from_secs(4);
+const RECOVERY_PATH_BUDGET: Duration = Duration::from_secs(10);
+#[cfg(feature = "nostr")]
+struct NostrDenied;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryPath {
+    Nostr,
+    Derp,
+}
+
+/// Attempt optional recovery paths in the user's documented order. Keeping
+/// the order here lets the cached-lease path use the same sequence as a local
+/// mock test without opening sockets or contacting relays.
+async fn try_ordered_recovery<T>(
+    nostr_enabled: bool,
+    derp_enabled: bool,
+    mut attempt: impl AsyncFnMut(RecoveryPath) -> Result<Option<(Route, T)>>,
+) -> Result<Option<(Route, T)>> {
+    if nostr_enabled {
+        if let Some(recovered) = attempt(RecoveryPath::Nostr).await? {
+            return Ok(Some(recovered));
+        }
+    }
+    if derp_enabled {
+        if let Some(recovered) = attempt(RecoveryPath::Derp).await? {
+            return Ok(Some(recovered));
+        }
+    }
+    Ok(None)
+}
 
 fn phase_budget(remaining: Duration, phase: Duration) -> Duration {
     remaining.min(phase)
@@ -105,8 +140,7 @@ fn recovery_unavailable(
     signer: &Key,
     request: control_proto::entitlement::PathRecoveryRequest,
 ) -> bool {
-    let Ok(unavailable) =
-        control_proto::entitlement::RecoveryUnavailable::verify(data, signer)
+    let Ok(unavailable) = control_proto::entitlement::RecoveryUnavailable::verify(data, signer)
     else {
         return false;
     };
@@ -129,6 +163,7 @@ pub enum Route {
     Cached,
     Primary,
     Standby,
+    Derp,
     TorFallback,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,6 +187,10 @@ pub enum Stage {
     Rendezvous { v6: bool, v4: bool, confirmed: bool },
     Refreshing,
     Recovering(FallbackReason),
+    TryingNostr,
+    NostrUnavailable,
+    TryingDerp,
+    DerpUnavailable,
     TorFallback(FallbackReason),
 }
 impl Reader {
@@ -229,6 +268,34 @@ impl Reader {
         self.config = Some(next);
         Ok(())
     }
+
+    /// Install separately signed route hints for the current bootstrap.
+    pub fn install_route_config(&self, signed: &[u8]) -> Result<()> {
+        ensure!(
+            !signed.is_empty() && signed.len() <= 64 * 1024,
+            "signed relay configuration exceeds its size limit"
+        );
+        self.verify_route_config(signed)?;
+        save(&self.dir.join("routes.bin"), signed)
+    }
+
+    /// Read the routing profile only while its signature and binding are valid.
+    pub fn route_config(&self) -> Option<RelayConfig> {
+        let mut signed = Vec::new();
+        fs::File::open(self.dir.join("routes.bin"))
+            .ok()?
+            .take(control_proto::MAX_FRAME as u64 + 1)
+            .read_to_end(&mut signed)
+            .ok()?;
+        self.verify_route_config(&signed).ok()
+    }
+
+    fn verify_route_config(&self, signed: &[u8]) -> Result<RelayConfig> {
+        let bootstrap = self.config.ok_or_else(|| anyhow!("no signed bootstrap"))?;
+        RelayConfig::verify_for(signed, &self.root, &bootstrap, now()?)
+            .map_err(|_| anyhow!("invalid signed route config"))
+    }
+
     fn request(&self, nonce: Key, invite: Option<Key>) -> RegisterRequest {
         RegisterRequest {
             machine: public(&self.id.sign),
@@ -345,7 +412,10 @@ impl Reader {
     }
 
     fn save_session(&self, cache: &[u8], entitlement: Option<&[u8]>) -> Result<()> {
-        ensure!(cache.len() <= control_proto::MAX_FRAME, "cached lease too large");
+        ensure!(
+            cache.len() <= control_proto::MAX_FRAME,
+            "cached lease too large"
+        );
         ensure!(
             entitlement.is_none_or(|grant| grant.len() <= control_proto::MAX_FRAME),
             "cached entitlement too large"
@@ -475,8 +545,12 @@ impl Reader {
                 let name = HsId::from(site.onion_id).display_unredacted().to_string();
                 let mut sockets = Sockets::default();
                 let mut sent = Paths::default();
-                let (data, entitlement) =
-                    onion::exchange_ready_frames(&reader.dir, &name, key, invite.is_some(), async || {
+                let (data, entitlement) = onion::exchange_ready_frames(
+                    &reader.dir,
+                    &name,
+                    key,
+                    invite.is_some(),
+                    async || {
                         if let Some(servers) = servers.filter(|_| !force_tor) {
                             (sockets, sent) = Sockets::gather(servers, hints, &nonce).await;
                             offer
@@ -485,8 +559,9 @@ impl Reader {
                         } else {
                             Ok(request)
                         }
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 Ok((data, entitlement, sockets, sent))
             },
             async |reader, site, discovery, session| {
@@ -521,25 +596,178 @@ impl Reader {
             async |session, secret, candidates, sockets, _site| {
                 DirectSession::dial_candidates(session, secret, candidates, sockets).await
             },
-            async |reader, site, session, secret| {
-                DirectSession::dial_onion(
-                    session,
-                    secret,
-                    &reader.dir,
-                    site.onion_id,
-                    discovery,
-                    reader.id.sign,
-                )
-                .await
-            },
+            (
+                async |reader, lease, broker, budget, status| {
+                    reader
+                        .dial_alternatives(lease, broker, (hints, servers), budget, status)
+                        .await
+                },
+                async |reader, site, session, secret| {
+                    DirectSession::dial_onion(
+                        session,
+                        secret,
+                        &reader.dir,
+                        site.onion_id,
+                        discovery,
+                        reader.id.sign,
+                    )
+                    .await
+                },
+            ),
             status,
         )
         .await
     }
 
+    async fn dial_alternatives(
+        &self,
+        lease: &mut reader_kem::Session,
+        broker: Site,
+        discovery: (&[SocketAddr], Option<Paths>),
+        budget: Duration,
+        status: &mut dyn FnMut(Stage),
+    ) -> Result<Option<(Route, DirectSession)>> {
+        let Some(config) = self.route_config() else {
+            return Ok(None);
+        };
+        let deadline = tokio::time::Instant::now() + budget;
+        let nostr_enabled = cfg!(feature = "nostr") && config.nostr.is_some();
+        let derp_enabled = cfg!(feature = "derp") && !config.derp.is_empty();
+        let recovered =
+            try_ordered_recovery(nostr_enabled, derp_enabled, async |path| match path {
+                RecoveryPath::Nostr => {
+                    #[cfg(feature = "nostr")]
+                    {
+                        let route = config.nostr.as_ref().expect("enabled Nostr route");
+                        status(Stage::TryingNostr);
+                        let attempt_budget = phase_budget(budget, NOSTR_RECOVERY_BUDGET);
+                        match tokio::time::timeout(
+                            attempt_budget,
+                            self.recover_nostr(lease, broker, discovery, route),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Ok(session))) => {
+                                let cache = lease
+                                    .cache(&self.id.wireguard)
+                                    .map_err(|_| anyhow!("lease sealing failed"))?;
+                                self.save_session(&cache, lease.entitlement_bytes())?;
+                                Ok(Some((Route::Cached, session)))
+                            }
+                            Ok(Ok(Err(NostrDenied))) => {
+                                Err(anyhow!("broker authorization rejected"))
+                            }
+                            _ => {
+                                status(Stage::NostrUnavailable);
+                                Ok(None)
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "nostr"))]
+                    {
+                        Ok(None)
+                    }
+                }
+                RecoveryPath::Derp => {
+                    #[cfg(feature = "derp")]
+                    {
+                        let attempt_budget = phase_budget(
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            DERP_RECOVERY_BUDGET,
+                        );
+                        status(Stage::TryingDerp);
+                        let derp_deadline = tokio::time::Instant::now() + attempt_budget;
+                        let mut recovered = None;
+                        for (index, route) in config.derp.iter().enumerate() {
+                            let remaining = derp_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            let routes_left = (config.derp.len() - index) as u32;
+                            let route_budget = remaining / routes_left;
+                            if route_budget.is_zero() {
+                                break;
+                            }
+                            if let Ok(Ok(session)) = tokio::time::timeout(
+                                route_budget,
+                                DirectSession::dial_derp(
+                                    lease,
+                                    self.id.wireguard,
+                                    route,
+                                    route_budget,
+                                ),
+                            )
+                            .await
+                            {
+                                recovered = Some((Route::Derp, session));
+                                break;
+                            }
+                        }
+                        if recovered.is_none() {
+                            status(Stage::DerpUnavailable);
+                        }
+                        Ok(recovered)
+                    }
+                    #[cfg(not(feature = "derp"))]
+                    {
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+        let _ = (lease, broker, discovery, deadline, status, config, budget);
+        Ok(recovered)
+    }
+
+    #[cfg(feature = "nostr")]
+    async fn recover_nostr(
+        &self,
+        lease: &mut reader_kem::Session,
+        broker: Site,
+        (hints, servers): (&[SocketAddr], Option<Paths>),
+        route: &control_proto::routes::NostrRoute,
+    ) -> Result<Result<DirectSession, NostrDenied>> {
+        let (sockets, paths) =
+            Sockets::gather(servers.unwrap_or_default(), hints, &lease.lease.nonce).await;
+        let issued = now()?;
+        let signed = route
+            .relays
+            .iter()
+            .map(|_| {
+                lease
+                    .recovery_request(&self.id.sign, paths, issued)
+                    .map(|(_, bytes)| bytes)
+                    .map_err(|_| anyhow!("Nostr route recovery needs a local UDP candidate"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        match reader_nostr::recover(&route.relays, route.peer, &broker.lease_key, signed).await? {
+            reader_nostr::Recovery::Denied => Ok(Err(NostrDenied)),
+            reader_nostr::Recovery::Grant {
+                signed,
+                request,
+                paths,
+            } => {
+                let candidates = Self::candidates_for(hints, lease.lease.endpoint, paths)?;
+                let session =
+                    DirectSession::dial_candidates(lease, self.id.wireguard, candidates, sockets)
+                        .await?;
+                lease
+                    .apply_path_grant(&signed, &broker.lease_key, &request, now()?)
+                    .map_err(|_| anyhow!("Nostr route grant expired during the UDP probe"))?;
+                Ok(Ok(session))
+            }
+        }
+    }
+
     fn candidates(hints: &[SocketAddr], lease: &reader_kem::Session) -> Result<Vec<SocketAddr>> {
-        let mut result: Vec<_> = lease.observed_paths().iter().collect();
-        for ep in DirectSession::authenticated_endpoints(hints, lease.lease.endpoint)? {
+        Self::candidates_for(hints, lease.lease.endpoint, lease.observed_paths())
+    }
+
+    fn candidates_for(
+        hints: &[SocketAddr],
+        endpoint: SocketAddr,
+        paths: Paths,
+    ) -> Result<Vec<SocketAddr>> {
+        let mut result: Vec<_> = paths.iter().collect();
+        for ep in DirectSession::authenticated_endpoints(hints, endpoint)? {
             if !result.contains(&ep) {
                 result.push(ep);
             }
@@ -643,13 +871,7 @@ impl Reader {
             Key,
             (&reader_kem::Offer, Key),
         ) -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, Paths)>,
-        direct: impl AsyncFnMut(
-            &reader_kem::Session,
-            Key,
-            Vec<SocketAddr>,
-            Sockets,
-            Site,
-        ) -> Result<T>,
+        direct: impl AsyncFnMut(&reader_kem::Session, Key, Vec<SocketAddr>, Sockets, Site) -> Result<T>,
         fallback: impl AsyncFnMut(&Self, Site, reader_kem::Session, Key) -> Result<T>,
         status: impl FnMut(Stage),
     ) -> Result<(Route, T)> {
@@ -658,7 +880,7 @@ impl Reader {
             exchange,
             async |_, _, _, _| Err(anyhow!("route recovery unavailable")),
             direct,
-            fallback,
+            (async |_, _, _, _, _| Ok(None), fallback),
             status,
         )
         .await
@@ -679,7 +901,12 @@ impl Reader {
             Site,
             Key,
             &reader_kem::Session,
-        ) -> Result<(Vec<u8>, Option<Vec<u8>>, Sockets, control_proto::entitlement::PathRecoveryRequest)>,
+        ) -> Result<(
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Sockets,
+            control_proto::entitlement::PathRecoveryRequest,
+        )>,
         mut direct: impl AsyncFnMut(
             &reader_kem::Session,
             Key,
@@ -687,10 +914,20 @@ impl Reader {
             Sockets,
             Site,
         ) -> Result<T>,
-        mut fallback: impl AsyncFnMut(&Self, Site, reader_kem::Session, Key) -> Result<T>,
+        fallbacks: (
+            impl AsyncFnMut(
+                &Self,
+                &mut reader_kem::Session,
+                Site,
+                Duration,
+                &mut dyn FnMut(Stage),
+            ) -> Result<Option<(Route, T)>>,
+            impl AsyncFnMut(&Self, Site, reader_kem::Session, Key) -> Result<T>,
+        ),
         mut status: impl FnMut(Stage),
     ) -> Result<(Route, T)> {
         use tokio::time::{timeout, Instant};
+        let (mut alternatives, mut fallback) = fallbacks;
         let deadline = Instant::now() + SESSION_SETUP_BUDGET;
         let Pinned {
             invite,
@@ -734,6 +971,20 @@ impl Reader {
                         failure = anyhow!("cached direct handshake timed out");
                     }
                 }
+                let budget = phase_budget(
+                    deadline.saturating_duration_since(Instant::now()),
+                    RECOVERY_PATH_BUDGET,
+                );
+                if let Some((route, session)) = timeout(
+                    budget,
+                    alternatives(self, &mut cached, broker, budget, &mut status),
+                )
+                .await
+                .unwrap_or(Ok(None))?
+                {
+                    status(Stage::Connected(route));
+                    return Ok((route, session));
+                }
             }
 
             // A cached lease remains the authority for this device. If its
@@ -762,18 +1013,10 @@ impl Reader {
                             now()?,
                         );
                     }
-                    let recovered = !recovery_unavailable(
-                        &reply,
-                        &broker.lease_key,
-                        request,
-                    ) && cached
-                        .apply_path_grant(
-                            &reply,
-                            &broker.lease_key,
-                            &request,
-                            now()?,
-                        )
-                        .is_ok();
+                    let recovered = !recovery_unavailable(&reply, &broker.lease_key, request)
+                        && cached
+                            .apply_path_grant(&reply, &broker.lease_key, &request, now()?)
+                            .is_ok();
                     if recovered {
                         let candidates = Self::candidates(hints, &cached)?;
                         status(Stage::Rendezvous {
@@ -787,13 +1030,7 @@ impl Reader {
                                 deadline.saturating_duration_since(Instant::now()),
                                 Duration::from_secs(8),
                             ),
-                            direct(
-                                &cached,
-                                self.id.wireguard,
-                                candidates,
-                                sockets,
-                                broker,
-                            ),
+                            direct(&cached, self.id.wireguard, candidates, sockets, broker),
                         )
                         .await
                         {
@@ -950,6 +1187,21 @@ impl Reader {
                             FallbackReason::DirectUnavailable
                         };
                     }
+                }
+                let budget = phase_budget(
+                    deadline.saturating_duration_since(Instant::now()),
+                    RECOVERY_PATH_BUDGET,
+                );
+                if let Some((route, session)) = timeout(
+                    budget,
+                    alternatives(self, &mut lease, site, budget, &mut status),
+                )
+                .await
+                .unwrap_or(Ok(None))?
+                {
+                    self.save_session(&cache, durable_bytes.as_deref())?;
+                    status(Stage::Connected(route));
+                    return Ok((route, session));
                 }
             }
             status(Stage::TorFallback(reason));

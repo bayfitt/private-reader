@@ -14,6 +14,18 @@ const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const DIGEST_BYTES: usize = 32;
 const ACTIVE_FILE: &str = "active";
 
+/// Return a lowercase SHA-256 digest for deployment objects that pin exact bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut encoded = Vec::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(HEX[(byte >> 4) as usize]);
+        encoded.push(HEX[(byte & 0x0f) as usize]);
+    }
+    String::from_utf8(encoded).expect("hexadecimal digest is valid UTF-8")
+}
+
 /// Returns only the current manifest and exact numbered shards named by it.
 pub fn serve(snapshot: &Snapshot, target: &str) -> Result<Option<Vec<u8>>> {
     if target == MANIFEST_ROUTE {
@@ -306,6 +318,85 @@ mod tests {
         let response = crate::api::read(&offline, "/api/catalog.json")?;
         assert_eq!(response.code, 200);
         assert_eq!(response.body, catalog);
+        Ok(())
+    }
+
+    #[test]
+    fn downloaded_snapshot_serves_pwa_objects_byte_exact() -> Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "reader-pwa-pack-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let source_dir = base.join("source");
+        let download_dir = base.join("local");
+        fs::create_dir_all(&base)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base);
+
+        let pins = br#"{"schema":1,"works":[]}"#;
+        let metadata = br#"{"title":"Fixture","sections":[],"versions":[]}"#;
+        let config = format!(
+            "{{\"schema\":1,\"library_pins_sha256\":\"{}\"}}\n",
+            sha256_hex(pins)
+        )
+        .into_bytes();
+        let objects = [
+            ("/reader-data/private-reader-config.json", config.as_slice()),
+            ("/reader-data/library-pins.json", pins.as_slice()),
+            (
+                "/reader-data/library/0123456789abcdef01234567.json",
+                metadata.as_slice(),
+            ),
+        ];
+        let mut entries = objects
+            .into_iter()
+            .map(|(path, bytes)| {
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(bytes)?;
+                Ok(RawEntry::new(path, bytes.len() as i64, [], gzip.finish()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        let mut builder = SnapshotBuilder::with_max_shard_bytes(&source_dir, 1024)?;
+        builder.add_map(MapId::Objects, entries.into_iter().map(Ok))?;
+        for table in MapId::ALL.into_iter().skip(1) {
+            builder.add_map(table, std::iter::empty())?;
+        }
+        builder.finish()?;
+        let server = Snapshot::open(&source_dir)?;
+
+        let offline = complete(download_snapshot(
+            &download_dir,
+            |target| {
+                ready(
+                    serve(&server, &target)
+                        .and_then(|body| body.context("missing fixture response")),
+                )
+            },
+            |_, _| Ok(()),
+        ))?;
+        for (path, expected) in [
+            ("/reader-data/private-reader-config.json", config.as_slice()),
+            ("/reader-data/library-pins.json", pins.as_slice()),
+            (
+                "/reader-data/library/0123456789abcdef01234567.json",
+                metadata.as_slice(),
+            ),
+        ] {
+            let response = crate::api::read(&offline, path)?;
+            assert_eq!(response.code, 200, "{path}");
+            assert_eq!(response.content_type, "application/json", "{path}");
+            assert_eq!(response.body, expected, "{path}");
+        }
         Ok(())
     }
 }

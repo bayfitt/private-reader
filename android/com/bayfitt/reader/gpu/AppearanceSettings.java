@@ -3,7 +3,6 @@ package com.bayfitt.reader.gpu;
 import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.text.InputType;
 import android.text.format.DateFormat;
@@ -155,8 +154,13 @@ final class AppearanceSettings {
         final TextView active;
         final SettingsCheckRow bedtime;
         final SettingsCheckRow schedule;
+        private static final int ALL_TRACKS = 7;
+        private static final int TRACK_SAMPLES = 9;
+        private final int[] temperatureSamples = new int[TRACK_SAMPLES];
         private Control[] profileControls = new Control[0];
-        private final Runnable gradientRefresh = this::refreshGradients;
+        private int pendingTracks;
+        private int dirtyTracks = ALL_TRACKS;
+        private final Runnable colorRefresh = this::applyColorFrame;
         Runnable finish = () -> {};
 
         Editor(MainActivity activity, AppearanceSettings state, SharedPreferences preferences,
@@ -167,7 +171,8 @@ final class AppearanceSettings {
             this.preferences = preferences;
             this.changed = changed;
             setOrientation(VERTICAL);
-            addView(label("Appearance"));
+            for (int i = 0; i < TRACK_SAMPLES; i++)
+                temperatureSamples[i] = ReaderSettings.menuKelvinAt(i / (double)(TRACK_SAMPLES - 1));
             schedule = new SettingsCheckRow(activity,"Schedule appearance",state.enabled,null);
             addView(schedule,new LayoutParams(-1,dp(56)));
             bedtime = new SettingsCheckRow(activity,"Schedule Bedtime",state.bedtime,null);
@@ -275,8 +280,7 @@ final class AppearanceSettings {
             form.addView(radios(new String[]{"Color text", "Color background"}, profile.background ? 1 : 0, i -> {
                 profile.background = i == 1;
                 target.setText(targetLabel(profile));
-                changed.run();
-                scheduleGradientRefresh();
+                scheduleColorFrame(ALL_TRACKS);
             }));
             LinearLayout presets = new LinearLayout(activity);
             presets.addView(action("Save preset", () -> namePreset(profile)), new LayoutParams(0, -2, 1));
@@ -286,11 +290,20 @@ final class AppearanceSettings {
                 v -> String.format(Locale.ROOT, "%.1f", v * 360), v -> v / 360,0);
             Control white = control("Whiteness (%)", profile.white, v -> profile.white = v,
                 v -> String.format(Locale.ROOT, "%.1f", v * 100), v -> v / 100,1);
-            Control temp = control("Color temperature (K)", profile.position, v -> profile.position = v,
-                v -> Integer.toString(kelvinAt(v)), AppearanceSettings::positionAt,2);
+            Control temp = control("Color temperature (K)",
+                ReaderSettings.menuTemperatureFraction(kelvinAt(profile.position)),
+                v -> profile.position = positionAt(ReaderSettings.menuKelvinAt(v)),
+                v -> Integer.toString(ReaderSettings.menuKelvinAt(v)),
+                ReaderSettings::menuTemperatureFraction,2);
             profileControls = new Control[]{hue,white,temp};
-            finish = () -> { hue.finish(); white.finish(); temp.finish(); };
-            refreshGradients();
+            finish = () -> {
+                hue.finish();
+                white.finish();
+                temp.finish();
+                removeCallbacks(colorRefresh);
+                applyColorFrame();
+            };
+            refreshGradients(ALL_TRACKS);
         }
 
         private String targetLabel(Profile profile) {
@@ -389,50 +402,37 @@ final class AppearanceSettings {
             return control;
         }
 
-        private void scheduleGradientRefresh() {
-            removeCallbacks(gradientRefresh);
-            postDelayed(gradientRefresh,120);
+        private void scheduleColorFrame(int tracks) {
+            if (pendingTracks == 0) postOnAnimation(colorRefresh);
+            pendingTracks |= tracks;
         }
 
-        private void refreshGradients() {
-            if(profileControls.length!=3)return;
-            Profile profile=state.profiles[state.selected];
-            for(Control control:profileControls) {
-                int[] colors=gradientColors(profile,control.gradientAxis);
-                AppPalette.gradientTrack(control.slider,colors);
-            }
+        private void applyColorFrame() {
+            int tracks = pendingTracks;
+            if (tracks == 0) return;
+            pendingTracks = 0;
+            changed.run();
+            refreshGradients(tracks);
         }
 
-        private int[] gradientColors(Profile profile,int axis) {
-            int[] colors=new int[9];
-            try {
-                for(int i=0;i<colors.length;i++) {
-                    double value=i/(double)(colors.length-1);
-                    Profile sample=new Profile();
-                    sample.background=profile.background;
-                    sample.hue=profile.hue;
-                    sample.white=profile.white;
-                    sample.position=profile.position;
-                    if(axis==0)sample.hue=value*360;
-                    else if(axis==1)sample.white=value;
-                    else sample.position=value;
-                    JSONObject palette=new JSONObject(MainActivity.nativePalette(sample.json().toString()));
-                    JSONArray rgb=palette.optJSONArray(sample.background?"paper":"ink");
-                    colors[i]=Color.rgb((int)Math.round(255*rgb.optDouble(0)),
-                        (int)Math.round(255*rgb.optDouble(1)),(int)Math.round(255*rgb.optDouble(2)));
-                }
-                return colors;
-            } catch(Exception|LinkageError unavailable) {
-                for(int i=0;i<colors.length;i++) {
-                    float value=i/(float)(colors.length-1);
-                    if(axis==0)colors[i]=Color.HSVToColor(new float[]{value*360,1,1});
-                    else if(axis==1)colors[i]=Color.HSVToColor(new float[]{(float)profile.hue,1-value,1});
-                    else {
-                        float[] tint=ReaderSettings.temperature(kelvinAt(value));
-                        colors[i]=Color.rgb((int)(255*tint[0]),(int)(255*tint[1]),(int)(255*tint[2]));
-                    }
-                }
-                return colors;
+        @Override protected void onVisibilityChanged(View view, int visibility) {
+            super.onVisibilityChanged(view, visibility);
+            if (visibility == VISIBLE && profileControls != null) refreshGradients(0);
+        }
+
+        private void refreshGradients(int requested) {
+            dirtyTracks |= requested;
+            if (!isShown() || profileControls.length != 3 || dirtyTracks == 0) return;
+            int tracks = dirtyTracks;
+            int[] colors = MainActivity.nativeAppearanceTracks(state.profiles[state.selected].json().toString(),
+                    tracks, temperatureSamples);
+            if (colors == null || colors.length != 3 * TRACK_SAMPLES) return;
+            dirtyTracks = 0;
+            for (Control control : profileControls) {
+                int axis = control.gradientAxis;
+                if ((tracks & (1 << axis)) == 0) continue;
+                AppPalette.gradientTrack(control.slider, java.util.Arrays.copyOfRange(colors,
+                        axis * TRACK_SAMPLES, (axis + 1) * TRACK_SAMPLES));
             }
         }
 
@@ -479,7 +479,7 @@ final class AppearanceSettings {
                         if (user) apply(value / 10000.0);
                     }
                     public void onStartTrackingTouch(SeekBar view) {}
-                    public void onStopTrackingTouch(SeekBar view) { scheduleGradientRefresh(); }
+                    public void onStopTrackingTouch(SeekBar view) {}
                 });
                 number.setOnFocusChangeListener((view, focus) -> { if (!focus) finish(); });
                 number.setOnEditorActionListener((view, action, event) -> { finish(); return false; });
@@ -505,8 +505,7 @@ final class AppearanceSettings {
             void apply(double value) {
                 render(value);
                 update.accept(position);
-                changed.run();
-                scheduleGradientRefresh();
+                scheduleColorFrame(ALL_TRACKS ^ (1 << gradientAxis));
             }
 
             void finish() {

@@ -33,17 +33,58 @@ const MAX_CHUNK_OVERHEAD: usize = 256 * 1024;
 const MAX_OUTPUT_PACKETS: usize = 64;
 const TCP_BUFFER_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-// A UDP mapping can silently disappear while reading a page. Allow multiple
-// SYN retransmissions, then let the caller retry once with a fresh tunnel.
-fn read_connect_timeout(previous_route: Option<Route>) -> Duration {
-    match previous_route {
-        Some(Route::Cached | Route::Primary | Route::Standby) => Duration::from_secs(4),
-        None | Some(Route::TorFallback) => CONNECT_TIMEOUT,
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const DIRECT_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const DIRECT_READ_REKEY_TIMEOUT: Duration = Duration::from_millis(1800);
+const RENDER_IDLE_TIMEOUT: Duration = Duration::from_secs(100);
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(2);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn read_timeouts(route: Option<Route>) -> (Duration, Duration) {
+    match route {
+        Some(Route::Cached | Route::Primary | Route::Standby | Route::Derp) => {
+            (DIRECT_READ_TIMEOUT, DIRECT_READ_TIMEOUT)
+        }
+        None | Some(Route::TorFallback) => (CONNECT_TIMEOUT, IDLE_TIMEOUT),
     }
 }
-const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
-const RENDER_IDLE_TIMEOUT: Duration = Duration::from_secs(100);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct ResponseProgress {
+    requested: Instant,
+    last_byte: Instant,
+    bytes: usize,
+}
+impl ResponseProgress {
+    fn new(requested: Instant) -> Self {
+        Self {
+            requested,
+            last_byte: requested,
+            bytes: 0,
+        }
+    }
+
+    fn observe(&mut self, bytes: usize, now: Instant) -> Option<Duration> {
+        if bytes <= self.bytes {
+            return None;
+        }
+        let first_byte = (self.bytes == 0).then(|| now.duration_since(self.requested));
+        self.bytes = bytes;
+        self.last_byte = now;
+        first_byte
+    }
+
+    fn until_stall(&self, now: Instant, idle: Duration) -> Duration {
+        idle.saturating_sub(now.duration_since(self.last_byte))
+    }
+
+    fn stall_reason(&self) -> &'static str {
+        if self.bytes == 0 {
+            "virtual TCP first response byte timed out"
+        } else {
+            "virtual TCP response body stalled"
+        }
+    }
+}
 
 // UDP/onion input wakes the future immediately. Only arm a timer when the
 // virtual TCP stack needs service or an application deadline is due.
@@ -84,7 +125,7 @@ fn progress_bytes(framing: &Framing, received: usize) -> u64 {
     }
 }
 
-/// One HTTP response returned by [`get`]. The body is the decoded HTTP entity.
+/// One HTTP response. The body is the decoded HTTP entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
@@ -97,23 +138,40 @@ pub struct Response {
 /// Each call creates a fresh smoltcp TCP socket and rotates its source port,
 /// while all packets continue to use the caller's existing authenticated
 /// `DirectSession`.
-pub async fn get(session: &mut DirectSession, target: &str) -> Result<Response> {
-    get_with_previous_route(session, target, None).await
-}
-
-pub(crate) async fn get_with_previous_route(
+pub(crate) async fn get_with_route(
     session: &mut DirectSession,
     target: &str,
-    previous_route: Option<Route>,
+    route: Option<Route>,
 ) -> Result<Response> {
     validate_target(target)?;
-    let deadline = read_connect_timeout(previous_route);
-    tokio::time::timeout(
-        TOTAL_TIMEOUT,
-        request_inner(session, target, None, deadline),
-    )
+    let (connect, idle) = read_timeouts(route);
+    let rekey = match route {
+        Some(Route::Cached | Route::Primary | Route::Standby) => DIRECT_READ_REKEY_TIMEOUT,
+        _ => connect,
+    };
+    tokio::time::timeout(TOTAL_TIMEOUT, async {
+        refresh_before_request(session, rekey).await?;
+        request_inner(session, target, None, connect, idle, None).await
+    })
     .await
     .map_err(|_| anyhow::anyhow!("HTTP request exceeded its total deadline"))?
+}
+
+pub(crate) async fn get_prefetch(
+    session: &mut DirectSession,
+    target: &str,
+    id: u64,
+) -> Result<Response> {
+    validate_target(target)?;
+    request_inner(
+        session,
+        target,
+        None,
+        DIRECT_READ_TIMEOUT,
+        DIRECT_READ_TIMEOUT,
+        Some(id),
+    )
+    .await
 }
 
 /// Send a bounded JSON POST through the same encrypted WireGuard path as GET.
@@ -128,10 +186,18 @@ pub async fn post_json(session: &mut DirectSession, target: &str, body: &[u8]) -
         body.len() <= MAX_JSON_REQUEST_BYTES,
         "JSON request body is too large"
     );
-    tokio::time::timeout(
-        TOTAL_TIMEOUT,
-        request_inner(session, target, Some(body), CONNECT_TIMEOUT),
-    )
+    tokio::time::timeout(TOTAL_TIMEOUT, async {
+        refresh_before_request(session, CONNECT_TIMEOUT).await?;
+        request_inner(
+            session,
+            target,
+            Some(body),
+            CONNECT_TIMEOUT,
+            RENDER_IDLE_TIMEOUT,
+            None,
+        )
+        .await
+    })
     .await
     .map_err(|_| anyhow::anyhow!("HTTP request exceeded its total deadline"))?
 }
@@ -170,19 +236,43 @@ fn build_request(target: &str, json_body: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
+// Refresh between requests and preserve a separate budget for the TCP SYN.
+async fn refresh_before_request(session: &mut DirectSession, budget: Duration) -> Result<()> {
+    let started = Instant::now();
+    match session.rekey_if_due(budget).await {
+        Ok(true) => {
+            crate::transport::record_rekey();
+            crate::transport::connection_stage(
+                "WireGuard key refresh completed",
+                Some(started.elapsed()),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            crate::transport::connection_stage(
+                "Existing WireGuard path check failed",
+                Some(started.elapsed()),
+            );
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 async fn request_inner(
     session: &mut DirectSession,
     target: &str,
     json_body: Option<&[u8]>,
     connect_timeout: Duration,
+    idle_timeout: Duration,
+    prefetch_id: Option<u64>,
 ) -> Result<Response> {
     let _clear_progress = ClearProgress;
-    // Renew only between requests, on the existing path. No background task
-    // and no HTTP bytes sent before a successful refresh (including print).
+    // Refresh only at the start of an owned request, on the current path.
+    // No background task runs, and print POSTs renew keys before HTTP bytes.
     if session.rekey_if_due(connect_timeout).await? {
         crate::transport::record_rekey();
     }
-    // A slow but successful rekey must not spend the new TCP SYN budget.
     let start = Instant::now();
     let mut seed_bytes = [0u8; 8];
     getrandom::fill(&mut seed_bytes).context("secure randomness unavailable")?;
@@ -208,19 +298,14 @@ async fn request_inner(
         .map_err(|_| anyhow::anyhow!("unable to start the virtual TCP connection"))?;
 
     let request = build_request(target, json_body);
-    let idle_timeout = if json_body.is_some() {
-        RENDER_IDLE_TIMEOUT
-    } else {
-        IDLE_TIMEOUT
-    };
-    let mut request_sent = false;
-    let mut last_activity = Instant::now();
+    let mut progress = None::<ResponseProgress>;
     let mut response_bytes = Vec::with_capacity(4096);
 
-    loop {
+    let prefetch_deadline = prefetch_id.map(|_| start + PREFETCH_TIMEOUT);
+    let abandoned = loop {
         poll_and_send(session, &mut iface, &mut device, &mut sockets, start).await?;
 
-        if !request_sent && sockets.get::<tcp::Socket>(handle).may_send() {
+        if progress.is_none() && sockets.get::<tcp::Socket>(handle).may_send() {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             let written = socket
                 .send_slice(&request)
@@ -229,8 +314,8 @@ async fn request_inner(
                 written == request.len(),
                 "HTTP request was only partly queued"
             );
-            request_sent = true;
-            last_activity = Instant::now();
+            crate::transport::connection_stage("in-tunnel TCP connected", Some(start.elapsed()));
+            progress = Some(ResponseProgress::new(Instant::now()));
             poll_and_send(session, &mut iface, &mut device, &mut sockets, start).await?;
         }
 
@@ -248,7 +333,12 @@ async fn request_inner(
         }
         let received = response_bytes.len() != previous_length;
         if received {
-            last_activity = Instant::now();
+            if let Some(first) = progress
+                .as_mut()
+                .and_then(|p| p.observe(response_bytes.len(), Instant::now()))
+            {
+                crate::transport::connection_stage("HTTP first response byte", Some(first));
+            }
             let max_wire = MAX_HEADER_BYTES + MAX_RESPONSE_BYTES + MAX_CHUNK_OVERHEAD;
             ensure!(
                 response_bytes.len() <= max_wire,
@@ -261,12 +351,18 @@ async fn request_inner(
             (socket.may_recv(), socket.can_recv(), socket.is_active())
         };
         // SYN-SENT is active but may_recv() is false until SYN-ACK.
-        let closed = !is_active || (request_sent && !may_recv && !can_recv);
+        let closed = !is_active || (progress.is_some() && !may_recv && !can_recv);
         if let Some(response) = if received || closed {
             parse_response(&response_bytes, closed)?
         } else {
             None
         } {
+            if let Some(progress) = &progress {
+                crate::transport::connection_stage(
+                    "HTTP response complete",
+                    Some(progress.requested.elapsed()),
+                );
+            }
             // A complete response has already been authenticated. A failed
             // final ACK or FIN must not discard it and replay the request.
             if !matches!(
@@ -293,22 +389,38 @@ async fn request_inner(
         }
 
         let now = Instant::now();
-        if !request_sent && now.duration_since(start) >= connect_timeout {
-            bail!("virtual TCP connection timed out");
-        }
-        if now.duration_since(last_activity) >= idle_timeout {
-            bail!("virtual TCP response stalled");
+        let mut remaining = if let Some(progress) = &progress {
+            let remaining = progress.until_stall(now, idle_timeout);
+            if remaining.is_zero() {
+                bail!(progress.stall_reason());
+            }
+            remaining
+        } else {
+            let remaining = connect_timeout.saturating_sub(now.duration_since(start));
+            if remaining.is_zero() {
+                bail!("virtual TCP connection timed out");
+            }
+            remaining
+        };
+        if let Some(deadline) = prefetch_deadline {
+            let prefetch_time = deadline.saturating_duration_since(now);
+            if prefetch_time.is_zero() {
+                break "prefetch timed out";
+            }
+            remaining = remaining.min(prefetch_time);
         }
 
         if can_recv {
             continue; // drain a wrapped TCP receive buffer before waiting.
         }
-        let mut remaining = idle_timeout.saturating_sub(now.duration_since(last_activity));
-        if !request_sent {
-            remaining = remaining.min(connect_timeout.saturating_sub(now.duration_since(start)));
-        }
         let wait = next_wait(iface.poll_delay(stack_now(start), &sockets), remaining);
-        match tokio::time::timeout(wait, session.receive_ipv4()).await {
+        let incoming = tokio::select! {
+            biased;
+            _ = crate::transport::prefetch_cancelled(prefetch_id.unwrap_or(0)),
+                if prefetch_id.is_some() => break "prefetch canceled",
+            packet = tokio::time::timeout(wait, session.receive_ipv4()) => packet,
+        };
+        match incoming {
             Ok(Ok(packet)) => {
                 ensure!(
                     packet.len() <= MTU,
@@ -316,12 +428,18 @@ async fn request_inner(
                 );
                 ensure!(device.rx.is_none(), "virtual TCP receive queue is occupied");
                 device.rx = Some(packet);
-                last_activity = Instant::now();
             }
             Ok(Err(error)) => return Err(error).context("virtual WireGuard receive failed"),
             Err(_) => {}
         }
-    }
+    };
+    sockets.get_mut::<tcp::Socket>(handle).abort();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(20),
+        poll_and_send(session, &mut iface, &mut device, &mut sockets, start),
+    )
+    .await;
+    bail!(abandoned)
 }
 
 fn configured_interface(
@@ -744,15 +862,31 @@ mod tests {
     }
 
     #[test]
-    fn early_recovery_is_only_for_get_on_a_reused_direct_route() {
-        for route in [Route::Cached, Route::Primary, Route::Standby] {
-            assert_eq!(read_connect_timeout(Some(route)), Duration::from_secs(4));
+    fn tcp_and_response_waits_use_the_connected_route() {
+        for route in [Route::Cached, Route::Primary, Route::Standby, Route::Derp] {
+            assert_eq!(
+                read_timeouts(Some(route)),
+                (DIRECT_READ_TIMEOUT, DIRECT_READ_TIMEOUT)
+            );
         }
-        assert_eq!(read_connect_timeout(None), Duration::from_secs(20));
-        assert_eq!(
-            read_connect_timeout(Some(Route::TorFallback)),
-            CONNECT_TIMEOUT
-        );
+        assert_eq!(read_timeouts(None), (CONNECT_TIMEOUT, IDLE_TIMEOUT));
+        assert_eq!(read_timeouts(Some(Route::TorFallback)), (CONNECT_TIMEOUT, IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn tcp_packets_without_response_bytes_do_not_extend_either_stall_deadline() {
+        let start = Instant::now();
+        let mut progress = ResponseProgress::new(start);
+        let idle = DIRECT_READ_TIMEOUT;
+        let just_before = start + idle - Duration::from_millis(1);
+        assert_eq!(progress.observe(0, just_before), None);
+        assert_eq!(progress.until_stall(start + idle, idle), Duration::ZERO);
+        assert_eq!(progress.stall_reason(), "virtual TCP first response byte timed out");
+
+        assert_eq!(progress.observe(40, just_before), Some(idle - Duration::from_millis(1)));
+        assert_eq!(progress.observe(40, just_before + idle), None);
+        assert_eq!(progress.until_stall(just_before + idle, idle), Duration::ZERO);
+        assert_eq!(progress.stall_reason(), "virtual TCP response body stalled");
     }
 
     #[test]

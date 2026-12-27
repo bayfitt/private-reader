@@ -20,6 +20,11 @@ for path in [Path.cwd(), Path(wire)]:
         receipts[(name, version[1:])] = license_name.removesuffix(" (*)")
 
 texts = {}
+license_source_overrides = {
+    # The crates.io BoringTun archive used by Cargo omits its BSD license file.
+    # Keep the exact upstream notice from the checked-in source copy.
+    ("boringtun", "0.7.1"): Path.cwd() / "headscale_mini/vendor/boringtun",
+}
 lines = ["Private Reader. Android native runtime dependencies and license notices.",
          "The Tor directory cache uses a modified tor-dirmgr with a redb backend."]
 for (name, version), label in sorted(receipts.items()):
@@ -27,7 +32,10 @@ for (name, version), label in sorted(receipts.items()):
         raise SystemExit("retired native dependency: "+name)
     if "GPL" in label and " OR " not in label:
         raise SystemExit("review copyleft dependency "+name+" "+label)
-    base = sources[(name, version)]
+    source_key = (name, version)
+    base = license_source_overrides.get(source_key, sources[source_key])
+    if source_key in license_source_overrides and not (base / "LICENSE.md").is_file():
+        raise SystemExit(f"missing required bundled license for {name} {version}")
     refs = []
     for file in sorted(base.iterdir()):
         if not (file.is_file() and file.name.upper().startswith(("LICENSE","NOTICE","COPYING","COPYRIGHT"))):

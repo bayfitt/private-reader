@@ -103,8 +103,13 @@ pub fn private_dir(path: &Path) -> Result<()> {
 
 impl Lab {
     pub fn open() -> Result<Self> {
-        let root = PathBuf::from(env::var_os("HOME").context("HOME not set")?)
-            .join(".local/share/private-reader-android-emulator");
+        let root = if let Some(dir) = env::var_os("READER_LAB_ROOT") {
+            PathBuf::from(dir)
+        } else {
+            PathBuf::from(env::var_os("HOME").context("HOME not set")?)
+                .join(".local/share/private-reader-android-emulator")
+        };
+        ensure!(root.is_absolute(), "lab root must be absolute");
         ensure!(
             root.join("sdk/platform-tools/adb").is_file(),
             "missing dedicated lab SDK at {}",

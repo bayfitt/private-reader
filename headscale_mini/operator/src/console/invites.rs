@@ -48,6 +48,9 @@ fn prepared<'a>(bytes: &'a [u8], serial: &str) -> Result<Prepared<'a>> {
 impl VaultEntry {
     fn seal(base: &Path, serial: &str, bytes: &[u8]) -> Result<Self> {
         prepared(bytes, serial)?;
+        Self::seal_bytes(base, serial, bytes)
+    }
+    pub(super) fn seal_bytes(base: &Path, aad: &str, bytes: &[u8]) -> Result<Self> {
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("no entropy for storage"))?;
         let key = live::private(&base.join("invite.vault"))?;
@@ -56,7 +59,7 @@ impl VaultEntry {
                 (&nonce).into(),
                 Payload {
                     msg: bytes,
-                    aad: serial.as_bytes(),
+                    aad: aad.as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("could not protect invitation"))?;
@@ -66,6 +69,9 @@ impl VaultEntry {
         })
     }
     fn open(&self, base: &Path, serial: &str) -> Result<Zeroizing<Vec<u8>>> {
+        self.open_bytes(base, serial)
+    }
+    pub(super) fn open_bytes(&self, base: &Path, aad: &str) -> Result<Zeroizing<Vec<u8>>> {
         ensure!(self.ciphertext.len() <= 24000, "invalid invitation record");
         let key = live::private(&base.join("invite.vault"))?;
         XChaCha20Poly1305::new((&*key).into())
@@ -73,31 +79,12 @@ impl VaultEntry {
                 (&self.nonce).into(),
                 Payload {
                     msg: &hex::decode(&self.ciphertext)?,
-                    aad: serial.as_bytes(),
+                    aad: aad.as_bytes(),
                 },
             )
             .map(Zeroizing::new)
             .map_err(|_| anyhow::anyhow!("could not verify stored invitation"))
     }
-}
-
-// A second invitation for the same device must advance its signed profile.
-// Only the owner of the exclusive console lock calls this. Reserving an
-// unused number after a crash is harmless, reusing the last value is not.
-fn reserve_epoch(base: &Path, floor: u64) -> Result<u64> {
-    let path = base.join("invite-epoch.json");
-    let previous = if path.try_exists()? {
-        serde_json::from_reader::<_, u64>(File::open(&path)?)?
-    } else {
-        0
-    };
-    let value = previous
-        .max(floor)
-        .checked_add(1)
-        .context("epoch exhausted")?
-        .max(now());
-    save_json(&path, &value)?;
-    Ok(value)
 }
 
 impl Console {
@@ -123,7 +110,7 @@ impl Console {
             .arg("prepare")
             .arg(self.base.join("management.json"))
             .arg(self.base.join("signing-root"))
-            .arg(reserve_epoch(&self.base, self.config.epoch)?.to_string())
+            .arg(self.store.reserve_epoch(self.config.epoch)?.to_string())
             .arg(hints.v6.to_string());
         if let Some(v4) = hints.v4 {
             issue.arg(v4.to_string());
@@ -142,7 +129,7 @@ impl Console {
         };
         entry.add(now(), "One-use invite prepared");
         map.insert(serial.clone(), entry);
-        save_json(&self.index_path(), map)?;
+        self.store.save_index(map)?;
         Ok(serial)
     }
 
@@ -156,7 +143,7 @@ impl Console {
             ensure!(entry.revoked.is_none(), "already revoked");
             entry.pending = Some(Pending::Revoke);
             entry.add(now(), "Revocation requested");
-            save_json(&self.index_path(), map)?;
+            self.store.save_index(map)?;
         }
         let entry = map.get_mut(serial).context("unknown invite")?;
         let serial_bytes = serial_bytes(serial)?;
@@ -240,13 +227,13 @@ impl Console {
             Status::Declined if entry.pending == Some(Pending::Issue) => {
                 // An authenticated refusal is conclusive. No credential was shared.
                 map.remove(serial);
-                save_json(&self.index_path(), map)?;
+                self.store.save_index(map)?;
                 bail!("broker declined the new invitation")
             }
             _ => bail!("broker could not confirm invitation"),
         }
         response["pending"] = json!(entry.pending.is_some());
-        save_json(&self.index_path(), map)?;
+        self.store.save_index(map)?;
         Ok(response)
     }
 }
@@ -255,15 +242,6 @@ impl Console {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    #[test]
-    fn issued_profile_always_advances_past_the_installed_epoch() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let first = reserve_epoch(dir.path(), 7)?;
-        assert!(first > 7);
-        assert!(reserve_epoch(dir.path(), 7)? > first);
-        assert!(reserve_epoch(dir.path(), u64::MAX).is_err());
-        Ok(())
-    }
     #[test]
     fn stored_credentials_are_confidential_and_bound_to_serial() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -277,6 +255,23 @@ mod tests {
         assert!(!serde_json::to_string(&vault)?.contains("test-secret"));
         assert_eq!(*vault.open(dir.path(), &serial)?, raw);
         assert!(vault.open(dir.path(), &hex::encode_upper([8; 12])).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod store_epoch_tests {
+    use super::super::{Index, store::Store};
+    use anyhow::Result;
+
+    #[test]
+    fn issued_profile_always_advances_past_the_installed_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), &Index::new(), 0)?;
+        let first = store.reserve_epoch(7)?;
+        assert!(first > 7);
+        assert!(store.reserve_epoch(7)? > first);
+        assert!(store.reserve_epoch(u64::MAX).is_err());
         Ok(())
     }
 }

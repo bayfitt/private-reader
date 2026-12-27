@@ -23,14 +23,19 @@ final class ConnectionDiagnosticsFormatter {
             "Enrollment status · (enrolled|not enrolled|pending|expired|rejected|unknown)");
     private static final Pattern CONNECTION_STAGE_STARTED_EVENT = Pattern.compile(
             "Connection stage · (?:cached UDP handshake started|Tor registration started|Tor route refresh started|"
-                    + "direct UDP handshake started|Tor relay authorization started)");
+                    + "direct UDP handshake started|Tor relay authorization started|"
+                    + "Nostr route recovery started|DERP WireGuard handshake started|DERP WireGuard handshake completed)");
     private static final Pattern CONNECTION_STAGE_TIMED_EVENT = Pattern.compile(
             "Connection stage · (cached UDP handshake completed|cached UDP handshake unavailable|"
                     + "Tor registration completed|Tor registration failed|Tor route refresh completed|"
                     + "Tor route refresh unavailable|Tor route refresh failed|"
                     + "direct UDP handshake completed|direct UDP handshake timed out|"
                     + "direct UDP handshake unavailable|Tor relay connected|Tor relay timed out|"
-                    + "Tor relay authorization rejected|Tor relay unavailable|HTTP request failed) · "
+                    + "WireGuard key refresh completed|Existing WireGuard path check failed|"
+                    + "Nostr restored direct WireGuard|Nostr route recovery unavailable|"
+                    + "DERP WireGuard handshake completed|DERP WireGuard handshake unavailable|"
+                    + "Tor relay authorization rejected|Tor relay unavailable|in-tunnel TCP connected|"
+                    + "HTTP first response byte|HTTP response complete|HTTP request failed) · "
                     + "([0-9]{1,9}) ms");
 
     private static final String SAFE_BOOLEAN = "(?:yes|no|unknown)";
@@ -50,6 +55,8 @@ final class ConnectionDiagnosticsFormatter {
                     + ", IPv4 " + SAFE_FAMILY + ", IPv6 " + SAFE_FAMILY);
 
     private static final String[] SAFE_NATIVE_TRACE_DETAILS = {
+            "Recovering the direct route over Nostr", "Nostr could not restore the direct route",
+            "Connecting to an encrypted DERP relay", "DERP relay unavailable",
             "Network changed. Reconnect on next request",
             "Tor wake · Enrollment", "Tor wake · LeaseMissing", "Tor wake · LeaseInvalid",
             "Tor wake · LeaseExpired", "Tor wake · LegacyRouteRefresh",
@@ -65,6 +72,7 @@ final class ConnectionDiagnosticsFormatter {
             "Tor stopped · X-Wing lease verified · connecting WireGuard",
             "Cached WireGuard handshake complete",
             "Encrypted Tor WireGuard relay handshake complete",
+            "Encrypted DERP WireGuard relay handshake complete",
             "WireGuard handshake complete · sealed lease saved",
             "Signed Reader profile loaded",
             "Tor address changed · ready to register",
@@ -83,11 +91,14 @@ final class ConnectionDiagnosticsFormatter {
             "Reader registration or direct connection failed",
             "Enrollment token removed from app state",
             "Tor WireGuard relay · same signed hub membership · Tor active",
+            "DERP WireGuard relay · cached hub membership · Tor off",
             "Direct WireGuard recovered on the same socket", "Direct read interrupted · retrying the signed lease",
             "WireGuard connected · library request failed"
     };
 
     private static final String[] SAFE_ANDROID_TRACE_DETAILS = {
+            "Signed relay configuration loaded", "Signed relay configuration rejected",
+            "Signed relay configuration refreshed", "Signed relay configuration unavailable",
             "Native WireGuard configuration failed",
             "Native network-change notification failed",
             "Android default network notifications unavailable",
@@ -439,6 +450,12 @@ final class ConnectionDiagnosticsFormatter {
                         "Cached WireGuard handshake complete",
                         "Encrypted Tor WireGuard relay handshake complete",
                         "WireGuard handshake complete · sealed lease saved",
+                        "Recovering the direct route over Nostr",
+                        "Nostr could not restore the direct route",
+                        "Connecting to an encrypted DERP relay",
+                        "DERP relay unavailable",
+                        "Encrypted DERP WireGuard relay handshake complete",
+                        "DERP WireGuard relay · cached hub membership · Tor off",
                         "Direct WireGuard · IPv4 UDP · cached lease · Tor off",
                         "Direct WireGuard · IPv4 UDP · new lease · Tor off",
                         "Direct WireGuard · IPv6 UDP · cached lease · Tor off",

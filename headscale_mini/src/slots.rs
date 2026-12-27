@@ -1,6 +1,6 @@
 //! Two independent 32 MiB slots. Never invalidate the only good commit.
 //! Checksums detect torn writes. They do not authenticate a malicious host.
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -14,6 +14,21 @@ const HEADER_PREFIX: usize = 60;
 const MAX_PAYLOAD: usize = HALF - SECTOR;
 const CRC32_POLYNOMIAL: u32 = 0xedb88320;
 type Slot = (u64, Vec<u8>);
+
+fn sync_after_write(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "hermit")]
+    {
+        // Uhyve's production runner opens mapped state files with O_SYNC;
+        // Hermit reports fsync as unsupported, while each write is already
+        // confirmed by the host before returning.
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        file.sync_all()
+    }
+}
 
 #[inline]
 fn crc32_bit(value: u32) -> u32 {
@@ -182,10 +197,10 @@ pub fn save(file: &mut File, bytes: &[u8]) -> Result<u64> {
         page[..tail.len()].copy_from_slice(tail);
         file.write_all(&page)?;
     }
-    file.sync_all()?;
+    sync_after_write(file)?;
     file.seek(SeekFrom::Start(target))?;
     file.write_all(&header(seq, bytes))?;
-    file.sync_all()?;
+    sync_after_write(file)?;
     ensure!(
         matches!(inspect(file,target)?.1,Some((s,data)) if s==seq && data==bytes),
         "snapshot failed verification"

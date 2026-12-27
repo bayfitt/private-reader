@@ -2,12 +2,12 @@
 //! refreshes the NAT state. The hub's signed response acts as the ACK and
 //! binds updates to its current, random boot nonce.
 use crate::state::{self, Key};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use control_proto::{
-    update::{self, Entry, Hello, HubStatus, Renewal, CLOCK_MARGIN, TTL},
     Message,
+    update::{self, CLOCK_MARGIN, Entry, Hello, HubStatus, Renewal, TTL},
 };
-use peer_wire::{Peer, MAX_DATAGRAM};
+use peer_wire::{MAX_DATAGRAM, Peer};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     net::UdpSocket,
     sync::watch,
-    time::{sleep_until, Instant},
+    time::{Instant, sleep_until},
 };
 
 // One hub per process. A receipt must never promise revocation merely because

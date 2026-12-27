@@ -242,6 +242,7 @@ fn wrap_uncompressed(
     c: Layout,
     width: f32,
 ) -> Result<Vec<Line>> {
+    let c = Layout { size: line.shape.size, ..c };
     let fragments = wrap(&line.shape.text, font, rtl, f, c, width, None)?;
     let mut offset = line.offset;
     let mut rows = Vec::with_capacity(fragments.len().max(1));
@@ -352,6 +353,7 @@ impl Flow {
             latin_words = hebrew_words.clone();
         }
         let english = v.english.as_deref().unwrap_or("");
+        let sizes: [f32; 3] = std::array::from_fn(|track| options.track_size(c, track));
         let count = hebrew_words.len();
         let labels = std::array::from_fn::<_, 3, _>(|i| marker(v, index, i));
         let mut lanes: [Lane; 3] = [
@@ -399,7 +401,7 @@ impl Flow {
                         f,
                         &en.text[lead..word.end],
                         font(c, 2),
-                        c.size,
+                        sizes[2],
                         false,
                     )?) * minimum
                         > widths[2]
@@ -439,7 +441,7 @@ impl Flow {
                         f,
                         &shown,
                         if latin_fallback { c.hebrew_font } else { font(c, track) },
-                        c.size,
+                        sizes[track],
                         track == 0 || latin_fallback,
                     )?);
                     if range.len() <= 384 && cache.len() < 256 {
@@ -451,8 +453,10 @@ impl Flow {
             Ok(Line { offset: range.start, shape: shaped, scale: 1. })
         };
         let mut joined = prior.open && prior.widths == widths;
-        let space = c.size * 0.38;
-        let mut inset = prior.used.map(|w| if w > 0. { w + space } else { 0. });
+        let mut inset = std::array::from_fn(|track| {
+            let used = prior.used[track];
+            if used > 0. { used + sizes[track] * 0.38 } else { 0. }
+        });
         if joined {
             for (track, width) in widths.into_iter().enumerate().filter(|(_, w)| *w > 0.) {
                 let end = if track == 2 {

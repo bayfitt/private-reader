@@ -7,20 +7,39 @@ publish = false
 
 [workspace]
 
+[features]
+default = ["direct-hub"]
+direct-hub = [
+    "dep:control-proto",
+    "dep:reader-derp",
+    "dep:httparse",
+    "dep:socket2",
+    "dep:tokio",
+    "dep:smoltcp",
+    "dep:wg-link",
+]
+
 [dependencies]
 anyhow = "1"
-control-proto = { path = "../control-proto" }
+control-proto = { path = "../control-proto", optional = true }
+reader-derp = { path = "../reader-derp", optional = true }
 getrandom = "0.4"
 hex = "0.4"
-httparse = "1.10"
+httparse = { version = "1.10", optional = true }
 peer-wire = { path = "../peer-wire" }
 reader-snapshot = { path = "../../reader-hermit-pilot/reader-snapshot", features = ["api"] }
+serde_json = "1"
 sha2 = "0.10"
-smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
-wg-link = { path = "../wg-link" }
+socket2 = { version = "0.6.7", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"], optional = true }
+wg-link = { path = "../wg-link", optional = true }
 
 [target.'cfg(not(target_os = "hermit"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["event", "fs", "net", "std"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+private-reader-gpu = { path = "../..", default-features = false }
 
 [profile.release]
 panic = "abort"

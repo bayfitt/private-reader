@@ -4,8 +4,14 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+derp = ["dep:reader-derp"]
+nostr = ["dep:reader-nostr"]
+
 [dependencies]
 reader-kem = { path = "../reader-kem" }
+reader-derp = { path = "../reader-derp", optional = true }
+reader-nostr = { path = "../reader-nostr", optional = true }
 anyhow = "1"
 control-proto = { path = "../control-proto" }
 wg-link = { path = "../wg-link" }

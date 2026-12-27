@@ -1,16 +1,24 @@
-//! Hand off the verified root to the unmodified, Snix-built broker as PID 1.
+//! Verify the root, then hand off to the broker or supervise the optional hub.
 use std::{
     ffi::CStr,
     fs::{self, File},
     io::{self, Read},
+    net::{Ipv4Addr, UdpSocket},
     os::unix::{
         fs::{symlink, FileExt, PermissionsExt},
         process::CommandExt,
     },
-    process::Command,
+    process::{Child, Command},
+    thread,
+    time::Duration,
 };
 
 const BROKER: &str = "/bin/headscale_mini";
+const HUB: &str = "/sbin/reader-hub";
+const HUB_KEYS: &str = "/var/lib/hub-keys";
+const CORPUS: &str = "/corpus";
+const CORPUS_PIN: &str = "/corpus-manifest.sha256";
+const HUB_BIND: &str = "127.0.0.1";
 
 fn mount(src: &CStr, dir: &CStr, fs: &CStr) -> io::Result<()> {
     // SAFETY: all C strings live through the syscall and data is optional.
@@ -132,12 +140,133 @@ fn verify_root() -> io::Result<()> {
     Ok(())
 }
 
+fn single_guest_enabled(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(|arg| arg == "hsm.single_guest=1")
+}
+
+fn read_pin(path: &str) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > 66 {
+        return Err(io::Error::other("invalid corpus manifest pin file"));
+    }
+    let contents = fs::read_to_string(path)?;
+    let pin = contents.strip_suffix('\n').unwrap_or(&contents);
+    let pin = pin.strip_suffix('\r').unwrap_or(pin);
+    if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid corpus manifest pin"));
+    }
+    Ok(pin.to_owned())
+}
+
+fn loopback_socket() -> io::Result<UdpSocket> {
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+}
+
+fn ensure_loopback() -> io::Result<()> {
+    let socket = loopback_socket()
+        .map_err(|error| io::Error::other(format!("Asterinas loopback is unavailable: {error}")))?;
+    drop(socket);
+    eprintln!("puzzle-init: loopback ready");
+    Ok(())
+}
+
+fn stop_child(child: &mut Child) -> io::Result<()> {
+    let _ = child.kill();
+    child.wait().map(|_| ())
+}
+
+fn stop_pair(broker: &mut Child, hub: &mut Child) {
+    let _ = broker.kill();
+    let _ = hub.kill();
+    let _ = broker.wait();
+    let _ = hub.wait();
+}
+
+fn supervise(broker: &mut Child, hub: &mut Child) -> io::Result<()> {
+    loop {
+        let broker_status = match broker.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                stop_pair(broker, hub);
+                return Err(io::Error::other(format!("wait for broker: {error}")));
+            }
+        };
+        if let Some(status) = broker_status {
+            return match stop_child(hub) {
+                Ok(()) => Err(io::Error::other(format!("broker exited: {status}"))),
+                Err(error) => Err(io::Error::other(format!(
+                    "broker exited: {status}; stop hub: {error}"
+                ))),
+            };
+        }
+
+        let hub_status = match hub.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                stop_pair(broker, hub);
+                return Err(io::Error::other(format!("wait for hub: {error}")));
+            }
+        };
+        if let Some(status) = hub_status {
+            return match stop_child(broker) {
+                Ok(()) => Err(io::Error::other(format!("reader hub exited: {status}"))),
+                Err(error) => Err(io::Error::other(format!(
+                    "reader hub exited: {status}; stop broker: {error}"
+                ))),
+            };
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn hub_option<'a>(cmdline: &'a str, name: &str) -> &'a str {
+    cmdline
+        .split_ascii_whitespace()
+        .find_map(|arg| arg.strip_prefix(name))
+        .unwrap_or("-")
+}
+
+fn launch_single_guest(pin: &str, cmdline: &str) -> io::Result<()> {
+    ensure_loopback()?;
+    let mut hub = Command::new(HUB);
+    if cmdline
+        .split_ascii_whitespace()
+        .any(|arg| arg == "hsm.hub_adapter=1")
+    {
+        hub.args([
+            "serve-adapter",
+            HUB_KEYS,
+            CORPUS,
+            pin,
+            "10.0.2.15",
+            "10.0.2.2:51821",
+            hub_option(cmdline, "hsm.hub_v6="),
+            hub_option(cmdline, "hsm.hub_stun="),
+        ]);
+    } else {
+        hub.args(["serve", HUB_KEYS, CORPUS, pin, HUB_BIND]);
+    }
+    let mut hub = hub.spawn()?;
+    let mut broker = match Command::new(BROKER).arg("run-asterinas-guest").spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = stop_child(&mut hub);
+            return Err(error);
+        }
+    };
+    eprintln!("puzzle-init: supervising broker and single-guest reader hub");
+    supervise(&mut broker, &mut hub)
+}
+
 fn run() -> io::Result<()> {
     // Asterinas mounts devtmpfs for block root boot before starting /init.
     mount(c"proc", c"/proc", c"proc")?;
     verify_root()?;
     // Test replacement media on a second disk, keeping a usable root.
-    if fs::read_to_string("/proc/cmdline")?
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    if cmdline
         .split_ascii_whitespace()
         .any(|arg| arg == "pzfs_test_reject=1")
     {
@@ -163,6 +292,10 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("invalid ext2 snapshot backing file"));
     }
     symlink(slots, "/dev/reader-slots")?;
+    if single_guest_enabled(&cmdline) {
+        let pin = read_pin(CORPUS_PIN)?;
+        return launch_single_guest(&pin, &cmdline);
+    }
     eprintln!("puzzle-init: handing off to broker");
     Err(Command::new(BROKER).exec())
 }
@@ -173,7 +306,7 @@ fn main() {
         std::process::exit(1);
     }
     if let Err(e) = run() {
-        eprintln!("puzzle-init: stopped before broker: {e}");
+        eprintln!("puzzle-init: startup or service failure: {e}");
     }
     // SAFETY: these no-pointer calls only run as the isolated guest's PID 1.
     unsafe {
@@ -182,5 +315,31 @@ fn main() {
     }
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_pin, single_guest_enabled};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn single_guest_flag_requires_an_exact_argument() {
+        assert!(single_guest_enabled("console=ttyS0 hsm.single_guest=1"));
+        assert!(!single_guest_enabled("console=ttyS0 hsm.single_guest=0"));
+        assert!(!single_guest_enabled("console=ttyS0 xhsm.single_guest=1"));
+    }
+
+    #[test]
+    fn fixture_pin_accepts_one_optional_line_ending_and_rejects_bad_input() {
+        let path = std::env::temp_dir().join(format!("puzzle-init-pin-{}", std::process::id()));
+        let pin = "a".repeat(64);
+        fs::write(&path, format!("{pin}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(read_pin(path.to_str().unwrap()).unwrap(), pin);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, "not-a-pin\n").unwrap();
+        assert!(read_pin(path.to_str().unwrap()).is_err());
+        fs::remove_file(path).unwrap();
     }
 }
