@@ -27,10 +27,13 @@ preferred route; Tor can relay WireGuard traffic under the same enrollment
 when UDP is unavailable. These details describe the existing Asterinas
 deployment and its operator runtime, not the one-image Hermit guest. See the
 [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
-for the candidate architecture, isolated rehearsal, cutover gates, and
-single-writer migration procedure. Keep Asterinas serving production until
-those gates are verified; the existence of a Hermit build target does not
-mean the deployed service has been switched.
+for the candidate architecture, isolated rehearsal instructions, and the
+remaining production prerequisites. The guide is not a production migration
+procedure: a freeze, state-transfer, route-switch, and rollback sequence has
+not been documented or verified. Keep Asterinas serving production until the
+acceptance gates pass and an operator runbook is reviewed and rehearsed; the
+existence of a Hermit build target does not mean the deployed service has been
+switched.
 
 Local management is authenticated with the installed operator key. Keep the dashboard socket private. Only the trusted proxy may supply identity headers. Keep backups, site configuration, the signing root, management seed, encrypted pending codes, invite vault key, service identity and state disk outside the repository and Nix store. Protect the Android signing key separately.
 
@@ -41,10 +44,15 @@ planned downtime and verify the backup hashes before migration. The
 [offline migration helper](../headscale_mini/operator/src/bin/reader-enable-live.rs)
 pins the management public key. Run it only against an offline copy under a
 private directory; it does not stop or start system services. For a Hermit
-production cutover, follow the separate freeze, stop, state-transfer, verify,
-and rollback sequence in the Hermit guide. A parallel Hermit rehearsal must
-use disposable state and different onion and WireGuard identities. Never run
-two guests with the same live state or service identity.
+production cutover, no freeze, stop, state-transfer, verification, route-switch,
+or rollback procedure is currently provided. Do not direct production traffic
+to Hermit on the basis of the build or lab smoke alone. Before a future cutover,
+write and rehearse a single-writer plan that covers the state and keys to move,
+the exact traffic route, health checks, and recovery without restoring stale
+credentials; the [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
+lists the missing evidence and deployment inputs. A parallel Hermit rehearsal
+must use disposable state and different onion and WireGuard identities. Never
+run two guests with the same live state or service identity.
 
 After new invitations or revocations have been accepted, rolling the registry
 back to an old backup can revive spent credentials. Preserve the current
@@ -63,4 +71,4 @@ do not start a guest from the stale registry.
 | Access remains pending | Refresh the console and retry the pending action using the same serial. Check signed confirmation and the generation applied by the hub. |
 | User lost app data | Revoke the old serial and issue a new invitation. An APK download cannot restore device keys. |
 
-For deployment rehearsals use isolated service identities and a disposable private test namespace. The host-specific service unit, disk preflight and console proxy are examples. Configure them for your own filesystem and private identity boundary before use.
+For deployment rehearsals use isolated service identities and a disposable private test namespace. The host-specific service unit, disk preflight and console proxy are examples, not a ready-to-run Hermit production configuration. The repository does not provide a Hermit service unit, host-to-guest route, or Tailscale Serve mapping; determine and review those for the target host before any production change.

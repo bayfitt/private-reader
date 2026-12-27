@@ -92,16 +92,33 @@ page-bottom commentary until the request and layout contract is versioned and
 verified end to end. The browser print layout keeps commentary at the page
 bottom and hides controls through print styles.
 
-## Compatibility and cutover boundary
+## Rehearsal and production cutover status
 
 The `asterinas` Cargo feature remains an alias for `full-network` for existing
 hosted launch workflows. This package does not change the running Asterinas
 service, its database, its relay routes, or its traffic. Keep the existing
 endpoint live while the Hermit image is tested in a separate disposable lab.
-Cutover requires the outstanding gates above, a verified durable state and
-key-handling plan, and an operator runbook for rollback. The image build by
-itself is not a production deployment.
+The isolated smoke above is a lab rehearsal. It does not switch the deployed
+service or establish production readiness. The image build by itself is not a
+production deployment.
 
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
 guest certificate/key lifecycle; that behavior is not supplied by this image.
+
+No production cutover procedure is currently provided. Keep Asterinas serving
+production and do not change the tailnet route until the following artifacts
+exist, are reviewed, and have been exercised in a disposable rehearsal:
+
+| Required before a route change | Evidence the operator must provide | Current status |
+| --- | --- | --- |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The HTTP smoke covers only the cases listed above; remaining gates are not accepted. |
+| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The repository says HTTPS is supplied by Tailscale Serve on Debian but contains no production route mapping, host-to-guest proxy configuration, or route-switch command. |
+| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | No Hermit production state-transfer procedure or verified restore evidence is supplied. Do not share live state or service identities between guests. |
+| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | `deploy/uhyve/run.sh` is a foreground launcher that requires an existing TAP and KVM; no production supervisor or host network setup is included here. |
+| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | No rollback sequence is documented. Restoring stale registry state can revive spent credentials; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
+
+This table is a list of blockers, not an executable migration procedure. Do not
+infer missing host addresses, keys, state paths, ports, commands, or firewall
+rules from the lab defaults. Record the target-specific values and prove the
+single-writer and rollback behavior before proposing a production route change.
