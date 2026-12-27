@@ -1,0 +1,29 @@
+[Unit]
+Description=Private Reader Hermit pilot guest under Uhyve
+Requires=reader-hermit-pilot-netns.service
+After=local-fs.target reader-hermit-pilot-netns.service
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=-/etc/reader-hermit-pilot/reader-hermit-pilot.env
+UMask=0077
+ExecStartPre=/usr/bin/test -x ${READER_HERMIT_PILOT_RUNNER}
+ExecStartPre=/usr/bin/test -x ${UHYVE_BIN}
+ExecStartPre=/usr/bin/test -f ${READER_HERMIT_PILOT_GUEST}
+ExecStartPre=/usr/bin/test -d ${READER_HERMIT_PILOT_SNAPSHOT_DIR}
+ExecStartPre=/usr/bin/test -f ${READER_HERMIT_PILOT_SNAPSHOT_DIR}/manifest.bin
+ExecStartPre=/usr/bin/test -d ${READER_HERMIT_PILOT_STATE_DIR}
+ExecStartPre=/usr/bin/test -d ${READER_HERMIT_PILOT_STATE_DIR}/reader
+ExecStartPre=/usr/bin/test -f ${READER_HERMIT_PILOT_STATE_DIR}/reader.slots
+ExecStart=/usr/bin/ip netns exec reader-hermit-pilot ${READER_HERMIT_PILOT_RUNNER} ${READER_HERMIT_PILOT_GUEST} --storage-dir ${READER_HERMIT_PILOT_SNAPSHOT_DIR} --state-dir ${READER_HERMIT_PILOT_STATE_DIR} --manifest-sha256 ${READER_HERMIT_PILOT_MANIFEST_SHA256} --tap reader-pilot --ip 10.254.253.2 --prefix 30 --gateway 10.254.253.1 --memory 512MiB --cpus 1
+Restart=always
+RestartSec=5s
+TimeoutStopSec=45s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
