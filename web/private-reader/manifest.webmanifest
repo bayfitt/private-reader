@@ -1,0 +1,15 @@
+{
+  "id": "./",
+  "name": "Private Reader",
+  "short_name": "Reader",
+  "description": "A private, cross-platform reader for your verified library.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "orientation": "any",
+  "icons": [
+    { "src": "./icons/reader-native.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

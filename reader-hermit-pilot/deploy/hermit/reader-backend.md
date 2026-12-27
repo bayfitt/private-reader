@@ -33,6 +33,30 @@ redb storage; the snapshot exporter and operator database run on Debian with
 Turso. Keep site keys, user library data, state disks and signing files outside
 the checkout.
 
+## Package the browser reader into a snapshot
+
+The PWA source lives in `web/private-reader`. It is served from the immutable
+Reader snapshot, so building the Hermit ELF alone does not update the browser
+app. On Debian, run the snapshot exporter with a private, operator-managed
+asset directory containing `library-pins.json` and `library/` metadata. Do not
+use a public source checkout as that private data directory. The exporter opens
+the local Turso SQLite database read-only and writes a new snapshot directory.
+
+```sh
+export PRIVATE_READER_ASSETS_ROOT=/srv/reader/private/assets
+export PRIVATE_READER_WEB_ROOT="$PWD/web/private-reader"
+cargo run --locked \
+  --manifest-path reader-hermit-pilot/reader-snapshot/exporter/Cargo.toml \
+  -- /srv/reader/private/reader.db /srv/reader/snapshots/reader-candidate
+unset PRIVATE_READER_ASSETS_ROOT PRIVATE_READER_WEB_ROOT
+```
+
+Use paths for your deployment and a new output directory. Treat the exported
+snapshot as private Reader data: it contains the library pin manifest and
+metadata as well as the PWA shell. Mount that snapshot read-only for the
+isolated guest smoke. The source assets supplied to the exporter are not copied
+into the Hermit ELF.
+
 ## Smoke scope and remaining gates
 
 The disposable test harness is at `headscale_mini/tests/hermit_e2e/run.py`.

@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#ffffff">
+    <meta name="color-scheme" content="light dark">
+    <meta name="description" content="A private, cross-platform reader for your verified library.">
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="icon" href="./icons/reader-native.png" type="image/png">
+    <link rel="apple-touch-icon" href="./icons/reader-native.png">
+    <link rel="stylesheet" href="./styles.css">
+    <title>Private Reader</title>
+  </head>
+  <body data-auth="checking" data-reader-view="library" data-reader-controls="hidden" data-theme="light" data-reading-layout="verse">
+    <header class="topbar">
+      <div class="app-title-row" aria-label="Current Reader location">
+        <span class="app-title-hebrew" id="appTitleHebrew" lang="he" dir="rtl"></span>
+        <span class="app-title-english" id="appTitle" tabindex="-1" role="heading" aria-level="1">Private Reader · Library</span>
+      </div>
+      <div id="connectionPill" class="connection-pill" aria-label="Reader connection: Loading">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connectionLabel">Connecting</span>
+      </div>
+    </header>
+
+    <div class="app-shell">
+      <aside class="library-panel" id="libraryPanel" aria-label="Library">
+        <div class="library-toolbar">
+          <button class="back-link" id="libraryBack" hidden>←</button>
+          <button class="tool-button" id="settingsOpen">Settings</button>
+          <button class="tool-button" id="continueButton" hidden>Last reading</button>
+        </div>
+        <div id="libraryStatus" class="library-status" role="status">Checking your private library…</div>
+        <div class="library-heading">
+          <h2 id="libraryPath">All books · <span class="work-count" id="workCount">— catalog works</span></h2>
+        </div>
+        <label class="search-box">
+          <span class="sr-only">Search English and Hebrew titles</span>
+          <input id="librarySearch" type="search" autocomplete="off" placeholder="Search English / Hebrew titles" disabled>
+        </label>
+        <nav id="libraryList" class="library-list" aria-label="Books and categories"></nav>
+      </aside>
+
+      <main class="main-panel" id="mainPanel">
+        <section class="welcome-view" id="welcomeView">
+          <h1 class="welcome-title">Private Reader</h1>
+          <p class="welcome-copy" id="welcomeCopy">Use the one-time invitation you received to add this browser to your library.</p>
+          <div class="welcome-status" id="welcomeStatus" role="status" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span><span>Connecting to your private library…</span>
+          </div>
+          <div class="invite-panel" id="invitePanel" hidden>
+            <p class="invite-copy">Open the invitation from the person who invited you, or paste its code below.</p>
+            <form id="inviteForm" class="invite-form" novalidate>
+              <label class="field-label" for="invitationCode">Invitation code</label>
+              <input class="text-field" id="invitationCode" name="invitation" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="256" required>
+              <button class="primary-button" id="redeemInviteButton" type="submit">Open my library <span aria-hidden="true">→</span></button>
+              <p class="invite-status" id="inviteStatus" role="alert"></p>
+            </form>
+          </div>
+          <div class="welcome-actions">
+            <button class="secondary-button" id="retryConnectionButton" hidden>Try again</button>
+          </div>
+        </section>
+
+        <section class="work-view" id="workView" hidden>
+          <div class="work-title-row">
+            <button class="back-link" id="workBack">← Library</button>
+          <button class="primary-button compact" id="readFirstButton">Read from beginning</button>
+          </div>
+          <h1 class="sr-only" id="workTitle"></h1>
+          <p class="sr-only" id="workHebrewTitle" lang="he" dir="rtl"></p>
+          <p class="sr-only" id="workCategory"></p>
+          <div class="section-heading sr-only"><h2>Sections</h2><span id="sectionCount"></span></div>
+          <label class="search-box section-search">
+            <span class="sr-only">Find a chapter or section</span>
+            <input id="sectionSearch" type="search" autocomplete="off" placeholder="Find chapter, section or daf">
+          </label>
+          <div id="sectionsList" class="sections-list"></div>
+          <p id="sectionsEmpty" class="empty-state" hidden>No sections match that search.</p>
+        </section>
+
+        <section class="reader-view" id="readerView" hidden>
+          <button type="button" id="readerControlsLauncher" class="reader-controls-launcher" aria-label="Open reader controls">Reader controls</button>
+          <div class="reader-toolbar" id="readerToolbar" role="toolbar" aria-label="Reading controls">
+            <button class="back-link" id="readerBack">← Sections</button>
+            <button class="tool-button" id="openLibraryButton" hidden>Library</button>
+            <button class="tool-button" id="readerSettingsOpen">Reading menu</button>
+            <button class="icon-button" id="readerPreviousSection" aria-label="Previous section">←</button>
+            <button class="icon-button" id="readerNextSection" aria-label="Next section">→</button>
+            <div class="reader-tools">
+              <button class="tool-button" id="printButton" aria-label="Print this section">Print</button>
+            </div>
+          </div>
+          <div class="passage-heading">
+            <div>
+              <p class="eyebrow" id="passageWork"></p>
+              <h1 id="passageReference"></h1>
+            </div>
+            <div class="chapter-nav">
+              <button class="icon-button" id="previousSection" aria-label="Previous section">←</button>
+              <button class="icon-button" id="nextSection" aria-label="Next section">→</button>
+            </div>
+          </div>
+          <div id="readerStatus" class="reader-loading" role="status" aria-live="polite" hidden></div>
+          <div id="readerNotice" class="reader-notice" role="alert" hidden></div>
+          <div id="passageContent" class="passage-content" tabindex="0" aria-label="Reader passage. Triple tap to open the reading menu."></div>
+          <p class="print-commentary-warning" id="printCommentaryWarning" role="status" hidden></p>
+          <div class="print-document" id="printDocument" hidden aria-hidden="true"></div>
+          <div class="reader-bottom-nav">
+            <button class="secondary-button" id="previousSectionBottom">← Previous</button>
+            <button class="secondary-button" id="nextSectionBottom">Next →</button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="menuTitle">
+      <form method="dialog" class="settings-form">
+        <div class="dialog-heading">
+          <div><h2 id="menuTitle">Settings</h2></div>
+          <button class="icon-button" value="cancel" aria-label="Close settings">×</button>
+        </div>
+        <nav class="reader-menu-actions" id="readerMenuActions" aria-label="Reading navigation" hidden>
+          <div class="reader-menu-book-title" id="readerMenuBookTitle" aria-label="Current book">
+            <span class="reader-menu-book-hebrew" id="readerMenuBookHebrew" lang="he" dir="rtl"></span>
+            <span class="reader-menu-book-english" id="readerMenuBookEnglish"></span>
+          </div>
+          <p class="reader-menu-section" id="readerMenuSection" aria-label="Current section"></p>
+          <label class="reader-menu-book-select" for="readerMenuBook">
+            <span class="sr-only">Book</span>
+            <select id="readerMenuBook" aria-label="Book"></select>
+          </label>
+          <div class="reader-menu-row reader-menu-section-nav">
+            <button class="icon-button" id="readerMenuPrevious" type="button" aria-label="Previous section">←</button>
+            <label class="reader-menu-section-number">
+              <span class="sr-only">Section number</span>
+              <input id="readerMenuSectionNumber" type="number" min="1" step="1" inputmode="numeric" aria-label="Section number">
+            </label>
+            <button class="tool-button" id="readerMenuGo" type="button">Go</button>
+            <button class="icon-button" id="readerMenuNext" type="button" aria-label="Next section">→</button>
+          </div>
+          <label class="reader-menu-reference" for="readerMenuReference">
+            <span class="sr-only">Reference or daf</span>
+            <input id="readerMenuReference" type="search" autocomplete="off" placeholder="Reference or daf, e.g. Berakhot 2a">
+          </label>
+          <div class="reader-menu-row">
+            <button class="tool-button" id="readerMenuLibrary" type="button">Library</button>
+            <button class="tool-button" id="readerMenuSections" type="button">Open reference</button>
+          </div>
+          <div class="reader-menu-row reader-menu-row-three">
+            <button class="tool-button" id="readerMenuCommentary" type="button" aria-expanded="false" aria-controls="readerMenuCommentaryPanel">Commentary</button>
+            <button class="tool-button text-size-button" id="readerMenuSmallerText" type="button" aria-label="Decrease text size">A−</button>
+            <button class="tool-button text-size-button" id="readerMenuLargerText" type="button" aria-label="Increase text size">A+</button>
+          </div>
+          <section class="reader-menu-commentary-panel" id="readerMenuCommentaryPanel" aria-labelledby="readerMenuCommentaryHeading" hidden>
+            <h3 id="readerMenuCommentaryHeading">Print commentary at page bottoms</h3>
+            <p class="commentary-print-help">Choose pinned commentary sources. Notes print in a footer after that page’s verses.</p>
+            <p class="reader-menu-commentary-status" id="readerMenuCommentaryStatus" role="status" aria-live="polite"></p>
+            <div class="reader-menu-commentary-sources" id="readerMenuCommentarySources"></div>
+            <button class="tool-button" id="readerMenuCommentaryRetry" type="button" hidden>Retry commentary links</button>
+          </section>
+          <div class="reader-menu-row">
+            <button class="tool-button" id="readerMenuCopyHebrew" type="button">Copy Hebrew</button>
+            <button class="tool-button" id="readerMenuCopyEnglish" type="button">Copy English</button>
+          </div>
+          <div class="reader-menu-row">
+            <button class="tool-button" id="readerMenuCopyLatin" type="button">Copy Latin</button>
+            <button class="tool-button" id="readerMenuCopyPlainLatin" type="button">Copy plain Latin</button>
+          </div>
+          <div class="reader-menu-row">
+            <button class="tool-button" id="readerMenuPrint" type="button">Print / Save PDF</button>
+            <button class="tool-button" id="readerMenuDetails" type="button" aria-expanded="false">Details</button>
+          </div>
+          <button class="tool-button reader-menu-print-settings-button" id="readerMenuPrintSettings" type="button" aria-expanded="false" aria-controls="readerMenuPrintPanel">Print settings</button>
+          <section class="reader-menu-print-panel" id="readerMenuPrintPanel" aria-labelledby="readerMenuPrintHeading" hidden>
+            <h3 id="readerMenuPrintHeading">Print settings</h3>
+            <label class="setting-field" for="printScope">
+              <span>Print scope</span>
+              <select id="printScope">
+                <option value="section">Current section</option>
+                <option value="range">Selected verse / paragraph range</option>
+                <option value="section-range">Selected section range</option>
+                <option value="work">Whole work</option>
+              </select>
+            </label>
+            <p class="field-hint" id="printScopeHint">Print the full section currently open in the reader.</p>
+            <div class="print-range-fields" id="printRangeFields" hidden>
+              <label class="setting-field" for="printRangeStart"><span>From</span><select id="printRangeStart" aria-label="First verse or paragraph to print"></select></label>
+              <label class="setting-field" for="printRangeEnd"><span>Through</span><select id="printRangeEnd" aria-label="Last verse or paragraph to print"></select></label>
+            </div>
+            <div class="print-range-fields" id="printSectionRangeFields" hidden>
+              <label class="setting-field" for="printSectionStart"><span>From section</span><select id="printSectionStart" aria-label="First section to print"></select></label>
+              <label class="setting-field" for="printSectionEnd"><span>Through section</span><select id="printSectionEnd" aria-label="Last section to print"></select></label>
+            </div>
+            <div class="print-option-grid">
+              <label class="setting-field" for="printPaper">
+                <span>Paper</span>
+                <select id="printPaper">
+                  <option value="letter">US Letter</option>
+                  <option value="a4">A4</option>
+                  <option value="legal">US Legal</option>
+                  <option value="custom">Custom size</option>
+                </select>
+              </label>
+              <label class="setting-field" for="printOrientation">
+                <span>Orientation</span>
+                <select id="printOrientation"><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select>
+              </label>
+            </div>
+            <div class="print-custom-dimensions" id="printCustomDimensions" hidden>
+              <label class="setting-field" for="printPaperWidth"><span>Short side · mm</span><input id="printPaperWidth" type="number" min="100" max="500" step="1" inputmode="decimal"></label>
+              <label class="setting-field" for="printPaperHeight"><span>Long side · mm</span><input id="printPaperHeight" type="number" min="100" max="500" step="1" inputmode="decimal"></label>
+            </div>
+            <fieldset class="print-margins">
+              <legend>Page and binding · mm</legend>
+              <label for="printMarginTop">Top<input id="printMarginTop" type="number" min="0" max="50" step="1" inputmode="decimal"></label>
+              <label for="printMarginBottom">Bottom<input id="printMarginBottom" type="number" min="0" max="50" step="1" inputmode="decimal"></label>
+              <label for="printMarginInside">Inside<input id="printMarginInside" type="number" min="0" max="50" step="1" inputmode="decimal"></label>
+              <label for="printMarginOutside">Outside<input id="printMarginOutside" type="number" min="0" max="50" step="1" inputmode="decimal"></label>
+            </fieldset>
+            <div class="print-option-grid">
+              <label class="setting-field" for="printBinding"><span>Binding</span><select id="printBinding"><option value="left">Left-bound</option><option value="right">Right-bound</option></select></label>
+              <label class="setting-field" for="printGutter"><span>Spine gutter · mm</span><input id="printGutter" type="number" min="0" max="50" step="0.5" inputmode="decimal"></label>
+            </div>
+            <label class="setting-field" for="printTextSize">
+              <span>Default print text size · pt</span>
+              <input id="printTextSize" type="number" min="8" max="48" step="1" inputmode="decimal">
+            </label>
+            <label class="setting-field" for="printPageSizeOverrides">
+              <span>Per-page text size · page:pt</span>
+              <input id="printPageSizeOverrides" type="text" maxlength="512" autocomplete="off" placeholder="2:22, 4:16" aria-describedby="printPageSizeHelp">
+            </label>
+            <p class="field-hint" id="printPageSizeHelp">Optional overrides use page:size in points. Example: 2:22, 4:16.</p>
+            <div class="print-preset-fields">
+              <label class="setting-field" for="printPresetList"><span>Saved print presets</span><select id="printPresetList"><option value="">No saved presets</option></select></label>
+              <label class="setting-field" for="printPresetName"><span>Preset name</span><input id="printPresetName" type="text" maxlength="64" autocomplete="off"></label>
+              <div class="print-preset-actions">
+                <button class="secondary-button" id="printPresetSave" type="button">Save</button>
+                <button class="secondary-button" id="printPresetApply" type="button" disabled>Apply</button>
+                <button class="secondary-button" id="printPresetDelete" type="button" disabled>Delete</button>
+              </div>
+            </div>
+          </section>
+          <pre class="reader-menu-details" id="readerMenuDetailsText" hidden></pre>
+        </nav>
+        <button class="secondary-button install-button" id="installButton" type="button" hidden>Install Private Reader</button>
+        <h3 class="reader-menu-settings-title" id="readerMenuSettingsTitle" hidden>Settings</h3>
+        <section class="appearance-settings" id="appearanceSettings" aria-labelledby="appearanceTitle">
+          <h4 id="appearanceTitle">Appearance</h4>
+          <label class="setting-toggle" for="appearanceEnabled">
+            <span>Schedule appearance</span>
+            <input id="appearanceEnabled" type="checkbox">
+          </label>
+          <label class="setting-toggle" id="appearanceBedtimeRow" for="appearanceBedtime" hidden>
+            <span>Schedule Bedtime</span>
+            <input id="appearanceBedtime" type="checkbox">
+          </label>
+          <p class="appearance-active" id="appearanceActive" role="status" aria-live="polite">Active profile · Day</p>
+          <label class="setting-field" for="appearanceProfile">
+            <span>Profile</span>
+            <select id="appearanceProfile">
+              <option value="0">Day</option>
+              <option value="1">Night</option>
+              <option value="2">Bedtime</option>
+            </select>
+          </label>
+          <label class="setting-field" for="appearanceStart">
+            <span>Starts at</span>
+            <input class="appearance-time" id="appearanceStart" type="time" step="60" value="07:00">
+          </label>
+          <fieldset class="appearance-target">
+            <legend>Color target</legend>
+            <label><input id="appearanceText" name="appearanceTarget" type="radio">Color text</label>
+            <label><input id="appearanceBackground" name="appearanceTarget" type="radio" checked>Color background</label>
+          </fieldset>
+          <label class="setting-range" for="appearanceHue">
+            <span>Hue <output id="appearanceHueValue">0°</output></span>
+            <input id="appearanceHue" type="range" min="0" max="360" step="1" value="0">
+          </label>
+          <label class="setting-range" for="appearanceWhiteness">
+            <span>Whiteness <output id="appearanceWhitenessValue">100.0%</output></span>
+            <input id="appearanceWhiteness" type="range" min="0" max="100" step="0.1" value="100">
+          </label>
+          <div class="appearance-temperature">
+            <label class="setting-range" for="appearanceTemperature">
+              <span>Color temperature <output id="appearanceTemperatureValue">6500 K</output></span>
+              <input id="appearanceTemperature" type="range" min="0" max="10000" step="1" value="10000">
+            </label>
+            <div class="appearance-temperature-number">
+              <button class="icon-button" id="appearanceTemperatureLower" type="button" aria-label="Lower color temperature slightly">−</button>
+              <input id="appearanceTemperatureNumber" type="number" min="800" max="6500" step="1" inputmode="numeric" value="6500" aria-label="Color temperature in Kelvin">
+              <button class="icon-button" id="appearanceTemperatureHigher" type="button" aria-label="Raise color temperature slightly">+</button>
+            </div>
+          </div>
+          <div class="appearance-presets">
+            <label class="setting-field" for="appearancePresetName">
+              <span>Preset name</span>
+              <input id="appearancePresetName" class="appearance-name" type="text" maxlength="64" autocomplete="off">
+            </label>
+            <button class="secondary-button" id="appearanceSavePreset" type="button">Save named preset</button>
+            <label class="setting-field" for="appearancePresetList">
+              <span>Saved color presets</span>
+              <select id="appearancePresetList"><option value="">No saved presets</option></select>
+            </label>
+            <div class="appearance-preset-actions">
+              <button class="secondary-button" id="appearanceApplyPreset" type="button" disabled>Apply</button>
+              <button class="secondary-button" id="appearanceReplacePreset" type="button" disabled>Replace selected preset</button>
+              <button class="secondary-button" id="appearanceDeletePreset" type="button" disabled>Delete</button>
+            </div>
+          </div>
+        </section>
+        <label class="setting-field" for="appTheme" hidden>
+          <span>App theme</span>
+          <select id="appTheme">
+            <option value="light">Black on white</option>
+            <option value="dark">White on black</option>
+            <option value="temperature">Temperature on black</option>
+          </select>
+        </label>
+        <label class="setting-field" for="readingLayout">
+          <span>Reading layout</span>
+          <select id="readingLayout">
+            <option value="continuous">Continuous</option>
+          </select>
+        </label>
+        <label class="setting-toggle" for="keepScreenOn">
+          <span>Keep screen on</span>
+          <input id="keepScreenOn" type="checkbox" checked aria-describedby="keepScreenOnStatus">
+        </label>
+        <p class="field-hint" id="keepScreenOnStatus" role="status" aria-live="polite">The screen stays awake while this app is open when the browser supports it.</p>
+        <label class="setting-range" for="lineSpacing">
+          <span>Line spacing <output id="lineSpacingValue">1.85×</output></span>
+          <input id="lineSpacing" type="range" min="1.25" max="2.65" step="0.05" value="1.85">
+        </label>
+        <label class="setting-range" for="columnSpacing">
+          <span>Column spacing <output id="columnSpacingValue">10 px</output></span>
+          <input id="columnSpacing" type="range" min="0" max="32" step="1" value="10">
+        </label>
+        <div class="settings-rule"></div>
+        <p class="field-hint">Text size is set separately for each column. The reader size buttons scale all three columns together.</p>
+        <label class="setting-range" for="hebrewTextSize">
+          <span>Hebrew text size <output id="hebrewTextSizeValue">18.0 px</output></span>
+          <input id="hebrewTextSize" type="range" min="8" max="64" step="0.5" value="18" aria-label="Hebrew text size">
+        </label>
+        <label class="setting-range" for="transliterationTextSize">
+          <span>Transliteration text size <output id="transliterationTextSizeValue">18.0 px</output></span>
+          <input id="transliterationTextSize" type="range" min="8" max="64" step="0.5" value="18" aria-label="Transliteration text size">
+        </label>
+        <label class="setting-range" for="englishTextSize">
+          <span>English text size <output id="englishTextSizeValue">18.0 px</output></span>
+          <input id="englishTextSize" type="range" min="8" max="64" step="0.5" value="18" aria-label="English text size">
+        </label>
+        <div class="settings-rule"></div>
+        <label class="setting-toggle" for="englishCompressionEnabled">
+          <span>Limit English compression</span>
+          <input id="englishCompressionEnabled" type="checkbox" checked>
+        </label>
+        <label class="setting-range" for="englishCompressionLimit">
+          <span>Maximum English compression <output id="englishCompressionValue">35%</output></span>
+          <input id="englishCompressionLimit" type="range" min="0" max="65" step="1" value="35" aria-label="Maximum English compression">
+        </label>
+        <label class="setting-toggle" for="transliterationCompressionEnabled">
+          <span>Limit transliteration compression</span>
+          <input id="transliterationCompressionEnabled" type="checkbox" checked>
+        </label>
+        <label class="setting-range" for="transliterationCompressionLimit">
+          <span>Maximum transliteration compression <output id="transliterationCompressionValue">0%</output></span>
+          <input id="transliterationCompressionLimit" type="range" min="0" max="65" step="1" value="0" aria-label="Maximum transliteration compression">
+        </label>
+        <label class="setting-toggle" for="englishHyphenation">
+          <span>Hyphenate English</span>
+          <input id="englishHyphenation" type="checkbox" checked>
+        </label>
+        <label class="setting-toggle" for="transliterationCantillation">
+          <span>Show cantillation in transliteration</span>
+          <input id="transliterationCantillation" type="checkbox" checked>
+        </label>
+        <label class="setting-range" for="flickFriction">
+          <span>Flick friction <output id="flickFrictionValue">1.00× standard friction</output></span>
+          <input id="flickFriction" type="range" min="0.5" max="2" step="0.01" value="1" aria-describedby="flickFrictionHint">
+        </label>
+        <p class="field-hint" id="flickFrictionHint">Lower friction lets a flick travel farther. Try it in this scroll area.</p>
+        <div class="flick-test" id="flickTest" tabindex="0" aria-label="Flick test area">
+          <div class="flick-test-content">
+            <p>Flick to test</p>
+            <p>אָב · Av · Father</p><p>בֵּן · Ben · Son</p><p>דָּבָר · Davar · Word</p><p>חָכְמָה · Chokhmah · Wisdom</p><p>מֶלֶךְ · Melekh · King</p>
+            <p>אָב · Av · Father</p><p>בֵּן · Ben · Son</p><p>דָּבָר · Davar · Word</p><p>חָכְמָה · Chokhmah · Wisdom</p><p>מֶלֶךְ · Melekh · King</p>
+            <p>אָב · Av · Father</p><p>בֵּן · Ben · Son</p><p>דָּבָר · Davar · Word</p><p>חָכְמָה · Chokhmah · Wisdom</p><p>מֶלֶךְ · Melekh · King</p>
+          </div>
+        </div>
+        <label class="setting-range" for="hebrewCompression">
+          <span>Hebrew compression <output id="hebrewCompressionValue">100%</output></span>
+          <input id="hebrewCompression" type="range" min="70" max="100" step="1" value="100" aria-describedby="hebrewCompressionHint">
+        </label>
+        <p class="field-hint" id="hebrewCompressionHint">100% keeps the normal width. Lower values fit more Hebrew on each line without changing the font height.</p>
+        <label class="setting-field" for="hebrewFont">
+          <span>Hebrew font</span>
+          <select id="hebrewFont">
+            <option value="sans">Sans</option>
+            <option value="serif">Serif</option>
+            <option value="ezra">Ezra SIL SR</option>
+            <option value="ezra-regular">Ezra SIL</option>
+          </select>
+        </label>
+        <label class="setting-field" for="englishFont">
+          <span>English font</span>
+          <select id="englishFont">
+            <option value="sans">Sans</option>
+            <option value="serif">Serif</option>
+          </select>
+        </label>
+        <label class="setting-field" for="transliterationFont">
+          <span>Transliteration font</span>
+          <select id="transliterationFont">
+            <option value="trope-sans">Trope Sans</option>
+            <option value="trope-serif">Trope Serif</option>
+            <option value="regular">Regular</option>
+          </select>
+        </label>
+        <div class="reading-preview" id="readingPreview" aria-label="Reading settings preview">
+          <span class="preview-hebrew" lang="he" dir="rtl">אָב</span>
+          <span class="preview-latin">Av</span>
+          <span class="preview-english">Father</span>
+        </div>
+        <div class="column-settings" aria-label="Reading columns">
+          <label><span>Hebrew</span><input id="showHebrew" type="checkbox" checked></label>
+          <label><span>Transliteration</span><input id="showTransliteration" type="checkbox" checked></label>
+          <label><span>English</span><input id="showEnglish" type="checkbox" checked></label>
+        </div>
+        <div class="temperature-setting setting-range" id="temperatureSetting" hidden>
+          <label for="temperatureKelvin"><span>Color temperature (K) <output id="temperatureValue">800</output></span></label>
+          <div class="temperature-control">
+            <button class="icon-button" id="temperatureLower" type="button" aria-label="Lower color temperature by three percent of the slider">−</button>
+            <input id="temperatureKelvin" type="range" min="0" max="10000" step="1" value="0" aria-label="Color temperature">
+            <button class="icon-button" id="temperatureHigher" type="button" aria-label="Raise color temperature by three percent of the slider">+</button>
+            <input class="temperature-number" id="temperatureNumber" type="number" min="800" max="6500" step="1" inputmode="numeric" value="800" aria-label="Color temperature in Kelvin">
+          </div>
+        </div>
+        <div class="settings-rule"></div>
+        <details class="advanced-settings">
+          <summary>Connection help for support</summary>
+          <label class="field-label" for="serverOrigin">Reader service address</label>
+          <input class="text-field" id="serverOrigin" type="url" inputmode="url" spellcheck="false" placeholder="https://reader.example.com">
+          <p class="field-hint">The app normally connects to the secure address you opened. Only change this if support gave you a different Reader service address.</p>
+          <div class="settings-actions">
+            <button class="secondary-button" id="checkServerButton" type="button">Check connection</button>
+            <button class="primary-button compact" id="saveServerButton" type="button">Save address</button>
+          </div>
+          <p class="settings-result" id="settingsResult" role="status"></p>
+        </details>
+        <button class="secondary-button sign-out-button" id="signOutButton" type="button" hidden>Sign out of this browser</button>
+        <p class="field-hint">Reader text stays out of browser storage. The app shell can open offline; reading needs an internet connection.</p>
+      </form>
+    </dialog>
+
+    <div class="reader-progress" id="readerProgress" aria-hidden="true" hidden>
+      <span class="reader-progress-thumb" id="readerProgressThumb"></span>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

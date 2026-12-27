@@ -1,0 +1,68 @@
+# Private Reader PWA
+
+This browser reader is a cross-platform companion to the Android Private Reader. It uses the same pinned catalog, per-work metadata, and exact-edition text API. The PWA shell is installable and caches only its own static files. Passage text is fetched on demand and is not written to browser storage.
+
+The original PWA code is dual-licensed under MIT OR Apache-2.0. The licenses in this directory apply only to that code; the Android project keeps its existing license. The embedded CIE colour-matching data is separately licensed under CC BY-SA 4.0 and attributed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). The private pin manifest and work metadata remain deployment data and are not part of this directory.
+
+## Required routes
+
+Serve this directory at `/reader/` over HTTPS and expose these routes on the PWA origin:
+
+- `/reader-data/private-reader-config.json` — deployment-generated JSON with `schema: 1` and `library_pins_sha256`.
+- `/reader-data/library-pins.json` — the matching Private Reader pin manifest.
+- `/reader-data/library/<24-hex-key>.json` — the matching metadata file from `assets/library/`.
+- `/library-data.js` — the catalog whose exact bytes match `catalog_sha256` in the pin manifest.
+- `/api/related/<reference>` — commentary link metadata for a section; the route does not include linked text.
+- `/api/v3/texts/<reference>` — exact edition text, with no fill from another edition.
+
+The browser verifies the private config format, pin-file digest, catalog digest, metadata digest, and exact text tree digest. It rejects redirects and oversized or mismatched responses. Keep the pin manifest and metadata behind the Reader service.
+
+## Android appearance
+
+The PWA uses the Android Reader's default black-on-white palette and offers the same white-on-black and temperature-on-black themes. Its library and work screens use the Android app's bilingual title rows, plain lists, action labels, and section search. While reading, the PWA hides its own header and navigation, fills the dynamic viewport in portrait or landscape, and requests immersive fullscreen where the browser permits it. A small edge tab opens a pull-out reading drawer for book and section navigation, A−/A+ text sizing, copy, print, details, commentary selection, and display preferences. The drawer and its controls do not take space from the passage and are hidden when printing. Triple-tap timing, per-tap limit, movement tolerance, and 55 dp radius match Android. The PWA starts in continuous reading layout with the same line and column spacing and Hebrew, English, and transliteration font choices as Android. Display preferences are saved locally in the browser and are not synced with Android; Hebrew compression starts at 100%. Hebrew compression narrows the Hebrew column horizontally from 100% (normal width) down to 70%, fitting more text per line without reducing its font height; the preference is saved with the other display settings and applies to the reading preview and printed page.
+
+The browser renderer follows the native reader's text-derived column proportions, verse marker placement, and verse/continuous baseline alignment. Android still uses its native Rust glyph shaping and rasterization, so exact glyph extents and line breaks can vary by browser and device. The bundled font file hashes are listed in [fonts/SHA256SUMS](./fonts/SHA256SUMS); their separate upstream notices and licenses are in [FONT-LICENSES.txt](./FONT-LICENSES.txt). The PWA's own MIT OR Apache-2.0 license does not apply to those font files.
+
+The PWA launcher icon is copied from the Android app's `ic_launcher.png` asset so both launchers use the same mark.
+
+## Printing
+
+Use **Print settings** in the pull-out reading drawer to choose the current section, a verse or paragraph range, a section range, or the whole work. Set Letter, A4, Legal, or custom paper dimensions; portrait or landscape orientation; top, bottom, inside, and outside margins; left or right binding and a spine gutter; a default print text size and optional per-page size overrides. Saved print presets can be created, applied, and deleted. **Print / Save PDF** opens the browser or device print sheet, where you can choose a printer or **Save as PDF**.
+
+The print output hides the reading drawer, navigation, and screen controls. It uses continuous spacing, includes the section heading, and keeps each planned Hebrew/transliteration row paired. In the PWA, each planned transliteration row receives one English row; English words are partitioned across those rows and each phrase is horizontally scaled to its row width. Wrapping and hyphenation do not add unmatched lines. If a complete one-to-one Hebrew/transliteration word map is unavailable, the PWA withholds that verse from screen reading with a notice and refuses the print. If an English phrase needs more compression than the selected limit allows, the screen keeps the full phrase visible and shows a notice; printing stops safely.
+
+The drawer's Commentary section reads link metadata from `/api/related/<section-ref>`, then resolves selected sources through the matching pinned metadata and exact-edition text route. Selected notes are placed in a footer at the bottom of each app-laid-out page, alongside that page's verses. Printing stops with a message if the selected notes cannot fit safely. Match the paper size and orientation in the browser print sheet to the drawer settings and keep scale at 100%; printer drivers can still affect pagination.
+
+## Local transliteration
+
+`transliteration.wasm` is built from the small Rust wrapper in [`transliteration-wasm`](./transliteration-wasm/README.md). It uses the vendored `sefaria-transliteration` crate, the checked-in variant table, and the native source-syllable cantillation rules. The browser loads this local asset when a passage opens; no external transliteration request is made.
+
+The WASM build and its three unit tests passed on Modal with Rust 1.100.1 (LLVM 23.1.5). The checked artifact SHA-256 is `9fa46b39fbaad866c46d8c7738ed772c3f46d422287fd9892a911541c50d32ec`. The PWA verifies native per-word transliteration proof records against pinned edition metadata and record hashes. If a verified record is unavailable, it generates transliteration locally once per Hebrew source word and keeps that one-to-one word map for line pairing. Printing stops if any requested Hebrew/transliteration pair is incomplete.
+
+The app uses the HTTPS origin it was opened from by default, so an ordinary reader should not need to install Tailscale or enter a server address. A different API origin is an advanced support setting.
+
+## Everyday use
+
+The first-use experience is one HTTPS link from the person who invited the reader. A link can carry its one-time code in the URL fragment (`/reader/#invite=<code>`); the browser removes that fragment immediately and submits the code in a same-origin POST. A reader can also paste the code into the invitation field. Later visits check the browser session and open the library without asking for a server address or network setup. If access expires or is revoked, the app asks for a fresh browser invitation. Connection errors give a clear next step instead of asking readers to diagnose relays, ports, or network settings.
+
+The PWA client uses this browser-session API contract:
+
+- `GET /api/private-reader/web/session` returns `204` for an active browser or `401` when an invitation is needed.
+- `POST /api/private-reader/web/session` accepts `{ invitation, session_id, session_secret }`. The browser creates a random 128-bit session ID and 256-bit secret in memory, sends them with the one-time invitation, and expects a `204` response that sets a secure, HttpOnly, same-origin cookie.
+- `POST /api/private-reader/web/session/logout` revokes the current browser and clears its cookie.
+
+The PWA client implements the invitation form, fragment cleanup, same-origin cookie requests, recovery copy, and sign-out. The Hermit backend in this repository implements the matching invitation/session routes and private-route gate. Its isolated HTTP smoke covers session exchange, invite replay rejection, and authenticated pinned-library reads. Real-browser secure-cookie behavior, restart durability, revocation, Android enrollment, and production recovery still need their own acceptance evidence; see the [Hermit backend guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md).
+
+## Public access gate
+
+For current phone testing, the HTTPS front end is Tailscale Serve on Debian, outside the Hermit guest. The candidate still needs a verified host-to-guest route mapping. The Hermit service serves the static shell and gates private routes, including config, pins, metadata, catalog, passages, route profile, and PDF rendering, behind its browser session. Production secure-cookie, restart, and recovery gates are still open. Keep the invitation and administration site and APK downloads on their private host. Treat any later public Funnel as a separate deployment gate; it must expose only the reader service.
+
+The PWA implements browser invitation exchange and the same-origin cookie session contract above. The candidate backend has the matching session gate and HTTP listener, but a friendly public URL alone does not prove production access control. Keep private routes behind the gate and require the real-browser, restart, revocation, and denial checks described in the backend guide before public deployment.
+
+The catalog and text API should share the PWA origin. If the API uses a separate HTTPS origin, set it in Reader settings and enable CORS for that origin.
+
+The matching service is in this repository's Hermit backend. The exporter packages `web/private-reader` into the immutable snapshot along with separately supplied private pins and work metadata; follow the [backend build and snapshot guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md). The source checkout does not contain deployment credentials or private library metadata. Tailnet HTTPS currently terminates at Tailscale Serve on Debian, outside the Hermit guest.
+
+## Local preview
+
+Run a static server from this directory, then open its localhost URL. The browser can install the shell on localhost, but reading requires the private routes above. A synthetic end-to-end preview can be run from the Debian task workspace without using private library content.

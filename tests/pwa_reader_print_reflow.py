@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Run focused Private Reader PWA reflow and print checks in local Chrome.
+
+Usage: python3 tests/pwa_reader_print_reflow.py [--chrome /path/to/chrome]
+The harness copies the PWA into a temporary directory and never writes a PDF.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import subprocess
+import tempfile
+import threading
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PWA = ROOT / "web" / "private-reader"
+
+
+FIXTURE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Private Reader reflow and print regression</title>
+<style>html,body{margin:0;font:14px sans-serif}iframe{display:block;width:320px;height:900px;border:0}pre{white-space:pre-wrap}</style></head>
+<body><iframe id="reader" src="./reader/index.html" title="Synthetic Private Reader"></iframe><pre id="result">RUNNING</pre>
+<script>
+const frame = document.getElementById("reader");
+const output = document.getElementById("result");
+const app = () => frame.contentWindow.__fixtureApi;
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const normalized = value => String(value || "").replace(/\s+/g, " ").trim();
+const heWords = ["אָב", "בָּרָא", "אֱלֹהִים", "אֵת", "הַשָּׁמַיִם", "וְאֵת", "הָאָרֶץ", "וַיֹּאמֶר", "יְהִי", "אוֹר", "וְהָיָה", "יוֹם"];
+const latinWords = ["av", "bara", "elohim", "et", "hashamayim", "ve'et", "ha'aretz", "vayomer", "yehi", "or", "vehaya", "yom"];
+const english = "At the very beginning of a remarkably quiet morning every small detail appeared to gather around the central work while distant clouds drifted slowly above the broad fields and bright rivers toward the far horizon.";
+const rows = Array.from({length: 14}, (_, index) => ({
+  reference: `Fixture Work 1:${index + 1}`,
+  hebrew: heWords.join(" "),
+  transliteration: latinWords.join(" "),
+  transliterationWords: [...latinWords],
+  english,
+  alignmentSource: "deterministic-browser-fixture"
+}));
+
+function inspectPassage(root) {
+  const verses = [...root.querySelectorAll(".verse-row")];
+  const details = verses.map(verse => {
+    const lines = [...verse.querySelectorAll(".verse-line")];
+    const lineDetails = lines.map(line => {
+      const hebrew = line.querySelector(".hebrew-column .line-body");
+      const latin = line.querySelector(".transliteration-column .line-body");
+      const englishBody = line.querySelector(".english-column .line-body");
+      const englishText = line.querySelector(".english-column .verse-text");
+      const englishColumn = line.querySelector(".english-column");
+      const bounds = englishBody?.getBoundingClientRect();
+      const columnBounds = englishColumn?.getBoundingClientRect();
+      const lineHeight = englishText ? parseFloat(frame.contentWindow.getComputedStyle(englishText).lineHeight) : 0;
+      return {
+        hebrew: Boolean(hebrew), latin: Boolean(latin), english: Boolean(englishBody),
+        englishScale: englishBody ? Number(englishBody.style.getPropertyValue("--line-scale-x")) : null,
+        englishHeight: bounds?.height || 0, lineHeight,
+        englishRight: bounds?.right || 0, columnRight: columnBounds?.right || 0
+      };
+    });
+    const trackText = selector => normalized([...verse.querySelectorAll(selector)].map(node => node.textContent).join(" "));
+    return {
+      reference: verse.dataset.reference,
+      lines: lines.length,
+      allTracksPaired: lineDetails.length > 0 && lineDetails.every(line => line.hebrew && line.latin && line.english),
+      englishFits: lineDetails.every(line => line.englishHeight <= line.lineHeight + 2 && line.englishRight <= line.columnRight + 2),
+      hebrewText: trackText(".hebrew-column .line-body"),
+      latinText: trackText(".transliteration-column .line-body"),
+      englishText: trackText(".english-column .line-body"),
+      lineDetails
+    };
+  });
+  return { count: verses.length, details };
+}
+
+function printControlsHiddenByCss(doc) {
+  for (const sheet of [...doc.styleSheets]) {
+    let rules;
+    try { rules = [...sheet.cssRules]; } catch { continue; }
+    for (const rule of rules) {
+      if (rule.type !== frame.contentWindow.CSSRule.MEDIA_RULE || !rule.conditionText.includes("print")) continue;
+      const text = [...rule.cssRules].map(nested => nested.cssText || "").join(" ");
+      if (text.includes(".reader-toolbar") && text.includes(".settings-dialog") && text.includes(".reader-controls-launcher") && text.includes("display: none")) return true;
+    }
+  }
+  return false;
+}
+
+async function run() {
+  try {
+    const started = Date.now();
+    while (!app() && Date.now() - started < 8000) await wait(25);
+    if (!app()) throw new Error("fixture API did not initialize");
+    const reader = app();
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await doc.fonts.ready;
+    doc.body.dataset.readerView = "reader";
+    doc.body.dataset.readingLayout = "continuous";
+    doc.body.dataset.auth = "connected";
+    doc.getElementById("readerView").hidden = false;
+    doc.getElementById("welcomeView").hidden = true;
+    doc.getElementById("passageWork").textContent = "Fixture Work";
+    doc.getElementById("passageReference").textContent = "Fixture Work 1";
+    reader.state.activeRows = rows;
+    reader.state.activeSectionIndex = 0;
+    reader.state.activeWork = { pin: { title: "Fixture Work" }, metadata: { title: "Fixture Work", sections: [{ ref: "Fixture Work 1" }] } };
+    Object.assign(reader.state.settings, {
+      layout: "continuous", columnMask: 7, columnSpacing: 10,
+      trackScales: [1, 1, 1], englishCompressionEnabled: true,
+      englishCompressionLimit: 50, englishHyphenation: false,
+      transliterationCompressionEnabled: true, transliterationCompressionLimit: 0,
+      transliterationCantillation: false
+    });
+    reader.renderPassage();
+    const passage = doc.getElementById("passageContent");
+    const narrowWidth = passage.clientWidth;
+    const anchorBeforeRow = passage.querySelectorAll(".verse-row")[4];
+    win.scrollTo(0, Math.max(0, anchorBeforeRow.getBoundingClientRect().top - 140));
+    await wait(150);
+    const storedAnchorBeforeResize = reader.getReflowAnchor();
+    const anchorReference = storedAnchorBeforeResize?.reference || anchorBeforeRow.dataset.reference;
+    const trackedBeforeRow = [...passage.querySelectorAll(".verse-row")]
+      .find(row => row.dataset.reference === anchorReference);
+    const anchorTopBefore = trackedBeforeRow?.getBoundingClientRect().top ?? null;
+    const narrowLines = trackedBeforeRow?.querySelectorAll(".verse-line").length || 0;
+    const scrollBeforeResize = win.scrollY;
+
+    frame.style.width = "860px";
+    win.dispatchEvent(new Event("resize"));
+    await wait(300);
+    const wideWidth = passage.clientWidth;
+    const anchorAfterRow = [...passage.querySelectorAll(".verse-row")].find(row => row.dataset.reference === anchorReference);
+    const anchorTopAfter = anchorAfterRow?.getBoundingClientRect().top ?? null;
+    const wideLines = anchorAfterRow?.querySelectorAll(".verse-line").length || 0;
+    const responsiveReflow = wideWidth > narrowWidth + 200 && wideLines > 0 && wideLines !== narrowLines;
+    const anchorPreserved = anchorAfterRow && Math.abs(anchorTopAfter - anchorTopBefore) <= 2;
+    const screen = inspectPassage(passage);
+    const screenRowsExact = screen.details.length === rows.length && screen.details.every((verse, index) =>
+      verse.reference === rows[index].reference && verse.allTracksPaired && verse.englishFits &&
+      verse.hebrewText === normalized(rows[index].hebrew) &&
+      verse.latinText === normalized(rows[index].transliteration) &&
+      verse.englishText === normalized(rows[index].english));
+
+    const notes = rows.map(row => ({
+      anchorRef: row.reference, sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:1",
+      rows: [{ hebrew: "הערת בדיקה", english: `Commentary footer for ${row.reference}.` }]
+    }));
+    reader.setPrintCommentaryLoader(async () => notes);
+    reader.state.commentary.selected = new Set(["Synthetic Commentary"]);
+    reader.state.printSettings = {
+      scope: "section", paper: "custom", orientation: "portrait", customWidth: 200, customHeight: 150,
+      margins: { top: 12, bottom: 12, inside: 10, outside: 10 }, binding: "left", gutterMm: 0,
+      textSizePt: 14, pageSizeOverrides: ""
+    };
+    let printCalls = 0;
+    let printPages = [];
+    win.print = () => {
+      printCalls += 1;
+      win.dispatchEvent(new Event("beforeprint"));
+      const root = doc.getElementById("printDocument");
+      root.style.display = "block";
+      root.style.position = "static";
+      root.style.left = "auto";
+      root.style.visibility = "visible";
+      printPages = [...root.querySelectorAll(".print-commentary-page")].map(page => {
+        const footer = page.querySelector(".print-commentary-footer");
+        const pageBounds = page.getBoundingClientRect();
+        const footerBounds = footer?.getBoundingClientRect();
+        const printed = inspectPassage(page.querySelector(".print-page-body"));
+        return {
+          rowCount: printed.count,
+          rowsPairedAndFitted: printed.details.every(verse => verse.allTracksPaired && verse.englishFits),
+          footerVisible: Boolean(footer && !footer.hidden && footer.textContent.includes("Synthetic Commentary")),
+          footerAtBottom: Boolean(footerBounds && Math.abs(pageBounds.bottom - footerBounds.bottom) <= 2),
+          footerText: footer?.textContent || ""
+        };
+      });
+      win.dispatchEvent(new Event("afterprint"));
+    };
+    await reader.printPassage();
+    const cssHidesControls = printControlsHiddenByCss(doc);
+    const successfulPrintCalls = printCalls;
+    const printGood = successfulPrintCalls === 1 && printPages.length >= 2 &&
+      printPages.every(page => page.rowCount > 0 && page.rowsPairedAndFitted && page.footerVisible && page.footerAtBottom);
+    const afterPrintClean = doc.getElementById("printDocument").hidden &&
+      doc.getElementById("printDocument").children.length === 0 && !doc.getElementById("printPageRule") &&
+      !doc.getElementById("readerView").hasAttribute("data-print-pages");
+
+    reader.state.printSettings.customHeight = 100;
+    reader.state.printSettings.margins = { top: 20, bottom: 20, inside: 10, outside: 10 };
+    reader.setPrintCommentaryLoader(async entries => entries.map(entry => ({
+      anchorRef: entry.row.reference, sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:1",
+      rows: [{ hebrew: "הערת בדיקה", english: "A deliberately oversized commentary footer. ".repeat(120) }]
+    })));
+    await reader.printPassage();
+    const rejectedPrintCalls = printCalls;
+    const sourceRowsRestored = [...passage.querySelectorAll(".verse-row")].length === rows.length &&
+      doc.getElementById("printDocument").hidden && doc.getElementById("printDocument").children.length === 0 &&
+      !doc.getElementById("printPageRule") && !doc.getElementById("readerView").hasAttribute("data-print-pages");
+
+    const unpairedRow = { ...rows[0], transliteration: "av", transliterationWords: ["av"] };
+    reader.state.activeRows = [unpairedRow];
+    reader.renderPassage();
+    const screenAlignmentRejected = passage.querySelectorAll(".verse-row").length === 0 &&
+      !doc.getElementById("readerNotice").hidden &&
+      doc.getElementById("readerNotice").textContent.includes("One-to-one Hebrew/transliteration alignment");
+    await reader.printPassage();
+    const printAlignmentRejected = printCalls === successfulPrintCalls &&
+      doc.getElementById("printAlignmentWarning")?.textContent.includes("complete one-to-one Hebrew and transliteration word map");
+    reader.state.activeRows = rows;
+    reader.renderPassage();
+
+    const result = {
+      ok: responsiveReflow && anchorPreserved && screenRowsExact && printGood && cssHidesControls &&
+        afterPrintClean && rejectedPrintCalls === successfulPrintCalls && sourceRowsRestored &&
+        screenAlignmentRejected && printAlignmentRejected,
+      reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize: win.scrollY, currentAnchor: reader.getReflowAnchor(), responsiveReflow, anchorPreserved },
+      screenRowsExact,
+      print: { successfulPrintCalls, rejectedPrintCalls, pageCount: printPages.length, pages: printPages, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
+      pdfCreated: false
+    };
+    output.textContent = JSON.stringify(result, null, 2);
+    document.body.dataset.result = result.ok ? "pass" : "fail";
+  } catch (error) {
+    output.textContent = JSON.stringify({ ok: false, error: String(error), stack: error.stack }, null, 2);
+    document.body.dataset.result = "fail";
+  }
+}
+
+frame.addEventListener("load", () => setTimeout(run, 100));
+</script></body></html>'''
+
+
+def find_chrome(explicit: str | None) -> str:
+    candidates = [explicit, os.environ.get("CHROME_BIN")]
+    candidates.extend(shutil.which(name) for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise SystemExit("Chrome not found; pass --chrome or set CHROME_BIN.")
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, _format: str, *_args: object) -> None:
+        pass
+
+
+class ReusableServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chrome", help="Chrome/Chromium executable")
+    args = parser.parse_args()
+    chrome = find_chrome(args.chrome)
+    with tempfile.TemporaryDirectory(prefix="reader-pwa-reflow-print-") as temporary:
+        temp = Path(temporary)
+        reader_copy = temp / "reader"
+        shutil.copytree(PWA, reader_copy)
+        app_path = reader_copy / "app.js"
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; } };\n", encoding="utf-8")
+        (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
+        handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
+        with ReusableServer(("127.0.0.1", 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_address[1]}/fixture.html"
+            command = [
+                chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                "--disable-background-networking", "--disable-default-apps", "--no-first-run", "--no-default-browser-check",
+                f"--user-data-dir={temp / 'chrome-profile'}", "--virtual-time-budget=15000", "--dump-dom", url
+            ]
+            try:
+                completed = subprocess.run(command, capture_output=True, text=True, timeout=45, check=False)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        if completed.returncode != 0:
+            print(completed.stderr[-4000:])
+            return completed.returncode or 1
+        marker = '<body data-result="pass">'
+        if marker not in completed.stdout:
+            print("Browser fixture failed or timed out:")
+            start = completed.stdout.find('<pre id="result">')
+            end = completed.stdout.find("</pre>", start)
+            if start >= 0 and end >= 0:
+                print(completed.stdout[start:end + 6])
+            else:
+                print(completed.stdout[-2500:])
+            return 1
+        start = completed.stdout.find('<pre id="result">')
+        end = completed.stdout.find("</pre>", start)
+        report = completed.stdout[start + len('<pre id="result">'):end]
+        print(report)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
