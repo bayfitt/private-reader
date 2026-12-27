@@ -17,8 +17,11 @@ from the live v9 experiment.
   `/etc/reader-hermit-pilot/reader-hermit-pilot.env`.
   It invokes the existing `run-hermit-uhyve` wrapper with the same TAP/IP,
   storage mapping, state mapping, memory, and CPU settings as the lab guest.
-  It restarts after clean or failed exits, with a five second delay and a
-  systemd start limit.
+  It waits for the Nix store, guest install, snapshot, and durable state mounts
+  before checking those paths, then restarts after clean or failed exits with
+  a five second delay and a systemd start limit. If the environment file uses
+  different mount-backed paths, update `RequiresMountsFor=` in the unit to
+  cover those exact paths before enabling it.
 - `reader-hermit-pilot-proxy.service` uses the verified
   `systemd-socket-activate --listen=... systemd-socket-proxyd` pattern, bound
   to a private mode-0700 runtime directory, and forwards to the guest's
