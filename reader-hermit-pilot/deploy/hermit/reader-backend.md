@@ -253,6 +253,15 @@ of 20 isolated acceptance gates described above are historical evidence, not
 v15 acceptance results. The v15 route check does not verify an authenticated
 PWA session or print dialog/PDF output.
 
+On 2026-12-28, `python3 -B tests/pwa_reader_print_reflow.py` passed the v15
+synthetic PWA fixture for Hebrew/transliteration row pairing, English row
+fitting, hidden print controls, commentary page-bottom placement and overflow
+continuation, and Android-matched print setting bounds. It stubs
+`window.print` and reports `pdfCreated: false`. A live browser check confirmed
+the HTTPS root redirects to `/reader/`; the shell currently shows its
+invitation screen. Authenticated reading, the browser print dialog, a saved
+PDF, and physical-phone printing remain unverified.
+
 The deployed v15 pilot proxy keeps its Unix-socket listener in the host network
 namespace, and Tailscale Serve maps the tailnet route to that socket.
 `systemd-socket-activate` starts `ip netns exec reader-hermit-pilot
@@ -273,7 +282,7 @@ disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The v15 pilot has shell-route evidence only, not an authenticated PWA session or print dialog/PDF result. The probe used loopback TLS with a disposable test certificate and does not verify the live PWA's authenticated screens. Emulator install and standalone launch passed, while authenticated reading, print preview/output, physical phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The v15 synthetic PWA print fixture passes pairing, fit, footer, controls, and print-setting checks, but stubs `window.print` and creates no PDF. The live shell currently presents an invitation screen, so authenticated PWA reading and actual print output remain unverified. The opt-in probe used loopback TLS and does not verify the live PWA's authenticated screens. Emulator install and standalone launch passed, while physical-phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
 | Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The separate tailnet-only `:29443` v15 pilot route returned 200 for `/reader/` and `/reader/sw.js` with certificate verification; the worker marker is `private-reader-shell-v15-print-controls-parity`. The host-side Unix-socket listener is visible to `tailscaled`; only the upstream proxy enters the isolated guest network namespace. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
 | State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v15 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
 | Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | A mount-bound target is enabled under `srv-netac.mount`; target activation and the guest/proxy route are verified while the encrypted mount is active. Host reboot and volume restore remain untested, and Netac needs an operator unlock before the pilot can start. |
