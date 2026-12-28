@@ -3,13 +3,15 @@
 
 The smoke runs in a new network namespace with one private TAP and no default
 route, so Asterinas, host PDF workers, and public services cannot be reached.
-It covers the browser session HTTP contract and pinned library reads. It does
+It boots the same fresh disposable state twice and checks that its redeemed
+browser session and pinned library reads survive the guest restart. It does
 not create a PDF; the PWA currently uses the browser print dialog.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from html.parser import HTMLParser
 import hashlib
 import json
@@ -70,7 +72,7 @@ GATE_REASONS = (
     ("android-enrollment", "The HTTP smoke does not run an Android Reader client."),
     ("android-invite-replay", "The HTTP smoke does not submit a WireGuard enrollment invite."),
     ("revocation", "No enrolled test device is available in this tier."),
-    ("restart-recovery", "The process is stopped after the first boot; durable recovery is untested."),
+    ("restart-recovery", "The guest has not been restarted with its redeemed browser session verified."),
     ("direct-wireguard-ipv4", "No encrypted Reader session is established."),
     ("direct-wireguard-ipv6", "The private boot network is IPv4-only."),
     ("nostr-endpoint-recovery", "No external test relay is reachable in this isolated namespace."),
@@ -89,11 +91,20 @@ VERIFIED_HTTP_GATES = frozenset({
     "authenticated-pinned-library-read",
 })
 VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
+VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 
 
 class HarnessError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, repr=False)
+class BrowserSessionMaterial:
+    invitation: str
+    session_id: str
+    session_secret: str
+    cookie: str
 
 
 def require(condition: bool, message: str) -> None:
@@ -621,11 +632,13 @@ def chrome_probe_command(chrome: Path, profile: Path, origin: str) -> list[str]:
     ]
 
 
-def verify_secure_cookie_browser(session_material: tuple[str, str, str], work: Path,
+def verify_secure_cookie_browser(session_material: BrowserSessionMaterial, work: Path,
                                  chrome: Path, openssl: Path,
                                  browser_uid: int, browser_gid: int,
                                  sensitive_values: list[str]) -> list[str]:
-    invitation, session_id, session_secret = session_material
+    invitation = session_material.invitation
+    session_id = session_material.session_id
+    session_secret = session_material.session_secret
     probe_html = browser_probe_html(invitation, session_id, session_secret)
     certificate = work / "browser-probe-cert.pem"
     private_key = work / "browser-probe-key.pem"
@@ -717,11 +730,14 @@ def configure_private_network(tap: str) -> None:
     require(not routes, "isolated namespace acquired a default route")
 
 
-def wait_for_boot(process: subprocess.Popen[bytes], log_path: Path, timeout: int) -> bytes:
+def wait_for_boot(process: subprocess.Popen[bytes], log_path: Path, timeout: int,
+                  log_offset: int = 0) -> bytes:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            log = log_path.read_bytes()
+            with log_path.open("rb") as log_file:
+                log_file.seek(log_offset)
+                log = log_file.read()
         except FileNotFoundError:
             log = b""
         if any(marker in log for marker in FAILURE_MARKERS):
@@ -932,10 +948,63 @@ def browser_session_status(cookie: str) -> int:
         connection.close()
 
 
+def verify_authenticated_reader_data(cookie: str, stage: str = "") -> list[str]:
+    prefix = f"{stage} " if stage else ""
+    catalog = authenticated_get(
+        "/api/catalog.json", cookie, f"{prefix}pinned catalog", "application/json")
+    try:
+        catalog_root = json.loads(catalog)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}authenticated pinned catalog is not valid JSON") from error
+    require(
+        isinstance(catalog_root, dict)
+        and catalog_root.get("schema") == 1
+        and catalog_root.get("kind") == "root",
+        f"{prefix}authenticated pinned catalog root has an invalid shape",
+    )
+
+    library = authenticated_get(
+        "/library-data.js", cookie, f"{prefix}PWA library", "application/javascript")
+    require(library.startswith(b"var DJANGO_DATA_VARS = ") and library.rstrip().endswith(b";"),
+            f"{prefix}authenticated PWA library response has an invalid shape")
+
+    passage = authenticated_get(
+        "/api/v3/texts/Genesis%201%3A1?version=hebrew&version=english",
+        cookie,
+        f"{prefix}real passage",
+        "application/json",
+        body_limit=2 * 1024 * 1024,
+    )
+    try:
+        passage_value = json.loads(passage)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}authenticated real passage is not valid JSON") from error
+    require(
+        isinstance(passage_value, dict)
+        and isinstance(passage_value.get("versions"), list)
+        and bool(passage_value["versions"]),
+        f"{prefix}authenticated real passage response has no text versions",
+    )
+    return [
+        f"{prefix}authenticated pinned catalog: 200 application/json",
+        f"{prefix}authenticated PWA library: 200 application/javascript",
+        f"{prefix}authenticated real passage: 200 application/json",
+    ]
+
+
+def verify_restarted_browser_session(cookie: str) -> list[str]:
+    require(browser_session_status(cookie) == 204,
+            "redeemed browser session did not survive the guest restart")
+    return [
+        "post-restart browser session status: 204",
+        *verify_authenticated_reader_data(cookie, stage="post-restart"),
+    ]
+
+
 def verify_authenticated_browser_routes(
     invite_path: Path,
     sensitive_values: list[str] | None = None,
-) -> tuple[list[str], tuple[str, str, str]]:
+) -> tuple[list[str], BrowserSessionMaterial]:
     invitation = read_private_browser_invite(invite_path)
     session_id = secrets.token_hex(16)
     session_secret = secrets.token_hex(32)
@@ -951,38 +1020,7 @@ def verify_authenticated_browser_routes(
         sensitive_values.append(cookie)
     require(browser_session_status(cookie) == 204,
             "redeemed browser session did not return 204")
-
-    catalog = authenticated_get(
-        "/api/catalog.json", cookie, "pinned catalog", "application/json")
-    try:
-        catalog_root = json.loads(catalog)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise HarnessError("authenticated pinned catalog is not valid JSON") from error
-    require(catalog_root.get("schema") == 1 and catalog_root.get("kind") == "root",
-            "authenticated pinned catalog root has an invalid shape")
-
-    library = authenticated_get(
-        "/library-data.js", cookie, "PWA library", "application/javascript")
-    require(library.startswith(b"var DJANGO_DATA_VARS = ") and library.rstrip().endswith(b";"),
-            "authenticated PWA library response has an invalid shape")
-
-    passage = authenticated_get(
-        "/api/v3/texts/Genesis%201%3A1?version=hebrew&version=english",
-        cookie,
-        "real passage",
-        "application/json",
-        body_limit=2 * 1024 * 1024,
-    )
-    try:
-        passage_value = json.loads(passage)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise HarnessError("authenticated real passage is not valid JSON") from error
-    require(
-        isinstance(passage_value, dict)
-        and isinstance(passage_value.get("versions"), list)
-        and bool(passage_value["versions"]),
-        "authenticated real passage response has no text versions",
-    )
+    read_checks = verify_authenticated_reader_data(cookie)
 
     replay_id = secrets.token_hex(16)
     replay_secret = secrets.token_hex(32)
@@ -1017,11 +1055,9 @@ def verify_authenticated_browser_routes(
             "browser invite replay changed the original session")
     return ([
         "browser session POST/GET contract: 204",
-        "authenticated pinned catalog: 200 application/json",
-        "authenticated PWA library: 200 application/javascript",
-        "authenticated real passage: 200 application/json",
+        *read_checks,
         "browser invite replay with a different session secret: 401",
-    ], (invitation, session_id, session_secret))
+    ], BrowserSessionMaterial(invitation, session_id, session_secret, cookie))
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -1055,6 +1091,8 @@ def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
             "reason": (
                 "verified by the isolated HTTPS Chrome probe"
                 if gate in VERIFIED_BROWSER_GATES and gate in passed_ids
+                else "verified after guest stop/start with the same browser session"
+                if gate in VERIFIED_RESTART_GATES and gate in passed_ids
                 else "verified by the isolated HTTP smoke" if gate in passed_ids else why
             ),
         }
@@ -1088,6 +1126,24 @@ def persist_redacted_serial(source: Path, destination: Path,
             os.fsync(output.fileno())
     except OSError as error:
         raise HarnessError("could not save sanitized serial evidence") from error
+
+
+def launch_guest(command: list[str], uhyve: Path, serial: Path,
+                 *, append_serial: bool = False) -> subprocess.Popen[bytes]:
+    flags = os.O_WRONLY | (os.O_APPEND if append_serial else os.O_CREAT | os.O_EXCL)
+    try:
+        serial_fd = os.open(serial, flags, 0o600)
+        with os.fdopen(serial_fd, "wb", buffering=0) as output:
+            return subprocess.Popen(
+                command,
+                env=clean_env({"UHYVE_BIN": str(uhyve)}),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError as error:
+        raise HarnessError("could not launch the disposable Hermit guest") from error
 
 
 def run_boot(args: argparse.Namespace) -> int:
@@ -1156,7 +1212,6 @@ def run_boot(args: argparse.Namespace) -> int:
         # Keep the raw guest console inside the private temporary directory.
         # It is copied into evidence only after invite/session values are redacted.
         serial = work / "serial.log"
-        serial_fd = os.open(serial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         command = [
             str(runner), str(guest),
             "--storage-dir", str(snapshot),
@@ -1171,32 +1226,36 @@ def run_boot(args: argparse.Namespace) -> int:
         ]
         process: subprocess.Popen[bytes] | None = None
         try:
-            with os.fdopen(serial_fd, "wb", buffering=0) as output:
-                process = subprocess.Popen(
-                    command,
-                    env=clean_env({"UHYVE_BIN": str(uhyve)}),
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                wait_for_boot(process, serial, args.timeout)
-                http_checks = verify_http_routes()
-                browser_checks, browser_session_material = verify_authenticated_browser_routes(
-                    browser_invite, sensitive_values)
-                http_checks.extend(browser_checks)
-                passed_gates = set(VERIFIED_HTTP_GATES)
-                if args.browser_secure_cookie:
-                    require(chrome is not None and openssl is not None
-                            and browser_uid is not None and browser_gid is not None,
-                            "secure-cookie probe inputs were not initialized")
-                    http_checks.extend(verify_secure_cookie_browser(
-                        browser_session_material, work, chrome, openssl,
-                        browser_uid, browser_gid, sensitive_values))
-                    passed_gates.update(VERIFIED_BROWSER_GATES)
-                time.sleep(args.stability_seconds)
-                require(process.poll() is None,
-                        "Hermit guest stopped after reporting readiness; see private serial.log")
+            process = launch_guest(command, uhyve, serial)
+            wait_for_boot(process, serial, args.timeout)
+            http_checks = verify_http_routes()
+            browser_checks, browser_session_material = verify_authenticated_browser_routes(
+                browser_invite, sensitive_values)
+            http_checks.extend(browser_checks)
+            passed_gates = set(VERIFIED_HTTP_GATES)
+            if args.browser_secure_cookie:
+                require(chrome is not None and openssl is not None
+                        and browser_uid is not None and browser_gid is not None,
+                        "secure-cookie probe inputs were not initialized")
+                http_checks.extend(verify_secure_cookie_browser(
+                    browser_session_material, work, chrome, openssl,
+                    browser_uid, browser_gid, sensitive_values))
+                passed_gates.update(VERIFIED_BROWSER_GATES)
+            time.sleep(args.stability_seconds)
+            require(process.poll() is None,
+                    "Hermit guest stopped after reporting readiness; see private serial.log")
+
+            stop_process_group(process)
+            process = None
+            restart_log_offset = serial.stat().st_size
+            process = launch_guest(command, uhyve, serial, append_serial=True)
+            wait_for_boot(process, serial, args.timeout, restart_log_offset)
+            restart_checks = verify_restarted_browser_session(browser_session_material.cookie)
+            http_checks.extend(restart_checks)
+            time.sleep(args.stability_seconds)
+            require(process.poll() is None,
+                    "Hermit guest stopped after restart readiness; see private serial.log")
+            passed_gates.update(VERIFIED_RESTART_GATES)
         finally:
             if process is not None:
                 stop_process_group(process)
@@ -1231,10 +1290,11 @@ def run_boot(args: argparse.Namespace) -> int:
         "fresh_test_state": True,
         "checks_passed": [
             "fresh disposable broker and test invitation state created",
+            "the same disposable state directory was used for both guest boots",
             "test invitation and role pairing validated before boot",
             "Hermit verified the pinned read-only catalog and opened its HTTP-only listener",
             *http_checks,
-            "guest remained running through the configured stability interval",
+            "guest remained running through the configured stability interval after each boot",
             "only the supplied Hermit Uhyve runner was launched; no Asterinas or host renderer fallback was invoked",
         ],
         "gates": result_gates(passed_gates),

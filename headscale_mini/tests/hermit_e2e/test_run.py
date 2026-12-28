@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import run
 
@@ -334,6 +335,77 @@ class HarnessSafetyTests(unittest.TestCase):
             run.unrun_gate_count(run.VERIFIED_HTTP_GATES | run.VERIFIED_BROWSER_GATES),
             len(run.GATE_REASONS) - len(run.VERIFIED_HTTP_GATES) - len(run.VERIFIED_BROWSER_GATES),
         )
+
+    def test_restart_gate_passes_only_after_explicit_verification(self) -> None:
+        baseline = {item["id"]: item for item in run.result_gates(run.VERIFIED_HTTP_GATES)}
+        self.assertEqual(baseline["restart-recovery"]["status"], "not_run")
+
+        recovered_gates = run.VERIFIED_HTTP_GATES | run.VERIFIED_RESTART_GATES
+        recovered = {item["id"]: item for item in run.result_gates(recovered_gates)}
+        self.assertEqual(recovered["restart-recovery"]["status"], "passed")
+        self.assertEqual(
+            recovered["restart-recovery"]["reason"],
+            "verified after guest stop/start with the same browser session",
+        )
+        self.assertEqual(
+            run.unrun_gate_count(recovered_gates),
+            len(run.GATE_REASONS) - len(recovered_gates),
+        )
+
+    def test_restart_probe_reuses_session_for_library_and_passage_reads(self) -> None:
+        cookie = "browser-session-" + "c" * 64
+        requests: list[tuple[str, str, str, str]] = []
+
+        def authenticated_get(path: str, passed_cookie: str, label: str,
+                              content_type: str, body_limit: int = 16 * 1024 * 1024) -> bytes:
+            requests.append((path, passed_cookie, label, content_type))
+            if path == "/api/catalog.json":
+                return b'{"schema":1,"kind":"root"}'
+            if path == "/library-data.js":
+                return b"var DJANGO_DATA_VARS = {};"
+            if path.startswith("/api/v3/texts/"):
+                return b'{"versions":[{"text":"fixture"}]}'
+            raise AssertionError(f"unexpected authenticated path: {path}")
+
+        with (
+            mock.patch.object(run, "browser_session_status", return_value=204) as status,
+            mock.patch.object(run, "authenticated_get", side_effect=authenticated_get),
+        ):
+            checks = run.verify_restarted_browser_session(cookie)
+
+        status.assert_called_once_with(cookie)
+        self.assertEqual([request[0] for request in requests], [
+            "/api/catalog.json",
+            "/library-data.js",
+            "/api/v3/texts/Genesis%201%3A1?version=hebrew&version=english",
+        ])
+        self.assertTrue(all(request[1] == cookie for request in requests))
+        self.assertIn("post-restart browser session status: 204", checks)
+        self.assertIn("post-restart authenticated PWA library: 200 application/javascript", checks)
+        self.assertIn("post-restart authenticated real passage: 200 application/json", checks)
+
+    def test_restart_probe_refuses_reads_when_original_session_is_not_valid(self) -> None:
+        with (
+            mock.patch.object(run, "browser_session_status", return_value=401),
+            mock.patch.object(run, "authenticated_get") as authenticated_get,
+            self.assertRaisesRegex(
+                run.HarnessError, "did not survive the guest restart"
+            ),
+        ):
+            run.verify_restarted_browser_session("browser-session-" + "d" * 64)
+        authenticated_get.assert_not_called()
+
+    def test_second_boot_wait_ignores_ready_marker_from_first_boot(self) -> None:
+        class ExitedGuest:
+            def poll(self) -> int:
+                return 1
+
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            old_boot = run.READY_MARKERS[0]
+            serial.write_bytes(old_boot)
+            with self.assertRaisesRegex(run.HarnessError, "exited before all boot markers"):
+                run.wait_for_boot(ExitedGuest(), serial, timeout=5, log_offset=len(old_boot))
 
     def test_probe_result_parser_reads_only_the_sanitized_result_element(self) -> None:
         parser = run.ProbeResultParser()

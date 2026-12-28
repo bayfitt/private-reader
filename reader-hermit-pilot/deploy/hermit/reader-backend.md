@@ -134,17 +134,19 @@ python3 run.py \
 ```
 
 The HTTP smoke exercises guest boot, the PWA shell, session exchange, browser
-invite replay rejection, authenticated pinned-library reads and anonymous
-print-route rejection. Adding `--browser-secure-cookie` runs an opt-in Chrome
-probe against synthetic state. The probe checks a secure browser context,
-session exchange, an authenticated follow-up request carrying the cookie, and
-that JavaScript cannot read the `HttpOnly` cookie. Chrome runs with a fresh,
-unprivileged profile; its disposable loopback HTTPS proxy uses a test
-certificate accepted only by that profile. This does not verify the live
-Tailscale certificate chain or prove the actual PWA screen's authenticated
-read and print flow. Neither mode proves guest seccomp, Android
-enrollment/invite replay/revocation, restart durability, WireGuard IPv4/IPv6,
-Nostr recovery, DERP, Tor, uncached passage parity, PDF layout parity, fault
+invite replay rejection, authenticated pinned-library reads, anonymous
+print-route rejection, and a second guest boot with the same disposable state
+and browser session. After restart it checks session status and authenticated
+catalog, PWA library, and passage reads. Adding `--browser-secure-cookie` runs
+an opt-in Chrome probe against synthetic state. The probe checks a secure
+browser context, session exchange, an authenticated follow-up request carrying
+the cookie, and that JavaScript cannot read the `HttpOnly` cookie. Chrome runs
+with a fresh, unprivileged profile; its disposable loopback HTTPS proxy uses a
+test certificate accepted only by that profile. This does not verify the live
+Tailscale certificate chain or the actual PWA screen's authenticated read and
+print flow. Neither mode proves host reboot or volume restore, guest seccomp,
+Android enrollment/invite replay/revocation, WireGuard IPv4/IPv6, Nostr
+recovery, DERP, Tor, uncached passage parity, PDF layout parity, fault
 recovery, physical ARM64 behavior or performance. A smoke pass is not
 production acceptance; record results against the exact guest hash and
 snapshot manifest hash.
@@ -215,6 +217,17 @@ live Tailscale certificate chain, the live PWA's authenticated screens, or
 print output. The private receipt records the exact guest and Uhyve hashes;
 the remaining 16 gates are still open.
 
+The same day, the isolated Chrome run was extended to reboot the guest process
+using the same fresh synthetic state directory and the original browser
+cookie. The second boot returned session status `204` and served the pinned
+catalog, PWA library JavaScript, and Genesis 1:1 passage with authenticated
+`200` responses. Five of 20 acceptance gates passed: session HTTP contract,
+invite replay rejection, authenticated pinned-library reads, browser
+Secure/HttpOnly cookie behavior, and guest-process restart recovery. The
+private receipt confirms the exact v14 guest, Uhyve, and snapshot hashes; 15
+gates remain unrun. This verifies guest-process restart with synthetic state,
+not host reboot, volume restore, or recovery of production identity state.
+
 The Reader PWA was installed and launched from its home-screen icon in a
 separate Android 16 emulator using the anonymous tailnet route. This verifies
 the install and standalone launch path only. Authenticated library reading,
@@ -241,7 +254,7 @@ disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Four of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe; 16 gates remain unrun. The probe used loopback TLS with a disposable test certificate and does not verify the live Tailscale certificate chain or actual PWA reading. Emulator install and standalone launch passed, while authenticated reading, print preview/output, physical phone use, host reboot, transport failover, fault recovery, and performance remain unverified. |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The probe used loopback TLS with a disposable test certificate and does not verify the live Tailscale certificate chain or actual PWA reading. Emulator install and standalone launch passed, while authenticated reading, print preview/output, physical phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
 | Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | Tailnet HTTPS on the separate `:29443` pilot route returned 200 through the Unix-socket proxy with certificate verification. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
 | State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v14 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
 | Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | A mount-bound target is enabled under `srv-netac.mount`; target activation and the guest/proxy route are verified while the encrypted mount is active. Host reboot and volume restore remain untested, and Netac needs an operator unlock before the pilot can start. |

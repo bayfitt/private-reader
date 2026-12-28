@@ -150,11 +150,17 @@ was installed and launched from its home-screen icon in an Android 16 emulator
 through the anonymous route; authenticated reading and printing remain
 unverified there.
 
+The latest isolated v14 E2E run restarted the guest process with the same
+synthetic state and original browser cookie. The second boot returned session
+status `204` and authenticated catalog, PWA library, and Genesis 1:1 reads.
+This verifies guest-process restart recovery in the lab; host reboot and
+production-state restore are still unverified.
+
 The mount-bound target is enabled under `srv-netac.mount` and active. It was
 started while the volume was mounted; the target and all three pilot units
 reported active afterward, and the tailnet route remained healthy. Static unit
 validation and target activation are not a host-reboot test. Since LUKS has no
 key file configured, a reboot still needs an operator to unlock Netac before
 the pilot can start. Real private-edition transliteration accuracy,
-authenticated phone/emulator reading and print, restart-session recovery, and
-the remaining transport/security gates are still unverified.
+authenticated phone/emulator reading and print, host restart and state restore,
+and the remaining transport/security gates are still unverified.
