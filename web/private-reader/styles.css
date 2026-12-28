@@ -75,6 +75,7 @@
   --menu-button: #ffd923;
   --error: #a3261c;
   --reader-size: 1.125rem;
+  --menu-scale: 1;
   --line-scale: 1.85;
   --column-gap: 10px;
   --hebrew-scale: 1;
@@ -607,13 +608,14 @@ body[data-reading-layout="continuous"] .verse-row { margin-bottom: 0; }
 }
 .settings-dialog::backdrop { background: rgba(0, 0, 0, .62); }
 .settings-form {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
+  width: calc(100% / var(--menu-scale, 1));
+  height: calc(100% / var(--menu-scale, 1));
+  min-height: calc(100% / var(--menu-scale, 1));
   margin: 0;
   padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   overflow: auto;
   overscroll-behavior: contain;
+  zoom: var(--menu-scale, 1);
 }
 .column-settings { display: grid; gap: 0; margin: 10px 0 14px; }
 .column-settings label, .setting-toggle { min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--track); color: var(--ink); font-size: .9375rem; }

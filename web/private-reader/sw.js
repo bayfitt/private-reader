@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v18-anchor-preserved";
+const CACHE = "private-reader-shell-v19-menu-size";
 const SHELL = [
   "./",
   "./index.html",

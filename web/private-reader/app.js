@@ -163,6 +163,7 @@ const state = {
       ]
     },
     layout: "continuous",
+    menuSize: 100,
     keepScreenOn: true,
     flickFriction: 1,
     lineSpacing: 1.85,
@@ -258,6 +259,10 @@ function readDisplaySettings() {
     }
     // The current PWA reader is continuous-only; old saved verse layout values migrate here.
     state.settings.layout = "continuous";
+    if (Number.isFinite(saved.menuSize)) {
+      const menuSize = clamp(saved.menuSize, 85, 125);
+      state.settings.menuSize = 85 + 5 * Math.round((menuSize - 85) / 5);
+    }
     if (typeof saved.keepScreenOn === "boolean") state.settings.keepScreenOn = saved.keepScreenOn;
     if (Number.isFinite(saved.flickFriction)) state.settings.flickFriction = Math.round(clamp(saved.flickFriction, .5, 2) * 100) / 100;
     if (Number.isFinite(saved.lineSpacing)) state.settings.lineSpacing = clamp(saved.lineSpacing, 1.25, 2.65);
@@ -672,6 +677,7 @@ function applyReaderSettings() {
   root.style.setProperty("--marker", colorHex01(palette.chapter));
   root.style.setProperty("--menu-button", colorHex01(palette.menuButton));
   root.style.setProperty("--error", light ? "#a3261c" : "#ff8a80");
+  root.style.setProperty("--menu-scale", String(state.settings.menuSize / 100));
   root.style.setProperty("--line-scale", String(state.settings.lineSpacing));
   root.style.setProperty("--column-gap", `${state.settings.columnSpacing}px`);
   root.style.setProperty("--hebrew-scale", String(state.settings.hebrewCompression / 100));
@@ -712,6 +718,11 @@ function applyReaderSettings() {
   if (themeColor) themeColor.content = colorHex01(palette.paper);
   if (el("appTheme")) el("appTheme").value = state.settings.theme;
   if (el("readingLayout")) el("readingLayout").value = state.settings.layout;
+  if (el("menuSize")) {
+    el("menuSize").value = String(state.settings.menuSize);
+    el("menuSize").setAttribute("aria-valuetext", `${state.settings.menuSize}%`);
+  }
+  if (el("menuSizeValue")) el("menuSizeValue").value = `${state.settings.menuSize}%`;
   if (el("keepScreenOn")) el("keepScreenOn").checked = state.settings.keepScreenOn;
   if (el("flickFriction")) el("flickFriction").value = String(state.settings.flickFriction);
   if (el("flickFrictionValue")) el("flickFrictionValue").value = `${state.settings.flickFriction.toFixed(2)}× standard friction`;
@@ -4550,6 +4561,11 @@ function bindEvents() {
   }
   el("lineSpacing").addEventListener("input", () => {
     state.settings.lineSpacing = Number(el("lineSpacing").value);
+    persistReaderSettings();
+  });
+  el("menuSize").addEventListener("input", () => {
+    const value = clamp(Number(el("menuSize").value), 85, 125);
+    state.settings.menuSize = 85 + 5 * Math.round((value - 85) / 5);
     persistReaderSettings();
   });
   el("columnSpacing").addEventListener("input", () => {

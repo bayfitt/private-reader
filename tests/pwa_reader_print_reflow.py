@@ -164,7 +164,7 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v18-anchor-preserved";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v19-menu-size";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -258,6 +258,52 @@ async function run() {
       Math.abs(savedDisplaySettings().lineSpacing - 1.26) < 0.0001;
     lineSpacingControl.value = String(previousLineSpacing);
     lineSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const menuSizeControl = doc.getElementById("menuSize");
+    const menuSizeRangeMatchesAndroid = menuSizeControl.min === "85" &&
+      menuSizeControl.max === "125" && menuSizeControl.step === "5";
+    const previousMenuSize = reader.state.settings.menuSize;
+    const previousReaderSize = reader.state.readerSize;
+    const previousTrackScales = [...reader.state.settings.trackScales];
+    const settingsDialog = doc.getElementById("settingsDialog");
+    const settingsForm = settingsDialog.querySelector(".settings-form");
+    const dialogWasOpen = settingsDialog.open;
+    if (!dialogWasOpen) settingsDialog.showModal();
+    menuSizeControl.value = "125";
+    menuSizeControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const menuSizeUpperBoundPersists = reader.state.settings.menuSize === 125 &&
+      savedDisplaySettings().menuSize === 125 &&
+      doc.getElementById("menuSizeValue").value === "125%" &&
+      menuSizeControl.getAttribute("aria-valuetext") === "125%" &&
+      Math.abs(Number(win.getComputedStyle(settingsForm).zoom) - 1.25) < 0.001;
+    const settingsFormWidthAtMaximum = settingsForm.getBoundingClientRect().width;
+    const settingsFormHeightAtMaximum = settingsForm.getBoundingClientRect().height;
+    const settingsDialogWidth = settingsDialog.clientWidth;
+    const settingsDialogHeight = settingsDialog.clientHeight;
+    const settingsFormFitsAtMaximum = Math.abs(settingsFormWidthAtMaximum * 1.25 - settingsDialogWidth) <= 2;
+    const settingsFormHeightFitsAtMaximum = Math.abs(settingsFormHeightAtMaximum * 1.25 - settingsDialogHeight) <= 2;
+    menuSizeControl.value = "120";
+    menuSizeControl.dispatchEvent(new Event("input", { bubbles: true }));
+    reader.state.settings.menuSize = 100;
+    reader.readDisplaySettings();
+    reader.applyReaderSettings();
+    const menuSizeRestoresFromSaved = reader.state.settings.menuSize === 120 &&
+      menuSizeControl.value === "120" &&
+      Math.abs(Number(win.getComputedStyle(settingsForm).zoom) - 1.2) < 0.001;
+    menuSizeControl.value = "85";
+    menuSizeControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const menuSizeLowerBoundPersists = reader.state.settings.menuSize === 85 &&
+      savedDisplaySettings().menuSize === 85 &&
+      Math.abs(Number(win.getComputedStyle(settingsForm).zoom) - 0.85) < 0.001;
+    const settingsFormWidthAtMinimum = settingsForm.getBoundingClientRect().width;
+    const settingsFormFitsAtMinimum = Math.abs(settingsFormWidthAtMinimum * 0.85 - settingsDialogWidth) <= 2;
+    const settingsFormHeightAtMinimum = settingsForm.getBoundingClientRect().height;
+    const settingsFormHeightFitsAtMinimum = Math.abs(settingsFormHeightAtMinimum * 0.85 - settingsDialogHeight) <= 2;
+    const menuSizeLeavesReaderTextUnchanged = reader.state.readerSize === previousReaderSize &&
+      reader.state.settings.trackScales.every((value, index) => value === previousTrackScales[index]);
+    menuSizeControl.value = String(previousMenuSize);
+    menuSizeControl.dispatchEvent(new Event("input", { bubbles: true }));
+    if (!dialogWasOpen) settingsDialog.close();
 
     const androidPaperSizes = {
       letter: [215.9, 279.4], legal: [215.9, 355.6], tabloid: [279.4, 431.8],
@@ -644,6 +690,10 @@ async function run() {
         printFontPlannerMapping &&
         screenLinePairsExact &&
         lineSpacingRangeMatchesAndroid && lineSpacingHundredthPersists &&
+        menuSizeRangeMatchesAndroid && menuSizeUpperBoundPersists && menuSizeLowerBoundPersists &&
+        menuSizeRestoresFromSaved && menuSizeLeavesReaderTextUnchanged &&
+        settingsFormFitsAtMaximum && settingsFormFitsAtMinimum &&
+        settingsFormHeightFitsAtMaximum && settingsFormHeightFitsAtMinimum &&
         printPaperOptionsMatchAndroid && printPaperDimensionsMatchAndroid && printPaperSelectionPersists &&
         printBoundsMatchAndroid && margin254Persists && marginAbove254Rejected && gutter254Persists &&
         gutterAbove254Rejected && printSettingsClampAt254 && printGeometryStillFailsClosed &&
@@ -667,6 +717,21 @@ async function run() {
       controlParity: {
         lineSpacingRangeMatchesAndroid,
         lineSpacingHundredthPersists,
+        menuSizeRangeMatchesAndroid,
+        menuSizeUpperBoundPersists,
+        menuSizeRestoresFromSaved,
+        menuSizeLowerBoundPersists,
+        menuSizeLeavesReaderTextUnchanged,
+        settingsFormFitsAtMaximum,
+        settingsFormHeightFitsAtMaximum,
+        settingsFormFitsAtMinimum,
+        settingsFormHeightFitsAtMinimum,
+        settingsFormWidthAtMaximum,
+        settingsFormHeightAtMaximum,
+        settingsFormWidthAtMinimum,
+        settingsFormHeightAtMinimum,
+        settingsDialogWidth,
+        settingsDialogHeight,
         printPaperOptionsMatchAndroid,
         printPaperDimensionsMatchAndroid,
         printPaperSelectionPersists,
@@ -767,7 +832,7 @@ def main() -> int:
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:
