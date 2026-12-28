@@ -126,6 +126,17 @@ The isolated smoke above is a lab rehearsal. It does not switch the deployed
 service or establish production readiness. The image build by itself is not a
 production deployment.
 
+On 2026-12-28, a separate v12 candidate route was exercised over tailnet-only
+HTTPS with the exact candidate guest and pinned snapshot. PWA assets returned
+200; anonymous print rendering returned 401; an authenticated session read the
+pinned catalog and Genesis 1:1. A secure session cookie remained valid
+across an explicit Uhyve guest process restart using root-owned disposable
+`/tmp` state, and replaying the one-use invite after restart returned 401. This
+proves process-restart behavior for that disposable state only. It does not
+prove host-reboot durability, restore from backup, production state transfer,
+real browser print output, or Android phone behavior. Private host names and
+addresses are intentionally omitted.
+
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
 guest certificate/key lifecycle; that behavior is not supplied by this image.
@@ -136,10 +147,10 @@ exist, are reviewed, and have been exercised in a disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The HTTP smoke covers only the cases listed above; remaining gates are not accepted. |
-| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The repository says HTTPS is supplied by Tailscale Serve on Debian but contains no production route mapping, host-to-guest proxy configuration, or route-switch command. |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The v12 HTTPS lab checked authenticated session recovery across a guest process restart. Real-browser PDF output, phone installation, host reboot, production state transfer, transport failover, fault recovery, and performance remain unverified. |
+| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The repository contains uninstalled isolated systemd unit candidates, and a separate v12 tailnet-only HTTPS lab route has been exercised. No target-host environment, production route mapping, or reviewed route-switch/rollback command is included. |
 | State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | No Hermit production state-transfer procedure or verified restore evidence is supplied. Do not share live state or service identities between guests. |
-| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | `deploy/uhyve/run.sh` is a foreground launcher that requires an existing TAP and KVM; no production supervisor or host network setup is included here. |
+| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | `deploy/uhyve/run.sh` is a foreground launcher that requires an existing TAP and KVM. An earlier systemd candidate was rehearsed with v11; the current units pass static verification and the setup helper passes an isolated no-default-route check. The v12 session restart check used a transient unit and disposable state, not these current units. No v12 host-reboot, durable-volume restore, or production supervisor rehearsal has been completed. |
 | Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | No rollback sequence is documented. Restoring stale registry state can revive spent credentials; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
 
 This table is a list of blockers, not an executable migration procedure. Do not

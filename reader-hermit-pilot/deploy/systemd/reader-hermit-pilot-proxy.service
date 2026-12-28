@@ -1,0 +1,24 @@
+[Unit]
+Description=Private Reader Hermit pilot Unix socket proxy
+Requires=reader-hermit-pilot-netns.service reader-hermit-pilot-guest.service
+After=reader-hermit-pilot-netns.service reader-hermit-pilot-guest.service
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/reader-hermit-pilot/reader-hermit-pilot.env
+User=root
+Group=root
+RuntimeDirectory=private-reader-hermit-pilot
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/rm -f /run/private-reader-hermit-pilot/backend.sock
+ExecStart=/usr/bin/ip netns exec reader-hermit-pilot /usr/bin/systemd-socket-activate --listen=/run/private-reader-hermit-pilot/backend.sock /lib/systemd/systemd-socket-proxyd ${READER_HERMIT_PILOT_GUEST_IP}:8081
+ExecStopPost=/usr/bin/rm -f /run/private-reader-hermit-pilot/backend.sock
+Restart=always
+RestartSec=5s
+TimeoutStopSec=15s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
