@@ -363,6 +363,14 @@ body[data-reader-view="reader"] .reader-toolbar:focus-within {
   writing-mode: vertical-rl;
   transform: translateY(-50%);
   cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+.reader-controls-launcher:focus,
+.reader-controls-launcher[aria-expanded="true"] {
+  opacity: 1;
+  pointer-events: auto;
 }
 .reader-controls-launcher[aria-expanded="true"] { color: var(--marker); }
 .tool-button { flex: 0 0 auto; min-height: 44px; padding: 0 9px; }
@@ -378,7 +386,7 @@ body[data-reader-view="reader"] .reader-toolbar:focus-within {
   --reader-size: 1.125rem;
   min-height: 100vh;
   min-height: 100dvh;
-  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) env(safe-area-inset-bottom) calc(env(safe-area-inset-left, 0px) + 28px);
+  padding: env(safe-area-inset-top, 0px) max(12px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(12px, env(safe-area-inset-left, 0px));
   touch-action: none;
 }
 .passage-content:focus { outline: none; }

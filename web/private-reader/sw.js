@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v19-menu-size";
+const CACHE = "private-reader-shell-v19-immersive-reading";
 const SHELL = [
   "./",
   "./index.html",
@@ -23,7 +23,9 @@ self.addEventListener("install", event => {
 });
 
 self.addEventListener("activate", event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys
+    .filter(key => key.startsWith("private-reader-shell-") && key !== CACHE)
+    .map(key => caches.delete(key)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener("fetch", event => {

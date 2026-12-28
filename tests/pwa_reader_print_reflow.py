@@ -164,19 +164,82 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v19-menu-size";/u.test(serviceWorkerSource) &&
-      /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource);
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v19-immersive-reading";/u.test(serviceWorkerSource) &&
+      /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
+      /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
+    let serviceWorkerActivate;
+    const deletedWorkerCaches = [];
+    const testWorkerSelf = {
+      addEventListener(type, listener) {
+        if (type === "activate") serviceWorkerActivate = listener;
+      },
+      clients: { claim: () => Promise.resolve() }
+    };
+    const testWorkerCaches = {
+      keys: () => Promise.resolve([
+        "private-reader-shell-v18-menu-size",
+        "private-reader-shell-v19-immersive-reading",
+        "other-app-shell-cache"
+      ]),
+      delete: name => {
+        deletedWorkerCaches.push(name);
+        return Promise.resolve(true);
+      }
+    };
+    new win.Function("self", "caches", serviceWorkerSource)(testWorkerSelf, testWorkerCaches);
+    let serviceWorkerActivation;
+    serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
+    await serviceWorkerActivation;
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 1 &&
+      deletedWorkerCaches[0] === "private-reader-shell-v18-menu-size" &&
+      !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
     doc.body.dataset.auth = "connected";
     doc.getElementById("readerView").hidden = false;
     doc.getElementById("welcomeView").hidden = true;
+    const controlsLauncher = doc.getElementById("readerControlsLauncher");
+    const readerToolbar = doc.getElementById("readerToolbar");
+    const passageContent = doc.getElementById("passageContent");
+    const passageHeading = doc.querySelector(".passage-heading");
+    const topbar = doc.querySelector(".topbar");
+    const launcherDefaultStyle = win.getComputedStyle(controlsLauncher);
+    const toolbarDefaultStyle = win.getComputedStyle(readerToolbar);
+    const passageDefaultStyle = win.getComputedStyle(passageContent);
+    const readingChromeInitiallyHidden = launcherDefaultStyle.opacity === "0" &&
+      launcherDefaultStyle.pointerEvents === "none" &&
+      toolbarDefaultStyle.position === "fixed" && toolbarDefaultStyle.opacity === "0" &&
+      toolbarDefaultStyle.visibility === "hidden" &&
+      win.getComputedStyle(topbar).display === "none" &&
+      win.getComputedStyle(passageHeading).display === "none" &&
+      Number.parseFloat(passageDefaultStyle.paddingLeft) <= 13 &&
+      Number.parseFloat(passageDefaultStyle.paddingRight) <= 13;
+    controlsLauncher.style.transition = "none";
+    controlsLauncher.focus();
+    const launcherHadFocus = doc.activeElement === controlsLauncher;
+    const launcherFocusOpacity = win.getComputedStyle(controlsLauncher).opacity;
+    const launcherFocusPointerEvents = win.getComputedStyle(controlsLauncher).pointerEvents;
+    const launcherFocusReveals = launcherFocusOpacity === "1" && launcherFocusPointerEvents === "auto";
+    controlsLauncher.blur();
     doc.getElementById("passageWork").textContent = "Fixture Work";
     doc.getElementById("passageReference").textContent = "Fixture Work 1";
     reader.state.activeRows = rows;
     reader.state.activeSectionIndex = 0;
     reader.state.activeWork = { pin: { title: "Fixture Work" }, metadata: { title: "Fixture Work", sections: [{ ref: "Fixture Work 1" }] } };
+    const readerSettingsDialog = doc.getElementById("settingsDialog");
+    for (let tap = 0; tap < 3; tap += 1) {
+      const pointer = { bubbles: true, pointerId: 1, pointerType: "touch", isPrimary: true, clientX: 220, clientY: 260 };
+      passageContent.dispatchEvent(new win.PointerEvent("pointerdown", pointer));
+      passageContent.dispatchEvent(new win.PointerEvent("pointerup", pointer));
+    }
+    const touchMenuOpens = readerSettingsDialog.open && controlsLauncher.getAttribute("aria-expanded") === "true";
+    const launcherExpandedOpacity = win.getComputedStyle(controlsLauncher).opacity;
+    const launcherExpandedPointerEvents = win.getComputedStyle(controlsLauncher).pointerEvents;
+    const launcherExpandedReveals = launcherExpandedOpacity === "1" && launcherExpandedPointerEvents === "auto";
+    readerSettingsDialog.close();
+    await wait(0);
+    const touchMenuCloses = !readerSettingsDialog.open && controlsLauncher.getAttribute("aria-expanded") === "false";
     const missingPlanFailsClosed = reader.renderPassage() === false &&
       doc.getElementById("passageContent").querySelectorAll(".verse-row").length === 0 &&
       doc.getElementById("readerStatus").textContent.includes("shared Reader layout engine");
@@ -681,9 +744,31 @@ async function run() {
       doc.getElementById("printAlignmentWarning")?.textContent.includes("complete one-to-one Hebrew and transliteration word map");
     reader.state.activeRows = rows;
     reader.renderPassage();
+    frame.style.width = "860px";
+    frame.style.height = "420px";
+    win.dispatchEvent(new Event("resize"));
+    await wait(50);
+    const landscapeViewport = win.innerWidth > win.innerHeight;
+    const landscapeFillsViewport = Number.parseFloat(win.getComputedStyle(doc.getElementById("readerView")).minHeight) >= win.innerHeight - 1 &&
+      Number.parseFloat(win.getComputedStyle(passage).minHeight) >= win.innerHeight - 1;
+    const landscapeChromeHidden = win.getComputedStyle(topbar).display === "none" &&
+      win.getComputedStyle(passageHeading).display === "none" &&
+      win.getComputedStyle(readerToolbar).opacity === "0" &&
+      win.getComputedStyle(controlsLauncher).opacity === "0";
+    frame.style.width = "480px";
+    frame.style.height = "900px";
+    win.dispatchEvent(new Event("resize"));
+    await wait(50);
+    const portraitViewport = win.innerWidth < win.innerHeight;
+    const portraitFillsViewport = Number.parseFloat(win.getComputedStyle(doc.getElementById("readerView")).minHeight) >= win.innerHeight - 1 &&
+      Number.parseFloat(win.getComputedStyle(passage).minHeight) >= win.innerHeight - 1;
+    const orientationReflow = landscapeViewport && landscapeFillsViewport && landscapeChromeHidden &&
+      portraitViewport && portraitFillsViewport;
 
     const result = {
-      ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
+      ok: readingChromeInitiallyHidden && launcherHadFocus && launcherFocusReveals && launcherExpandedReveals &&
+        touchMenuOpens && touchMenuCloses &&
+        responsiveReflow && orientationReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping &&
         unsupportedHebrewChoicesDisabled && staleHebrewChoiceRemapped && selectedEmptyTrackFallsBackToAvailable &&
         unavailableLatinFallbackWithheld && printColumnGapUsesPoints &&
@@ -705,9 +790,33 @@ async function run() {
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
-        serviceWorkerCacheRevised && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
+        serviceWorkerCacheRevised && foreignSameOriginCachePreserved && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, responsiveReflow, anchorPreserved },
+      readingChrome: {
+        initiallyHidden: readingChromeInitiallyHidden,
+        launcherFocusReveals,
+        launcherFocusOpacity,
+        launcherFocusPointerEvents,
+        launcherHadFocus,
+        launcherExpandedReveals,
+        launcherExpandedOpacity,
+        launcherExpandedPointerEvents,
+        touchMenuOpens,
+        touchMenuCloses,
+        toolbarPosition: toolbarDefaultStyle.position,
+        passagePaddingLeft: passageDefaultStyle.paddingLeft,
+        passagePaddingRight: passageDefaultStyle.paddingRight
+      },
+      orientation: {
+        landscapeViewport,
+        landscapeFillsViewport,
+        landscapeChromeHidden,
+        portraitViewport,
+        portraitFillsViewport,
+        orientationReflow
+      },
+      serviceWorkerCache: { serviceWorkerCacheRevised, foreignSameOriginCachePreserved, deletedWorkerCaches },
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
