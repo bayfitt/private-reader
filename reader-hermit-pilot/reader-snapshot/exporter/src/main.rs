@@ -16,13 +16,17 @@ const MAX_PWA_JSON_BYTES: u64 = 8_000_000;
 const MAX_PWA_METADATA_BYTES: u64 = 12_000_000;
 const MAX_PWA_CATALOG_BYTES: u64 = 3_000_000;
 const MAX_PWA_WEB_FILE_BYTES: u64 = 12_000_000;
-const PWA_SHELL_OBJECTS: [(&str, &str); 15] = [
+const PWA_SHELL_OBJECTS: [(&str, &str); 16] = [
     ("index.html", "/reader/index.html"),
     ("styles.css", "/reader/styles.css"),
     ("app.js", "/reader/app.js"),
     ("sw.js", "/reader/sw.js"),
     ("manifest.webmanifest", "/reader/manifest.webmanifest"),
     ("transliteration.wasm", "/reader/transliteration.wasm"),
+    (
+        "layout-wasm/reader_layout_wasm.wasm",
+        "/reader/layout-wasm/reader_layout_wasm.wasm",
+    ),
     ("icons/reader-native.png", "/reader/icons/reader-native.png"),
     ("fonts/hebrew.ttf", "/reader/fonts/hebrew.ttf"),
     ("fonts/hebrew-serif.ttf", "/reader/fonts/hebrew-serif.ttf"),
@@ -1215,7 +1219,7 @@ impl PwaObjects {
 
 fn load_pwa_shell_objects(web_root: &Path) -> Result<Vec<RawEntry>> {
     ensure_real_directory(web_root, "Private Reader web root")?;
-    for directory in ["fonts", "icons"] {
+    for directory in ["fonts", "icons", "layout-wasm"] {
         ensure_real_directory(
             &web_root.join(directory),
             "Private Reader web asset directory",
@@ -2005,7 +2009,7 @@ mod tests {
         std::fs::write(root.join("icons/orange.svg"), b"excluded")?;
 
         let entries = load_pwa_shell_objects(&root)?;
-        assert_eq!(PWA_SHELL_OBJECTS.len(), 15);
+        assert_eq!(PWA_SHELL_OBJECTS.len(), 16);
         assert_eq!(entries.len(), PWA_SHELL_OBJECTS.len());
         for (relative, route) in PWA_SHELL_OBJECTS {
             let entry = entries
@@ -2102,6 +2106,14 @@ mod tests {
         assert_eq!(reader_data.code, 200);
         assert_eq!(reader_data.content_type, "application/json");
         assert_eq!(reader_data.body.as_slice(), data);
+        let layout_wasm =
+            reader_snapshot::api::read(&snapshot, "/reader/layout-wasm/reader_layout_wasm.wasm")?;
+        assert_eq!(layout_wasm.code, 200);
+        assert_eq!(layout_wasm.content_type, "application/wasm");
+        assert_eq!(
+            layout_wasm.body.as_slice(),
+            b"asset:layout-wasm/reader_layout_wasm.wasm"
+        );
         snapshot.verify_all_shards()?;
         Ok(())
     }

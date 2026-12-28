@@ -1,13 +1,14 @@
 //! Target matching from the MIT-licensed released Private Reader transport.
 
 const MAX_PATH: usize = 16_384;
-const READER_SHELL_OBJECTS: [&str; 15] = [
+const READER_SHELL_OBJECTS: [&str; 16] = [
     "/reader/index.html",
     "/reader/styles.css",
     "/reader/app.js",
     "/reader/sw.js",
     "/reader/manifest.webmanifest",
     "/reader/transliteration.wasm",
+    "/reader/layout-wasm/reader_layout_wasm.wasm",
     "/reader/icons/reader-native.png",
     "/reader/fonts/hebrew.ttf",
     "/reader/fonts/hebrew-serif.ttf",
@@ -128,6 +129,7 @@ mod tests {
             "/reader/icons/orange.svg",
             "/reader/fonts/../../app.js",
             "/reader/app.js?cache=1",
+            "/reader/layout-wasm/reader_layout_wasm.wasm?cache=1",
         ] {
             assert_eq!(resource(path), None, "unexpectedly accepted {path}");
         }

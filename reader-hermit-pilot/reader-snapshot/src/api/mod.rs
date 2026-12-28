@@ -76,7 +76,9 @@ fn object_content_type(path: &str) -> &'static str {
         "/reader/index.html" => "text/html; charset=utf-8",
         "/reader/styles.css" => "text/css; charset=utf-8",
         "/reader/manifest.webmanifest" => "application/manifest+json",
-        "/reader/transliteration.wasm" => "application/wasm",
+        "/reader/transliteration.wasm" | "/reader/layout-wasm/reader_layout_wasm.wasm" => {
+            "application/wasm"
+        }
         "/reader/icons/reader-native.png" => "image/png",
         "/reader/fonts/hebrew.ttf"
         | "/reader/fonts/hebrew-serif.ttf"
@@ -121,11 +123,12 @@ mod tests {
             ("/reader/styles.css", "text/css; charset=utf-8"),
             ("/reader/app.js", "application/javascript"),
             ("/reader/sw.js", "application/javascript"),
-            (
-                "/reader/manifest.webmanifest",
-                "application/manifest+json",
-            ),
+            ("/reader/manifest.webmanifest", "application/manifest+json"),
             ("/reader/transliteration.wasm", "application/wasm"),
+            (
+                "/reader/layout-wasm/reader_layout_wasm.wasm",
+                "application/wasm",
+            ),
             ("/reader/icons/reader-native.png", "image/png"),
             ("/reader/fonts/hebrew.ttf", "font/ttf"),
             ("/reader/fonts/hebrew-serif.ttf", "font/ttf"),

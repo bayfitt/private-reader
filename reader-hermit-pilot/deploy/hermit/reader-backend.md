@@ -71,10 +71,18 @@ Use a new output directory; the refresh never overwrites its source. When a
 shell release changes `sw.js`, increment its cache name so installed browsers
 download the refreshed static assets.
 
+The PWA shell allowlist is compiled into the Hermit guest. A shell snapshot can
+only serve paths allowed by that guest. When a release adds an allowlisted
+route, such as `/reader/layout-wasm/reader_layout_wasm.wasm`, build a matching
+`reader-hermit-full` guest and pair it with the refreshed snapshot. Keep the
+previous guest, snapshot, and manifest hash together as the rollback set; do
+not deploy the new snapshot by itself.
+
 For the separate systemd canary, keep the existing snapshot and manifest hash
-as the rollback pair. Update only `READER_HERMIT_PILOT_SNAPSHOT_DIR` and
+as the rollback pair. Update `READER_HERMIT_PILOT_SNAPSHOT_DIR` and
 `READER_HERMIT_PILOT_MANIFEST_SHA256` in the host-only
-`/etc/reader-hermit-pilot/reader-hermit-pilot.env` file, then restart
+`/etc/reader-hermit-pilot/reader-hermit-pilot.env` file. When the guest binary
+changes, update `READER_HERMIT_PILOT_GUEST` in the same edit. Then restart
 `reader-hermit-pilot-guest.service`. Do not change the Tailscale Serve mapping
 or the v9 root and `:28443` routes. If the canary `:29443` route returns 502
 after the guest restart, restart only `reader-hermit-pilot-proxy.service` so
