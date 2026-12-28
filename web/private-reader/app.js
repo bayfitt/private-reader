@@ -3455,6 +3455,7 @@ async function printPassage() {
       return;
     }
     notes = await loadPrintCommentary(entries);
+    await waitForPrintFonts();
   } catch (error) {
     showToast(error instanceof ReaderError ? error.message : "The selected print range could not be verified.");
     return;
@@ -3497,6 +3498,24 @@ async function printPassage() {
   if (dialog.open) dialog.close();
   leaveReadingFullscreen();
   window.print();
+}
+
+async function waitForPrintFonts() {
+  const fonts = document.fonts;
+  if (!fonts?.ready) return;
+  let timeoutId;
+  try {
+    await Promise.race([
+      fonts.ready,
+      new Promise((_, reject) => {
+        timeoutId = window.setTimeout(() => {
+          reject(new ReaderError("The reading fonts are still loading. Wait for the passage to finish loading, then print again."));
+        }, 15_000);
+      })
+    ]);
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 function validatePrintLayout() {
@@ -4325,6 +4344,11 @@ function bindEvents() {
   window.addEventListener("beforeprint", () => {
     if (el("readerView")?.hidden) return;
     readerPrintLayoutActive = true;
+    if (preparedPrintSnapshot) {
+      const printDocument = el("printDocument");
+      if (printDocument && !printDocument.hidden && el("readerView")?.dataset.printPages === "true") return;
+      preparedPrintSnapshot = null;
+    }
     if (!preparedPrintSnapshot && ["section-range", "work"].includes(state.printSettings.scope)) {
       updatePrintCommentaryWarning("Printing stopped. Use the Reader’s Print / Save PDF control to fetch and verify the selected sections first.");
       el("readerView")?.removeAttribute("data-print-pages");

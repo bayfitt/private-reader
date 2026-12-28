@@ -31,6 +31,8 @@ Use **Print settings** in the pull-out reading drawer to choose the current sect
 
 The print output hides the reading drawer, navigation, and screen controls. It uses continuous spacing, includes the section heading, and keeps each planned Hebrew/transliteration row paired. In the PWA, each planned transliteration row receives one English row; English words are partitioned across those rows and each phrase is horizontally scaled to its row width. Wrapping and hyphenation do not add unmatched lines. If a complete one-to-one Hebrew/transliteration word map is unavailable, the PWA withholds that verse from screen reading with a notice and refuses the print. If an English phrase needs more compression than the selected limit allows, the screen keeps the full phrase visible and shows a notice; printing stops safely.
 
+Before measuring print pages, the PWA waits for the document's active fonts to finish loading. If they do not settle within 15 seconds, it stops before opening the print sheet so fallback-font measurements cannot silently replace the selected reading fonts.
+
 The drawer's Commentary section reads link metadata from `/api/related/<section-ref>`, then resolves selected sources through the matching pinned metadata and exact-edition text route. Selected notes are placed in a footer at the bottom of each app-laid-out page, alongside that page's verses. Printing stops with a message if the selected notes cannot fit safely. Match the paper size and orientation in the browser print sheet to the drawer settings and keep scale at 100%; printer drivers can still affect pagination.
 
 ## Local transliteration
