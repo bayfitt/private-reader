@@ -19,6 +19,3 @@ Restart=always
 RestartSec=5s
 TimeoutStopSec=15s
 KillMode=control-group
-
-[Install]
-WantedBy=multi-user.target

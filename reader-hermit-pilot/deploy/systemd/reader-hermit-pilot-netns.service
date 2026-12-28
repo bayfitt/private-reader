@@ -11,6 +11,3 @@ ExecStart=/usr/bin/bash /usr/local/libexec/reader-hermit-pilot/setup-reader-herm
 ExecStop=/usr/bin/ip netns delete reader-hermit-pilot
 TimeoutStartSec=30s
 TimeoutStopSec=15s
-
-[Install]
-WantedBy=multi-user.target

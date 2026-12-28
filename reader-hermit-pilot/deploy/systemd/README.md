@@ -1,10 +1,9 @@
 # Hermit Reader systemd pilot candidate
 
-These are source templates for reboot-persistent lab operation. A copy is
-installed and running on the Debian lab host with the pinned v12 guest and
-disposable state. It is not enabled at boot or configured for production. The
-v9 units remain unchanged; the separate v12 tailnet test route now uses this
-candidate's Unix-socket proxy.
+These source templates run the separate tailnet pilot. The active v14 pilot
+uses a read-only PWA snapshot and root-owned state on the encrypted Netac
+volume. The v9 guest and its route remain separate and unchanged. The pilot
+does not configure a public Funnel.
 
 ## Files and settings
 
@@ -21,14 +20,27 @@ candidate's Unix-socket proxy.
   storage mapping, state mapping, memory, and CPU settings as the lab guest.
   It waits for the Nix store, guest install, snapshot, and durable state mounts
   before checking those paths, then restarts after clean or failed exits with
-  a five second delay and a systemd start limit. If the environment file uses
-  different mount-backed paths, update `RequiresMountsFor=` in the unit to
-  cover those exact paths before enabling it.
+  a five second delay and a systemd start limit. `RequiresMountsFor=` covers
+  the current Nix, encrypted Netac, and temporary paths used by this pilot.
 - `reader-hermit-pilot-proxy.service` uses the verified
   `systemd-socket-activate --listen=... systemd-socket-proxyd` pattern, bound
   to a private mode-0700 runtime directory, and forwards to the guest's
   verified HTTP port 8081.
+- `reader-hermit-pilot.target` starts the namespace, guest, and proxy when
+  `srv-netac.mount` becomes active. Enabling this target under the mount keeps
+  startup tied to successful volume unlock and mount, instead of starting the
+  private services directly from `multi-user.target`. The target also requires
+  the mount, so the services stop with it.
 - `reader-hermit-pilot.env.example` contains placeholder paths and network values only.
+
+Install the three service units and network helper as described by the host
+operator, then install the target and run `systemctl daemon-reload` followed by
+`systemctl enable --now reader-hermit-pilot.target`. The service units have no
+independent install target; systemd starts them through the mount-bound target.
+Enabling the target creates the dependency below `srv-netac.mount`. The host
+still requires the Netac LUKS passphrase before the encrypted volume can mount.
+This arrangement starts the pilot after that unlock; it does not provide
+unattended decryption.
 
 The netns unit's `ExecStart` refers to the setup helper at
 `/usr/local/libexec/reader-hermit-pilot/setup-reader-hermit-pilot-netns.sh`.
@@ -108,3 +120,32 @@ manual HTTPS/API check was recorded as retaining a session across a transient
 guest restart, but it has no structured receipt and is not accepted as a
 release gate. Host-specific names, addresses, ports, and credentials are not
 included in this public guide.
+
+### v14 tailnet PWA refresh and mount-bound pilot (2026-12-29)
+
+The current PWA source is published at `bayfitt/private-reader` commit
+`4a0aa9ac148a3b0fdff44f2212b8ff885781e080`. A new read-only shell snapshot was
+refreshed from the verified v13 snapshot with the exact 15 allowlisted PWA
+objects. Export verification preserved all backend maps and counts across
+3,782 shards. Its manifest SHA-256 is
+`bd63f98c0dc1ceda38c9ddd279eb3551a463816fd0e414e074f44a8d48f01259`; the v13
+snapshot remains available for rollback.
+
+The active pilot guest and proxy were restarted with the v14 snapshot. The
+tailnet HTTPS route returned 200 with certificate verification enabled. The
+served HTML and JavaScript hashes matched the committed source, and the service
+worker reported `private-reader-shell-v14-hebrew-print-parity`. The existing
+v9 `:28443` route continued to respond with its prior redirect. The browser
+print-layout fixture passed exact synthetic Hebrew/transliteration row pairing
+and commentary footer continuation checks; `window.print()` was stubbed, so no
+PDF or real browser print preview was produced.
+
+The mount-bound target is enabled under `srv-netac.mount` and active. It was
+started while the volume was mounted; the target and all three pilot units
+reported active afterward, and the tailnet route remained healthy. Static unit
+validation and target activation are not a host-reboot test. Since LUKS has no
+key file configured, a reboot still needs an operator to unlock Netac before
+the pilot can start. Real
+private-edition transliteration accuracy, phone/emulator UI, authenticated
+print, restart-session recovery, and the remaining transport/security gates
+are still unverified.
