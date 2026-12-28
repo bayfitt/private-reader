@@ -105,6 +105,9 @@ const DEFAULT_PRINT_SETTINGS = {
   binding: "left",
   gutterMm: 6,
   textSizePt: 18,
+  trackSizesPt: [18, 18, 18],
+  columnMask: 7,
+  fontFamily: "sans",
   pageSizeOverrides: ""
 };
 
@@ -790,6 +793,16 @@ function normalizePrintSettings(value) {
     binding: saved.binding === "right" ? "right" : "left",
     gutterMm: Number.isFinite(saved.gutterMm) ? Math.round(clamp(saved.gutterMm, 0, 50) * 10) / 10 : DEFAULT_PRINT_SETTINGS.gutterMm,
     textSizePt: Number.isFinite(saved.textSizePt) ? Math.round(clamp(saved.textSizePt, 8, 48) * 10) / 10 : DEFAULT_PRINT_SETTINGS.textSizePt,
+    trackSizesPt: Array.isArray(saved.trackSizesPt) && saved.trackSizesPt.length === 3
+      ? saved.trackSizesPt.map((size, track) => Number.isFinite(size)
+        ? Math.round(clamp(size, 8, 48) * 10) / 10
+        : DEFAULT_PRINT_SETTINGS.trackSizesPt[track])
+      : Array(3).fill(Number.isFinite(saved.textSizePt)
+        ? Math.round(clamp(saved.textSizePt, 8, 48) * 10) / 10
+        : DEFAULT_PRINT_SETTINGS.textSizePt),
+    columnMask: Number.isInteger(saved.columnMask) && saved.columnMask >= 1 && saved.columnMask <= 7
+      ? saved.columnMask : DEFAULT_PRINT_SETTINGS.columnMask,
+    fontFamily: saved.fontFamily === "serif" ? "serif" : "sans",
     pageSizeOverrides: typeof saved.pageSizeOverrides === "string" ? saved.pageSizeOverrides.slice(0, 512) : ""
   };
 }
@@ -805,7 +818,22 @@ function printPresetSettings(value = state.printSettings) {
     binding: settings.binding,
     gutterMm: settings.gutterMm,
     textSizePt: settings.textSizePt,
+    trackSizesPt: [...settings.trackSizesPt],
+    columnMask: settings.columnMask,
+    fontFamily: settings.fontFamily,
     pageSizeOverrides: settings.pageSizeOverrides
+  };
+}
+
+function printFontFamilies(fontFamily = state.printSettings.fontFamily) {
+  return fontFamily === "serif" ? {
+    hebrew: '"Reader Hebrew Serif", "Noto Serif Hebrew", serif',
+    transliteration: '"Reader Trope Serif", "Reader Serif", Georgia, serif',
+    english: '"Reader Serif", Georgia, serif'
+  } : {
+    hebrew: '"Reader Hebrew Sans", "Noto Sans Hebrew", sans-serif',
+    transliteration: '"Reader Trope Sans", "Reader Sans", Arial, sans-serif',
+    english: '"Reader Sans", Arial, sans-serif'
   };
 }
 
@@ -905,6 +933,14 @@ function syncPrintControls() {
   if (el("printBinding")) el("printBinding").value = settings.binding;
   if (el("printGutter")) el("printGutter").value = String(settings.gutterMm);
   if (el("printTextSize")) el("printTextSize").value = String(settings.textSizePt);
+  for (const [id, bit] of [["printHebrewColumn", 1], ["printTransliterationColumn", 2], ["printEnglishColumn", 4]]) {
+    const input = el(id);
+    if (input) input.checked = Boolean(settings.columnMask & bit);
+  }
+  if (el("printFontFamily")) el("printFontFamily").value = settings.fontFamily;
+  for (const [id, track] of [["printHebrewSize", 0], ["printTransliterationSize", 1], ["printEnglishSize", 2]]) {
+    if (el(id)) el(id).value = String(settings.trackSizesPt[track]);
+  }
   if (el("printPageSizeOverrides")) el("printPageSizeOverrides").value = settings.pageSizeOverrides;
   const presetList = el("printPresetList");
   if (presetList) {
@@ -2991,12 +3027,19 @@ function appendLineBody(target, words, first, end, scale = 1, layoutWidth = null
   target.append(body);
 }
 
-function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOverride = null, rowsOverride = null) {
+function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOverride = null, rowsOverride = null, printLayout = null) {
   const content = el("passageContent");
   const renderedContent = document.createDocumentFragment();
   content.style.setProperty("--reader-size", `${state.readerSize}rem`);
   const rows = Array.isArray(rowsOverride) ? rowsOverride : state.activeRows;
   const continuous = forceContinuous || state.settings.layout === "continuous";
+  const printBaseSizePt = Number.isFinite(printLayout?.baseSizePt) && printLayout.baseSizePt > 0
+    ? printLayout.baseSizePt : state.printSettings.textSizePt;
+  const layoutSettings = printLayout ? {
+    ...state.settings,
+    columnMask: printLayout.columnMask,
+    trackScales: printLayout.trackSizesPt.map(size => size / printBaseSizePt)
+  } : state.settings;
   const columns = [
     { bit: 1, key: "hebrew", className: "hebrew", lang: "he", dir: "rtl" },
     { bit: 2, key: "transliteration", className: "transliteration", lang: "en-Latn", dir: "ltr" },
@@ -3007,7 +3050,7 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
   }, 0));
   const weights = chapterCounts.map(count => Math.sqrt(count + 1));
   const available = columns.map(column => rows.some(verse => plainText(String(verse[column.key] || "")).trim()));
-  let enabled = columns.map((column, track) => Boolean(state.settings.columnMask & column.bit) && available[track]);
+  let enabled = columns.map((column, track) => Boolean(layoutSettings.columnMask & column.bit) && available[track]);
   if (!enabled.some(Boolean)) enabled = available;
   const activeTracks = columns.map((_, track) => track).filter(track => enabled[track]);
   const computed = getComputedStyle(content);
@@ -3022,9 +3065,9 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
   const columnTemplate = activeTracks.map(track => `minmax(0, ${weights[track]}fr)`).join(" ") || "minmax(0, 1fr)";
   const rootSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   const readerPx = Number.isFinite(baseSizeOverride) && baseSizeOverride > 0 ? baseSizeOverride : state.readerSize * rootSize;
-  const trackPixels = state.settings.trackScales.map(scale => readerPx * scale);
+  const trackPixels = layoutSettings.trackScales.map(scale => readerPx * scale);
   const linePixels = Math.max(...activeTracks.map(track => trackPixels[track]), 1);
-  const families = {
+  const families = printLayout?.fontFamilies || {
     hebrew: computed.getPropertyValue("--font-hebrew").trim(),
     transliteration: computed.getPropertyValue("--font-transliteration").trim(),
     english: computed.getPropertyValue("--font-english").trim()
@@ -3758,6 +3801,16 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
   documentRoot.replaceChildren();
   documentRoot.hidden = false;
   documentRoot.dataset.printMeasuring = "true";
+  const fontFamilies = printFontFamilies();
+  documentRoot.style.setProperty("--font-hebrew", fontFamilies.hebrew);
+  documentRoot.style.setProperty("--font-transliteration", fontFamilies.transliteration);
+  documentRoot.style.setProperty("--font-english", fontFamilies.english);
+  const printLayout = {
+    columnMask: state.printSettings.columnMask,
+    trackSizesPt: state.printSettings.trackSizesPt,
+    baseSizePt: state.printSettings.textSizePt,
+    fontFamilies
+  };
   setPrintPageRule(geometry);
   const contentWidthPx = geometry.contentWidth / 25.4 * 96;
   const pageReference = entries.length === 1
@@ -3773,7 +3826,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       return false;
     }
     const textSizePt = overrides.get(pageNumber) || state.printSettings.textSizePt;
-    if (!renderPassage(true, contentWidthPx, textSizePt * 96 / 72, entries.map(entry => entry.row))) {
+    if (!renderPassage(true, contentWidthPx, textSizePt * 96 / 72, entries.map(entry => entry.row), printLayout)) {
       documentRoot.replaceChildren();
       documentRoot.hidden = true;
       delete documentRoot.dataset.printMeasuring;
@@ -3851,7 +3904,7 @@ function preparePrintDocument(entries = printSelectionEntries(), geometry = prin
 }
 
 function hasPrintAlignmentError(rows = state.activeRows) {
-  const bothRequested = (state.settings.columnMask & 3) === 3;
+  const bothRequested = (state.printSettings.columnMask & 3) === 3;
   return bothRequested && rows.some(row => {
     if (!String(row.hebrew || "").trim()) return false;
     return !hasValidWordPair(sourceWordParts(row.hebrew), row.transliterationWords || []);
@@ -4241,6 +4294,12 @@ function bindEvents() {
         syncPrintControls();
         return;
       }
+      if (key === "textSizePt") {
+        const previous = state.printSettings.textSizePt;
+        const ratio = value / previous;
+        state.printSettings.trackSizesPt = state.printSettings.trackSizesPt
+          .map(size => Math.round(clamp(size * ratio, 8, 48) * 10) / 10);
+      }
       state.printSettings[key] = value;
       persistPrintSettings();
     });
@@ -4272,6 +4331,35 @@ function bindEvents() {
     state.printSettings.gutterMm = value;
     persistPrintSettings();
   });
+  for (const [id, bit] of [["printHebrewColumn", 1], ["printTransliterationColumn", 2], ["printEnglishColumn", 4]]) {
+    el(id).addEventListener("change", () => {
+      const nextMask = [["printHebrewColumn", 1], ["printTransliterationColumn", 2], ["printEnglishColumn", 4]]
+        .reduce((mask, [controlId, columnBit]) => mask | (el(controlId).checked ? columnBit : 0), 0);
+      if (!nextMask) {
+        showToast("Keep at least one print column visible.");
+        syncPrintControls();
+        return;
+      }
+      state.printSettings.columnMask = nextMask;
+      persistPrintSettings();
+    });
+  }
+  el("printFontFamily").addEventListener("change", () => {
+    state.printSettings.fontFamily = el("printFontFamily").value === "serif" ? "serif" : "sans";
+    persistPrintSettings();
+  });
+  for (const [id, track] of [["printHebrewSize", 0], ["printTransliterationSize", 1], ["printEnglishSize", 2]]) {
+    el(id).addEventListener("change", () => {
+      const value = Number(el(id).value);
+      if (!Number.isFinite(value) || value < 8 || value > 48) {
+        showToast("Print track text sizes must be 8–48 pt.");
+        syncPrintControls();
+        return;
+      }
+      state.printSettings.trackSizesPt[track] = Math.round(value * 10) / 10;
+      persistPrintSettings();
+    });
+  }
   el("printPageSizeOverrides").addEventListener("change", () => {
     state.printSettings.pageSizeOverrides = el("printPageSizeOverrides").value.slice(0, 512);
     persistPrintSettings();

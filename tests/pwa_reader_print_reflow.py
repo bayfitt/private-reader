@@ -49,6 +49,7 @@ function inspectPassage(root) {
   const verses = [...root.querySelectorAll(".verse-row")];
   const details = verses.map(verse => {
     const lines = [...verse.querySelectorAll(".verse-line")];
+    let pairedWordCursor = 0;
     const lineDetails = lines.map(line => {
       const hebrew = line.querySelector(".hebrew-column .line-body");
       const latin = line.querySelector(".transliteration-column .line-body");
@@ -60,12 +61,22 @@ function inspectPassage(root) {
       const lineHeight = englishText ? parseFloat(frame.contentWindow.getComputedStyle(englishText).lineHeight) : 0;
       const hebrewText = normalized(hebrew?.textContent);
       const latinText = normalized(latin?.textContent);
-      const hebrewWordCount = hebrewText ? hebrewText.split(/\s+/u).length : 0;
-      const latinWordCount = latinText ? latinText.split(/\s+/u).length : 0;
+      const hebrewWordsOnLine = hebrewText ? hebrewText.split(/\s+/u) : [];
+      const latinWordsOnLine = latinText ? latinText.split(/\s+/u) : [];
+      const hebrewWordCount = hebrewWordsOnLine.length;
+      const latinWordCount = latinWordsOnLine.length;
+      const expectedHebrewWords = heWords.slice(pairedWordCursor, pairedWordCursor + hebrewWordCount);
+      const expectedLatinWords = latinWords.slice(pairedWordCursor, pairedWordCursor + latinWordCount);
+      const pairedWordsExact = hebrewWordCount > 0 && hebrewWordCount === latinWordCount &&
+        expectedHebrewWords.length === hebrewWordCount && expectedLatinWords.length === latinWordCount &&
+        hebrewWordsOnLine.every((word, index) => word === expectedHebrewWords[index]) &&
+        latinWordsOnLine.every((word, index) => word === expectedLatinWords[index]);
+      if (pairedWordsExact) pairedWordCursor += hebrewWordCount;
       return {
         hebrew: Boolean(hebrew), latin: Boolean(latin), english: Boolean(englishBody),
         hebrewWordCount, latinWordCount,
         pairedWordCounts: hebrewWordCount > 0 && hebrewWordCount === latinWordCount,
+        pairedWordsExact,
         englishScale: englishBody ? Number(englishBody.style.getPropertyValue("--line-scale-x")) : null,
         englishHeight: bounds?.height || 0, lineHeight,
         englishRight: bounds?.right || 0, columnRight: columnBounds?.right || 0
@@ -76,7 +87,8 @@ function inspectPassage(root) {
       reference: verse.dataset.reference,
       lines: lines.length,
       allTracksPaired: lineDetails.length > 0 && lineDetails.every(line => line.hebrew && line.latin && line.english),
-      linePairsExact: lineDetails.length > 0 && lineDetails.every(line => line.pairedWordCounts),
+      pairedWordCount: pairedWordCursor,
+      linePairsExact: lineDetails.length > 0 && lineDetails.every(line => line.pairedWordsExact) && pairedWordCursor === heWords.length,
       englishFits: lineDetails.every(line => line.englishHeight <= line.lineHeight + 2 && line.englishRight <= line.columnRight + 2),
       hebrewText: trackText(".hebrew-column .line-body"),
       latinText: trackText(".transliteration-column .line-body"),
@@ -152,6 +164,7 @@ async function run() {
     const responsiveReflow = wideWidth > narrowWidth + 200 && wideLines > 0 && wideLines !== narrowLines;
     const anchorPreserved = anchorAfterRow && Math.abs(anchorTopAfter - anchorTopBefore) <= 2;
     const screen = inspectPassage(passage);
+    const screenLinePairsExact = screen.details.length === rows.length && screen.details.every(verse => verse.linePairsExact);
     const screenRowsExact = screen.details.length === rows.length && screen.details.every((verse, index) =>
       verse.reference === rows[index].reference && verse.allTracksPaired && verse.linePairsExact && verse.englishFits &&
       verse.hebrewText === normalized(rows[index].hebrew) &&
@@ -169,8 +182,16 @@ async function run() {
     reader.state.printSettings = {
       scope: "section", paper: "custom", orientation: "portrait", customWidth: 200, customHeight: 150,
       margins: { top: 12, bottom: 12, inside: 10, outside: 10 }, binding: "left", gutterMm: 0,
-      textSizePt: 14, pageSizeOverrides: ""
+      textSizePt: 14, trackSizesPt: [16, 12, 9], columnMask: 7, fontFamily: "serif",
+      pageSizeOverrides: ""
     };
+    const transliterationColumnControl = doc.getElementById("printTransliterationColumn");
+    transliterationColumnControl.checked = false;
+    transliterationColumnControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const printColumnMaskUpdates = reader.state.printSettings.columnMask === 5;
+    transliterationColumnControl.checked = true;
+    transliterationColumnControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const allPrintColumnsCanBeRestored = reader.state.printSettings.columnMask === 7;
     let printCalls = 0;
     let printPages = [];
     let fontReadyAtPrint = false;
@@ -191,6 +212,13 @@ async function run() {
         const pageBounds = page.getBoundingClientRect();
         const footerBounds = footer?.getBoundingClientRect();
         const printed = inspectPassage(page.querySelector(".print-page-body"));
+        const printedTracks = ["hebrew", "transliteration", "english"].map(track => {
+          const text = page.querySelector(`.${track}-column .verse-text`);
+          return text ? {
+            fontSizePt: Number.parseFloat(frame.contentWindow.getComputedStyle(text).fontSize) * 72 / 96,
+            fontFamily: frame.contentWindow.getComputedStyle(text).fontFamily
+          } : null;
+        });
         const printedRowsExact = printed.details.every(verse => {
           const expected = rows.find(row => row.reference === verse.reference);
           return expected && verse.hebrewText === normalized(expected.hebrew) &&
@@ -199,6 +227,8 @@ async function run() {
         });
         return {
           rowCount: printed.count,
+          printedTracks,
+          linePairsExact: printed.details.length > 0 && printed.details.every(verse => verse.linePairsExact),
           rowsPairedAndFitted: printed.details.every(verse => verse.allTracksPaired && verse.linePairsExact && verse.englishFits),
           printedRowsExact,
           footerVisible: Boolean(footer && !footer.hidden && footer.textContent.includes("Synthetic Commentary")),
@@ -230,8 +260,13 @@ async function run() {
     const cssHidesControls = printControlsHiddenByCss(doc);
     const successfulPrintCalls = printCalls;
     const printGood = successfulPrintCalls === 1 && printPages.length >= 2 &&
-      printPages.every(page => page.rowCount > 0 && page.rowsPairedAndFitted && page.printedRowsExact &&
+      printPages.every(page => page.rowCount > 0 && page.linePairsExact && page.rowsPairedAndFitted && page.printedRowsExact &&
         page.footerVisible && page.footerAtBottom && page.footerMatchesPageRows);
+    const printTrackSettingsApplied = printPages.every(page =>
+      page.printedTracks.length === 3 &&
+      [16, 12, 9].every((size, index) => page.printedTracks[index] &&
+        Math.abs(page.printedTracks[index].fontSizePt - size) < 0.15) &&
+      page.printedTracks.every(track => track.fontFamily.includes("Serif")));
     const afterPrintClean = doc.getElementById("printDocument").hidden &&
       doc.getElementById("printDocument").children.length === 0 && !doc.getElementById("printPageRule") &&
       !doc.getElementById("readerView").hasAttribute("data-print-pages");
@@ -262,12 +297,18 @@ async function run() {
 
     const result = {
       ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
+        screenLinePairsExact &&
+        printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
         serviceWorkerCacheRevised && afterPrintClean && rejectedPrintCalls === successfulPrintCalls && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize: win.scrollY, currentAnchor: reader.getReflowAnchor(), responsiveReflow, anchorPreserved },
       screenRowsExact,
+      screenLinePairsExact,
       englishCompressionApplied,
+      printTrackSettingsApplied,
+      printColumnMaskUpdates,
+      allPrintColumnsCanBeRestored,
       serviceWorkerCacheRevised,
       print: { successfulPrintCalls, rejectedPrintCalls, pageCount: printPages.length, pages: printPages, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
       pdfCreated: false

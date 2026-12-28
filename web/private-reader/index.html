@@ -227,6 +227,22 @@
               <span>Default print text size · pt</span>
               <input id="printTextSize" type="number" min="8" max="48" step="1" inputmode="decimal">
             </label>
+            <p class="field-hint">Scales the Hebrew, transliteration, and English print sizes together. Set each track size below for a finer adjustment.</p>
+            <fieldset class="print-column-options">
+              <legend>Print columns</legend>
+              <label class="setting-toggle" for="printHebrewColumn"><span>Hebrew</span><input id="printHebrewColumn" type="checkbox" checked></label>
+              <label class="setting-toggle" for="printTransliterationColumn"><span>Transliteration</span><input id="printTransliterationColumn" type="checkbox" checked></label>
+              <label class="setting-toggle" for="printEnglishColumn"><span>English</span><input id="printEnglishColumn" type="checkbox" checked></label>
+            </fieldset>
+            <label class="setting-field" for="printFontFamily">
+              <span>Print document font</span>
+              <select id="printFontFamily"><option value="sans">Sans</option><option value="serif">Serif</option></select>
+            </label>
+            <div class="print-track-sizes" aria-label="Independent print text sizes">
+              <label class="setting-field" for="printHebrewSize"><span>Hebrew text size · pt</span><input id="printHebrewSize" type="number" min="8" max="48" step="0.5" inputmode="decimal"></label>
+              <label class="setting-field" for="printTransliterationSize"><span>Transliteration text size · pt</span><input id="printTransliterationSize" type="number" min="8" max="48" step="0.5" inputmode="decimal"></label>
+              <label class="setting-field" for="printEnglishSize"><span>English text size · pt</span><input id="printEnglishSize" type="number" min="8" max="48" step="0.5" inputmode="decimal"></label>
+            </div>
             <label class="setting-field" for="printPageSizeOverrides">
               <span>Per-page text size · page:pt</span>
               <input id="printPageSizeOverrides" type="text" maxlength="512" autocomplete="off" placeholder="2:22, 4:16" aria-describedby="printPageSizeHelp">
