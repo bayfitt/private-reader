@@ -84,13 +84,20 @@ as the rollback pair. Update `READER_HERMIT_PILOT_SNAPSHOT_DIR` and
 `/etc/reader-hermit-pilot/reader-hermit-pilot.env` file. When the guest binary
 changes, update `READER_HERMIT_PILOT_GUEST` in the same edit. Then restart
 `reader-hermit-pilot-guest.service`. Do not change the Tailscale Serve mapping
-or the v9 root and `:28443` routes. If the canary `:29443` route returns 502
-after the guest restart, restart only `reader-hermit-pilot-proxy.service` so
-its Unix socket is recreated. Verify `/reader/` is 200, the served `app.js`
+or the v9 root and `:28443` routes. The Uhyve runner rejects a mapped snapshot
+tree with any write permission bits. Before pointing a unit at a new candidate,
+make the entire candidate non-writable or use a read-only mount, and verify
+`find /path/to/candidate -perm /0222 -print -quit` produces no output. Never
+change the retained rollback snapshot in place. If the canary `:29443` route
+returns 502 after a guest restart, inspect the guest and proxy unit states and
+journal first. The proxy has a `Requires=` dependency on the guest, so
+restarting the proxy can also start or restart the guest; it is not an isolated
+socket-only recovery. Fix the underlying guest startup error, then restart the
+appropriate unit or target. Verify `/reader/` is 200, the served `app.js`
 and `sw.js` hashes match the checkout, and unauthenticated session and print
 requests return 401. To roll back, restore the saved pilot environment file
-and restart the guest; restart the proxy only if the canary route returns 502.
-Keep the previous snapshot until the canary check is complete.
+and restart the guest. Keep the previous snapshot until the canary check is
+complete.
 
 Use paths for your deployment and a new output directory. Treat the exported
 snapshot as private Reader data: it contains the library pin manifest and
@@ -252,51 +259,56 @@ unit. No host reboot or durable-volume restore was performed. Netac has no
 configured key file, so an operator must unlock it before the mount and pilot
 can start after reboot.
 
-The current v15 pilot snapshot has manifest SHA-256
-`5890b9778e4a0316fff5557e7a31bb166831aef1d4563e49eaafad11413be725`. The
-separate tailnet-only `:29443` route returned `/reader/` and `/reader/sw.js`
-with HTTP 200 and certificate verification enabled; the service worker reports
-`private-reader-shell-v15-print-controls-parity`. The v14 pilot and its five
-of 20 isolated acceptance gates described above are historical evidence, not
-v15 acceptance results. The v15 route check does not verify an authenticated
-PWA session or print dialog/PDF output.
+## Current Tailscale pilot status (2026-12-28)
 
-On 2026-12-28, `python3 -B tests/pwa_reader_print_reflow.py` passed the v15
-synthetic PWA fixture for Hebrew/transliteration row pairing, English row
-fitting, hidden print controls, commentary page-bottom placement and overflow
-continuation, and Android-matched print setting bounds. It stubs
-`window.print` and reports `pdfCreated: false`. A live browser check confirmed
-the HTTPS root redirects to `/reader/`; the shell currently shows its
-invitation screen. Authenticated reading, the browser print dialog, a saved
-PDF, and physical-phone printing remain unverified.
+The separate tailnet-only `:29443` route now serves the v19 PWA shell. Its
+snapshot manifest SHA-256 is
+`2c1f260c5b24cf20e7832b8222b7df3ee59f8a8f6f5cbe9dd67b473ee86bb71a`; the
+retained v18 rollback manifest is
+`382e1b4fc72ec48b243a6decc1476c347f870d7ebe9472ef8d3f47bc6f3c1c3b`. The
+shell-only exporter verified all 3,783 shards, preserved the backend maps and
+non-shell object rows, and replaced exactly the 16 allowlisted PWA shell
+objects. The candidate tree is non-writable as required by Uhyve. Certificate-
+verified HTTPS returned 200 for `/reader/`; live `app.js`, `styles.css`,
+`sw.js`, and layout WASM hashes match the current source. The worker marker is
+`private-reader-shell-v19-menu-size`. The pilot target, guest, and proxy are
+active. Tailscale Serve mappings and the existing root and `:28443` routes
+were not changed. A private v18 environment rollback copy remains available.
 
-The deployed v15 pilot proxy keeps its Unix-socket listener in the host network
-namespace, and Tailscale Serve maps the tailnet route to that socket.
-`systemd-socket-activate` starts `ip netns exec reader-hermit-pilot
-systemd-socket-proxyd` for the upstream connection to the guest's HTTP port
-8081; only this upstream proxy enters the isolated guest namespace. This
-topology is verified for the pilot route, not for a production deployment.
+The v19 PWA fixture passed for Hebrew/transliteration pairing, English fitting,
+responsive anchor preservation, print-control suppression, page-bottom
+commentary with overflow continuation, and Android-matched settings. The test
+stubs `window.print()` and reports `pdfCreated: false`; real print-preview
+pagination and printer output remain unverified. The exporter was built with
+Rust 1.99.1 and its locked test suite passed all 15 tests. No PDF was created.
 
-Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
-Moving TLS termination into Hermit would need a separate implementation and
-guest certificate/key lifecycle; that behavior is not supplied by this image.
+The five verified isolated backend gates were exercised with the v18 guest
+and snapshot: browser session contract, invite replay rejection, authenticated
+pinned-library reads, Secure/HttpOnly cookie behavior, and guest-process
+restart recovery. The v19 shell snapshot has not had a new authenticated E2E
+or physical-phone run. The OnePlus is offline from Debian and ADB has no
+device. Full Android visual parity, including live colors and controls, remains
+unverified on a handset.
 
-The [Tailscale-only cutover runbook](../../../docs/hermit-cutover-runbook.md)
-is a review draft, not a verified production procedure. Keep Asterinas serving
-its existing production traffic. The v15 `:29443` HTTPS route is a separate
-tailnet pilot, not a production cutover. Do not expose a public route until the
-following artifacts exist, are reviewed, and have been exercised in a
-disposable rehearsal:
+## Remaining production gates
 
-| Required before a route change | Evidence the operator must provide | Current status |
-| --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The v15 synthetic PWA print fixture passes pairing, fit, footer, controls, and print-setting checks, but stubs `window.print` and creates no PDF. The live shell currently presents an invitation screen, so authenticated PWA reading and actual print output remain unverified. The opt-in probe used loopback TLS and does not verify the live PWA's authenticated screens. Emulator install and standalone launch passed, while physical-phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
-| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The separate tailnet-only `:29443` v15 pilot route returned 200 for `/reader/` and `/reader/sw.js` with certificate verification; the worker marker is `private-reader-shell-v15-print-controls-parity`. The host-side Unix-socket listener is visible to `tailscaled`; only the upstream proxy enters the isolated guest network namespace. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
-| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v15 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
-| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | A mount-bound target is enabled under `srv-netac.mount`; target activation and the guest/proxy route are verified while the encrypted mount is active. Host reboot and volume restore remain untested, and Netac needs an operator unlock before the pilot can start. |
-| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | The previous v14 shell snapshot and manifest remain available, and the PWA-only rollback pair is recorded above. A full route rollback after credential changes and reconciliation of spent/revoked credentials are not rehearsed; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
+- Authenticate and read through the v19 canary from an Android browser; verify
+  actual print preview, page breaks, and commentary placement without saving a
+  PDF unless requested.
+- Reconcile production broker, Arti, WireGuard, operator database/vault, and
+  pending-operation state; rehearse an encrypted backup and restore with one
+  writer and verify stale-credential handling.
+- Rehearse host reboot, encrypted Netac unlock, mount recovery, and the
+  production route rollback.
+- Close the remaining backend E2E gates that apply to the selected rollout.
+  For the Tailscale-only PWA rollout, keep WireGuard, Nostr, DERP, and Tor on
+  Asterinas; run their full transport matrix before moving those services.
+- The server `/api/print/v1/render` request does not carry the PWA-selected
+  commentary, so the server PDF endpoint does not yet prove the requested
+  page-bottom commentary contract.
 
-This table is a list of blockers, not an executable migration procedure. Do not
-infer missing host addresses, keys, state paths, ports, commands, or firewall
-rules from the lab defaults. Record the target-specific values and prove the
-single-writer and rollback behavior before proposing a production route change.
+Asterinas remains the production service. The v19 `:29443` route is a
+separate Tailscale-only canary, not a production cutover or public endpoint.
+The cutover runbook remains a review draft until its operator-supplied change
+record, state migration, recovery, rollback, and remaining acceptance gates
+are complete.
