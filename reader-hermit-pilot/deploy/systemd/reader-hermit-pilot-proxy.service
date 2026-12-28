@@ -13,7 +13,7 @@ Group=root
 RuntimeDirectory=private-reader-hermit-pilot
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/rm -f /run/private-reader-hermit-pilot/backend.sock
-# Keep the socket listener in the host namespace so tailscaled can connect.
+# Keep the Tailscale Serve-facing socket listener in the host namespace.
 # Move only the upstream proxy into the isolated guest namespace.
 ExecStart=/usr/bin/systemd-socket-activate --listen=/run/private-reader-hermit-pilot/backend.sock /usr/bin/ip netns exec reader-hermit-pilot /lib/systemd/systemd-socket-proxyd ${READER_HERMIT_PILOT_GUEST_IP}:8081
 ExecStopPost=/usr/bin/rm -f /run/private-reader-hermit-pilot/backend.sock
