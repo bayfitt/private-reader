@@ -121,7 +121,7 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v13-print-controls";/u.test(serviceWorkerSource);
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v14-hebrew-print-parity";/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
@@ -172,6 +172,62 @@ async function run() {
       verse.englishText === normalized(rows[index].english));
     const englishCompressionApplied = screen.details.some(verse => verse.lineDetails.some(line =>
       line.englishScale !== null && line.englishScale < 0.999));
+
+    const hebrewCompressionToggle = doc.getElementById("hebrewCompressionEnabled");
+    const hebrewCompressionLimit = doc.getElementById("hebrewCompressionLimit");
+    const hebrewCompressionLimitValue = doc.getElementById("hebrewCompressionLimitValue");
+    const hebrewCompressionControlsPresent = hebrewCompressionToggle?.type === "checkbox" &&
+      hebrewCompressionLimit?.type === "range" && hebrewCompressionLimit.min === "0" &&
+      hebrewCompressionLimit.max === "65" && Boolean(hebrewCompressionLimitValue);
+    const compressionProbeRow = {
+      ...rows[0],
+      reference: "Fixture Work 99:1",
+      hebrew: "אבגדהוזחטיכלמנסעפצקרשת".repeat(24),
+      transliteration: "longword",
+      transliterationWords: ["longword"],
+      english: "A long Hebrew word compression probe.",
+      alignmentSource: "deterministic-compression-fixture"
+    };
+    const readSavedSettings = () => JSON.parse(win.localStorage.getItem("private-reader.display-settings.v1") || "{}");
+    const renderedHebrewScale = () => Number(passage.querySelector(".hebrew-column .line-body")?.style.getPropertyValue("--line-scale-x"));
+    reader.state.activeRows = [compressionProbeRow];
+    hebrewCompressionToggle.checked = true;
+    hebrewCompressionToggle.dispatchEvent(new Event("change", { bubbles: true }));
+    hebrewCompressionLimit.value = "0";
+    hebrewCompressionLimit.dispatchEvent(new Event("input", { bubbles: true }));
+    const zeroLimitScale = renderedHebrewScale();
+    const zeroLimitSaved = readSavedSettings();
+    const hebrewCompressionZeroLimitNoSqueeze = Math.abs(zeroLimitScale - 1) < 0.001;
+    const hebrewCompressionZeroLimitPersisted = zeroLimitSaved.hebrewCompressionEnabled === true &&
+      zeroLimitSaved.hebrewCompressionLimit === 0;
+
+    hebrewCompressionLimit.value = "65";
+    hebrewCompressionLimit.dispatchEvent(new Event("input", { bubbles: true }));
+    const maximumLimitScale = renderedHebrewScale();
+    const maximumLimitSaved = readSavedSettings();
+    const hebrewCompressionMaximum65Capped = Math.abs(maximumLimitScale - 0.35) < 0.005 &&
+      hebrewCompressionLimitValue.value === "65%";
+    const hebrewCompressionMaximum65Persisted = maximumLimitSaved.hebrewCompressionEnabled === true &&
+      maximumLimitSaved.hebrewCompressionLimit === 65;
+
+    hebrewCompressionToggle.checked = false;
+    hebrewCompressionToggle.dispatchEvent(new Event("change", { bubbles: true }));
+    const unlimitedScale = renderedHebrewScale();
+    const unlimitedSaved = readSavedSettings();
+    const hebrewCompressionUncheckedUnlimited = unlimitedScale > 0 && unlimitedScale < 0.35 &&
+      hebrewCompressionLimit.disabled && hebrewCompressionLimitValue.value === "Unlimited";
+    const hebrewCompressionUncheckedPersisted = unlimitedSaved.hebrewCompressionEnabled === false &&
+      unlimitedSaved.hebrewCompressionLimit === 65;
+
+    hebrewCompressionToggle.checked = true;
+    hebrewCompressionToggle.dispatchEvent(new Event("change", { bubbles: true }));
+    const enabledSaved = readSavedSettings();
+    const hebrewCompressionEnabledPersisted = enabledSaved.hebrewCompressionEnabled === true &&
+      enabledSaved.hebrewCompressionLimit === 65 && !hebrewCompressionLimit.disabled;
+    const hebrewCompressionChangesPersist = hebrewCompressionZeroLimitPersisted &&
+      hebrewCompressionMaximum65Persisted && hebrewCompressionUncheckedPersisted && hebrewCompressionEnabledPersisted;
+    reader.state.activeRows = rows;
+    reader.renderPassage();
 
     const notes = rows.map(row => ({
       anchorRef: row.reference, sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:1",
@@ -227,14 +283,17 @@ async function run() {
         });
         return {
           rowCount: printed.count,
+          rowReferences: printed.details.map(verse => verse.reference),
           printedTracks,
           linePairsExact: printed.details.length > 0 && printed.details.every(verse => verse.linePairsExact),
           rowsPairedAndFitted: printed.details.every(verse => verse.allTracksPaired && verse.linePairsExact && verse.englishFits),
           printedRowsExact,
           footerVisible: Boolean(footer && !footer.hidden && footer.textContent.includes("Synthetic Commentary")),
           footerAtBottom: Boolean(footerBounds && Math.abs(pageBounds.bottom - footerBounds.bottom) <= 2),
+          footerOverflow: Boolean(footer && footer.scrollHeight > footer.clientHeight + 2),
           footerMatchesPageRows: Boolean(footer && printed.details.every(verse => footer.textContent.includes(verse.reference))),
-          footerText: footer?.textContent || ""
+          footerText: footer?.textContent || "",
+          footerEnglish: normalized([...page.querySelectorAll(".print-commentary-english")].map(node => node.textContent).join(" "))
         };
       });
       win.dispatchEvent(new Event("afterprint"));
@@ -271,14 +330,32 @@ async function run() {
       doc.getElementById("printDocument").children.length === 0 && !doc.getElementById("printPageRule") &&
       !doc.getElementById("readerView").hasAttribute("data-print-pages");
 
-    reader.state.printSettings.customHeight = 100;
+    reader.state.printSettings.customHeight = 120;
     reader.state.printSettings.margins = { top: 20, bottom: 20, inside: 10, outside: 10 };
-    reader.setPrintCommentaryLoader(async entries => entries.map(entry => ({
-      anchorRef: entry.row.reference, sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:1",
-      rows: [{ hebrew: "הערת בדיקה", english: "A deliberately oversized commentary footer. ".repeat(120) }]
-    })));
+    const oversizedCommentary = "A deliberately oversized commentary footer. ".repeat(120).trim();
+    reader.setPrintCommentaryLoader(async entries => [{
+      anchorRef: entries[0].row.reference, sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:1",
+      rows: [{ hebrew: "הערת בדיקה", english: oversizedCommentary }]
+    }]);
     await reader.printPassage();
-    const rejectedPrintCalls = printCalls;
+    const oversizedPrintCalls = printCalls;
+    const oversizedPages = printPages;
+    const oversizedContinuationPages = oversizedPages.filter(page => page.rowCount === 0 && page.footerVisible);
+    const oversizedFooterText = normalized(oversizedPages.map(page => page.footerEnglish).filter(Boolean).join(" "));
+    const oversizedPageSummary = oversizedPages.map(page => ({
+      rowCount: page.rowCount,
+      rowReferences: page.rowReferences,
+      footerVisible: page.footerVisible,
+      footerAtBottom: page.footerAtBottom,
+      footerOverflow: page.footerOverflow,
+      footerEnglishLength: page.footerEnglish.length
+    }));
+    const oversizedCommentaryContinued = oversizedPrintCalls === successfulPrintCalls + 1 &&
+      oversizedPages.length > 1 && oversizedContinuationPages.length > 0 &&
+      oversizedPages.some(page => page.rowCount > 0) &&
+      oversizedContinuationPages.every(page => page.footerVisible && page.footerAtBottom && !page.footerOverflow) &&
+      oversizedPages.every(page => !page.footerVisible || (page.footerAtBottom && !page.footerOverflow)) &&
+      oversizedFooterText === normalized(oversizedCommentary);
     const sourceRowsRestored = [...passage.querySelectorAll(".verse-row")].length === rows.length &&
       doc.getElementById("printDocument").hidden && doc.getElementById("printDocument").children.length === 0 &&
       !doc.getElementById("printPageRule") && !doc.getElementById("readerView").hasAttribute("data-print-pages");
@@ -290,7 +367,7 @@ async function run() {
       !doc.getElementById("readerNotice").hidden &&
       doc.getElementById("readerNotice").textContent.includes("One-to-one Hebrew/transliteration alignment");
     await reader.printPassage();
-    const printAlignmentRejected = printCalls === successfulPrintCalls &&
+    const printAlignmentRejected = printCalls === oversizedPrintCalls &&
       doc.getElementById("printAlignmentWarning")?.textContent.includes("complete one-to-one Hebrew and transliteration word map");
     reader.state.activeRows = rows;
     reader.renderPassage();
@@ -298,19 +375,35 @@ async function run() {
     const result = {
       ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         screenLinePairsExact &&
+        hebrewCompressionControlsPresent && hebrewCompressionZeroLimitNoSqueeze &&
+        hebrewCompressionMaximum65Capped && hebrewCompressionUncheckedUnlimited && hebrewCompressionChangesPersist &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
-        serviceWorkerCacheRevised && afterPrintClean && rejectedPrintCalls === successfulPrintCalls && sourceRowsRestored &&
+        serviceWorkerCacheRevised && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize: win.scrollY, currentAnchor: reader.getReflowAnchor(), responsiveReflow, anchorPreserved },
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
+      hebrewCompression: {
+        controlsPresent: hebrewCompressionControlsPresent,
+        zeroLimitScale: zeroLimitScale,
+        zeroLimitNoSqueeze: hebrewCompressionZeroLimitNoSqueeze,
+        zeroLimitPersisted: hebrewCompressionZeroLimitPersisted,
+        maximum65Scale: maximumLimitScale,
+        maximum65Capped: hebrewCompressionMaximum65Capped,
+        maximum65Persisted: hebrewCompressionMaximum65Persisted,
+        uncheckedUnlimitedScale: unlimitedScale,
+        uncheckedUnlimited: hebrewCompressionUncheckedUnlimited,
+        uncheckedPersisted: hebrewCompressionUncheckedPersisted,
+        enabledPersisted: hebrewCompressionEnabledPersisted,
+        changesPersist: hebrewCompressionChangesPersist
+      },
       printTrackSettingsApplied,
       printColumnMaskUpdates,
       allPrintColumnsCanBeRestored,
       serviceWorkerCacheRevised,
-      print: { successfulPrintCalls, rejectedPrintCalls, pageCount: printPages.length, pages: printPages, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
+      print: { successfulPrintCalls, oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
       pdfCreated: false
     };
     output.textContent = JSON.stringify(result, null, 2);

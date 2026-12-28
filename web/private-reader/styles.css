@@ -345,11 +345,11 @@ body[data-reader-view="reader"] .reader-toolbar:focus-within {
 .reader-controls-launcher {
   position: fixed;
   z-index: 9;
-  inset-inline-start: 0;
+  inset-inline-start: env(safe-area-inset-left, 0px);
   top: 50%;
   min-height: 44px;
-  max-width: 44px;
-  padding: 9px 7px;
+  max-width: 28px;
+  padding: 9px 5px;
   border: 1px solid var(--track);
   border-inline-start: 0;
   border-radius: 0 6px 6px 0;
@@ -377,7 +377,7 @@ body[data-reader-view="reader"] .reader-toolbar:focus-within {
   --reader-size: 1.125rem;
   min-height: 100vh;
   min-height: 100dvh;
-  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(12px, env(safe-area-inset-left));
+  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) env(safe-area-inset-bottom) calc(env(safe-area-inset-left, 0px) + 28px);
   touch-action: none;
 }
 .passage-content:focus { outline: none; }

@@ -163,6 +163,8 @@ const state = {
     lineSpacing: 1.85,
     columnSpacing: 10,
     hebrewCompression: 100,
+    hebrewCompressionEnabled: true,
+    hebrewCompressionLimit: 0,
     trackScales: [1, 1, 1],
     englishCompressionEnabled: true,
     englishCompressionLimit: 35,
@@ -256,6 +258,8 @@ function readDisplaySettings() {
     if (Number.isFinite(saved.lineSpacing)) state.settings.lineSpacing = clamp(saved.lineSpacing, 1.25, 2.65);
     if (Number.isFinite(saved.columnSpacing)) state.settings.columnSpacing = Math.round(clamp(saved.columnSpacing, 0, 32));
     if (Number.isFinite(saved.hebrewCompression)) state.settings.hebrewCompression = Math.round(clamp(saved.hebrewCompression, 70, 100));
+    if (typeof saved.hebrewCompressionEnabled === "boolean") state.settings.hebrewCompressionEnabled = saved.hebrewCompressionEnabled;
+    if (Number.isFinite(saved.hebrewCompressionLimit)) state.settings.hebrewCompressionLimit = Math.round(clamp(saved.hebrewCompressionLimit, 0, 65));
     if (Array.isArray(saved.trackScales) && saved.trackScales.length === 3 &&
         saved.trackScales.every(value => Number.isFinite(value) && value > 0)) {
       state.settings.trackScales = saved.trackScales.map(value => clamp(value, .125, 8));
@@ -708,12 +712,12 @@ function applyReaderSettings() {
   }
   if (el("hebrewCompressionValue")) el("hebrewCompressionValue").value = `${state.settings.hebrewCompression}%`;
   syncTrackSizeControls();
-  for (const [name, key] of [["english", "English"], ["transliteration", "Transliteration"]]) {
+  for (const name of ["hebrew", "english", "transliteration"]) {
     const enabled = state.settings[`${name}CompressionEnabled`];
     const limit = state.settings[`${name}CompressionLimit`];
     const toggle = el(`${name}CompressionEnabled`);
     const slider = el(`${name}CompressionLimit`);
-    const output = el(`${name}CompressionValue`);
+    const output = el(name === "hebrew" ? "hebrewCompressionLimitValue" : `${name}CompressionValue`);
     if (toggle) toggle.checked = enabled;
     if (slider) {
       slider.value = String(limit);
@@ -2993,7 +2997,7 @@ function planEnglishRows(words, targets, fontFamily, fontSize, capacity, minimum
   return { groups, scales, fits };
 }
 
-function wrapIndependentWords(words, width, fontFamily, fontSize, minimumScale = null) {
+function wrapIndependentWords(words, width, fontFamily, fontSize, minimumScale = null, baseScale = 1) {
   const lines = [];
   let first = 0;
   while (first < words.length) {
@@ -3001,14 +3005,18 @@ function wrapIndependentWords(words, width, fontFamily, fontSize, minimumScale =
     let line = sourceWordValue(words[first]);
     while (end < words.length) {
       const next = `${line} ${sourceWordValue(words[end])}`;
-      const nextWidth = measurePassageText(next, fontFamily, fontSize);
+      const nextWidth = measurePassageText(next, fontFamily, fontSize) * baseScale;
       if (minimumScale === null ? nextWidth > width : nextWidth * minimumScale > width) break;
       line = next;
       end += 1;
     }
     const natural = measurePassageText(line, fontFamily, fontSize);
-    const fitted = Math.min(1, width / Math.max(natural, 0.01));
-    lines.push({ first, end, scale: minimumScale === null ? fitted : Math.max(minimumScale, fitted) });
+    const fitted = Math.min(1, width / Math.max(natural * baseScale, 0.01));
+    lines.push({
+      first,
+      end,
+      scale: baseScale * (minimumScale === null ? fitted : Math.max(minimumScale, fitted))
+    });
     first = end;
   }
   return lines;
@@ -3073,6 +3081,10 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
     english: computed.getPropertyValue("--font-english").trim()
   };
   const hebrewUserScale = state.settings.hebrewCompression / 100;
+  const hebrewMinimum = compressionMinimum(
+    state.settings.hebrewCompressionEnabled,
+    state.settings.hebrewCompressionLimit
+  );
   const labelWidths = columns.map((column, track) => measurePassageText(
     verseMarker(rows[0]?.reference || "", 0, track),
     families[column.className], trackPixels[track] * 0.72, column.dir
@@ -3135,7 +3147,10 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
         }
         const hNatural = measurePassageText(hText, families.hebrew, trackPixels[0], "rtl");
         const tNatural = measurePassageText(tText, families.transliteration, trackPixels[1]);
-        const hScale = hebrewUserScale * Math.min(1, hCapacity / Math.max(hNatural * hebrewUserScale, 0.01));
+        const hScale = hebrewUserScale * Math.max(
+          hebrewMinimum,
+          Math.min(1, hCapacity / Math.max(hNatural * hebrewUserScale, 0.01))
+        );
         const tScale = Math.max(transliterationMinimum, Math.min(1, tCapacity / Math.max(tNatural, 0.01)));
         lines.push({
           first,
@@ -3172,8 +3187,11 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
         const words = track === 0 ? wordParts[0] : track === 1
           ? transliterationWords.map(text => [{ text, tags: [] }]).filter(parts => sourceWordValue(parts).trim())
           : wordParts[2];
-        const minimumScale = track === 1 ? transliterationMinimum : track === 2 ? englishMinimum : null;
-        return wrapIndependentWords(words, widths[track], families[column.className], trackPixels[track], minimumScale);
+        const minimumScale = track === 0
+          ? (state.settings.hebrewCompressionEnabled ? hebrewMinimum : null)
+          : track === 1 ? transliterationMinimum : track === 2 ? englishMinimum : null;
+        const baseScale = track === 0 ? hebrewUserScale : 1;
+        return wrapIndependentWords(words, widths[track], families[column.className], trackPixels[track], minimumScale, baseScale);
       });
       const count = Math.max(1, ...independent.map(lines => lines.length));
       linePlans = Array.from({ length: count }, (_, line) => ({
@@ -3730,7 +3748,7 @@ function makePrintHeading(referenceText = "") {
   return heading;
 }
 
-function renderPrintCommentaryFooter(footer, references, notes = state.commentary.notes) {
+function renderPrintCommentaryFooter(footer, references, notes = state.commentary.notes, continued = false) {
   footer.replaceChildren();
   const pageReferences = new Set(references);
   const relevant = notes.filter(note => pageReferences.has(note.anchorRef));
@@ -3738,7 +3756,7 @@ function renderPrintCommentaryFooter(footer, references, notes = state.commentar
   if (!relevant.length) return;
   const heading = document.createElement("h2");
   heading.className = "print-commentary-footer-heading";
-  heading.textContent = "Commentary";
+  heading.textContent = continued ? "Commentary (continued)" : "Commentary";
   footer.append(heading);
   for (const note of relevant) {
     const article = document.createElement("section");
@@ -3795,6 +3813,126 @@ function printPageFits(page) {
   return !bodyOverflow && !footerOverflow && page.page.scrollHeight <= page.page.clientHeight + 2;
 }
 
+function splitPrintCommentaryText(value, maximum = 160) {
+  const source = String(value || "");
+  if (!source) return [];
+  const segmenter = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  const units = segmenter
+    ? Array.from(segmenter.segment(source), part => part.segment)
+    : Array.from(source);
+  const chunks = [];
+  let cursor = 0;
+  while (cursor < units.length) {
+    let end = Math.min(units.length, cursor + maximum);
+    if (end < units.length) {
+      let boundary = end - 1;
+      while (boundary > cursor + Math.floor(maximum / 2) && !/^\s$/u.test(units[boundary])) boundary -= 1;
+      if (boundary > cursor + Math.floor(maximum / 2)) end = boundary + 1;
+    }
+    chunks.push(units.slice(cursor, end).join(""));
+    cursor = end;
+  }
+  return chunks;
+}
+
+function printCommentaryUnits(notes) {
+  const units = [];
+  for (const note of notes) {
+    for (const row of note.rows || []) {
+      for (const track of ["hebrew", "english"]) {
+        for (const text of splitPrintCommentaryText(row?.[track])) {
+          if (!text) continue;
+          units.push({
+            anchorRef: note.anchorRef,
+            sourceTitle: note.sourceTitle,
+            sourceRef: note.sourceRef,
+            row: track === "hebrew" ? { hebrew: text } : { english: text }
+          });
+        }
+      }
+    }
+  }
+  return units;
+}
+
+function groupPrintCommentaryUnits(units) {
+  const grouped = [];
+  const bySource = new Map();
+  for (const unit of units) {
+    const key = JSON.stringify([unit.anchorRef, unit.sourceTitle, unit.sourceRef]);
+    let note = bySource.get(key);
+    if (!note) {
+      note = {
+        anchorRef: unit.anchorRef,
+        sourceTitle: unit.sourceTitle,
+        sourceRef: unit.sourceRef,
+        rows: []
+      };
+      bySource.set(key, note);
+      grouped.push(note);
+    }
+    note.rows.push(unit.row);
+  }
+  return grouped;
+}
+
+function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber) {
+  let page = firstPage;
+  let isVersePage = true;
+  let additionalPages = 0;
+  let cursor = 0;
+  let hasPrintedCommentary = false;
+  const verseReferences = firstPage.references.slice();
+  while (cursor < units.length) {
+    let bestEnd = cursor;
+    let bestReferences = isVersePage
+      ? verseReferences
+      : [];
+    for (let end = cursor + 1; end <= units.length; end += 1) {
+      const candidates = units.slice(cursor, end);
+      const references = isVersePage
+        ? verseReferences
+        : [...new Set(candidates.map(unit => unit.anchorRef))];
+      renderPrintCommentaryFooter(
+        page.footer,
+        references,
+        groupPrintCommentaryUnits(candidates),
+        hasPrintedCommentary
+      );
+      if (!printPageFits(page)) break;
+      bestEnd = end;
+      bestReferences = references;
+    }
+    if (bestEnd === cursor) {
+      renderPrintCommentaryFooter(page.footer, isVersePage ? verseReferences : [], [], hasPrintedCommentary);
+      if (!isVersePage || !printPageFits(page) || pageNumber + additionalPages >= 200) return null;
+      page = makePrintCommentaryPage(false, pageReference);
+      isVersePage = false;
+      additionalPages += 1;
+      continue;
+    }
+    const selected = units.slice(cursor, bestEnd);
+    page.references = bestReferences;
+    renderPrintCommentaryFooter(
+      page.footer,
+      bestReferences,
+      groupPrintCommentaryUnits(selected),
+      hasPrintedCommentary
+    );
+    hasPrintedCommentary = true;
+    cursor = bestEnd;
+    if (cursor < units.length) {
+      if (pageNumber + additionalPages >= 200) return null;
+      page = makePrintCommentaryPage(false, pageReference);
+      isVersePage = false;
+      additionalPages += 1;
+    }
+  }
+  return additionalPages;
+}
+
 function buildPrintPages(entries, geometry, overrides, notes = state.commentary.notes) {
   const documentRoot = el("printDocument");
   if (!documentRoot || !entries.length) return false;
@@ -3835,6 +3973,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
     const renderedRows = [...el("passageContent").querySelectorAll(".verse-row")];
     let page = makePrintCommentaryPage(pageNumber === 1, pageReference);
     let next = cursor;
+    let continuationPages = 0;
     while (next < entries.length) {
       const entry = entries[next];
       const sourceRow = renderedRows[next];
@@ -3852,15 +3991,37 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
         next += 1;
         continue;
       }
-      cloned.remove();
-      page.references.pop();
-      renderPrintCommentaryFooter(page.footer, page.references, notes);
-      if (next === cursor) {
+      const firstRowOnPage = next === cursor;
+      if (!firstRowOnPage) {
+        cloned.remove();
+        page.references.pop();
+        renderPrintCommentaryFooter(page.footer, page.references, notes);
+        if (printPageFits(page)) break;
+      }
+      const relevantNotes = notes.filter(note => page.references.includes(note.anchorRef));
+      const units = printCommentaryUnits(relevantNotes);
+      if (!units.length) {
         documentRoot.replaceChildren();
         documentRoot.hidden = true;
         delete documentRoot.dataset.printMeasuring;
         return false;
       }
+      renderPrintCommentaryFooter(page.footer, page.references, []);
+      if (!printPageFits(page)) {
+        documentRoot.replaceChildren();
+        documentRoot.hidden = true;
+        delete documentRoot.dataset.printMeasuring;
+        return false;
+      }
+      const addedPages = appendPrintCommentaryUnits(page, units, pageReference, pageNumber);
+      if (addedPages === null) {
+        documentRoot.replaceChildren();
+        documentRoot.hidden = true;
+        delete documentRoot.dataset.printMeasuring;
+        return false;
+      }
+      continuationPages += addedPages;
+      if (firstRowOnPage) next += 1;
       break;
     }
     if (next <= cursor) {
@@ -3870,7 +4031,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       return false;
     }
     cursor = next;
-    pageNumber += 1;
+    pageNumber += 1 + continuationPages;
   }
   if ([...overrides.keys()].some(page => page >= pageNumber)) {
     documentRoot.replaceChildren();
@@ -4142,7 +4303,7 @@ function bindEvents() {
       persistReaderSettings();
     });
   }
-  for (const name of ["english", "transliteration"]) {
+  for (const name of ["hebrew", "english", "transliteration"]) {
     el(`${name}CompressionEnabled`).addEventListener("change", () => {
       state.settings[`${name}CompressionEnabled`] = el(`${name}CompressionEnabled`).checked;
       persistReaderSettings();
