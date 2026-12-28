@@ -1,9 +1,10 @@
 # Hermit Reader systemd pilot candidate
 
-These source templates run the separate tailnet pilot. The active v14 pilot
+These source templates run the separate tailnet pilot. The active v20 pilot
 uses a read-only PWA snapshot and root-owned state on the encrypted Netac
-volume. The v9 guest and its route remain separate and unchanged. The pilot
-does not configure a public Funnel.
+volume. A tailnet-only HTTPS 443 `/reader/` path forwards to this pilot; the
+default root and `:28443` route remain on v9. The pilot does not configure a
+public Funnel.
 
 ## Files and settings
 
@@ -125,7 +126,7 @@ guest restart, but it has no structured receipt and is not accepted as a
 release gate. Host-specific names, addresses, ports, and credentials are not
 included in this public guide.
 
-### v14 tailnet PWA refresh and mount-bound pilot (2026-12-29)
+### Historical v14 tailnet PWA refresh and mount-bound pilot (2026-12-29)
 
 The current PWA source is published at `bayfitt/private-reader` commit
 `4a0aa9ac148a3b0fdff44f2212b8ff885781e080`. A new read-only shell snapshot was
