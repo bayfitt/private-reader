@@ -173,30 +173,54 @@ HTTPS/API session-restart check is recorded in private working notes but has no
 structured receipt and is not accepted as a release gate. Private host names
 and addresses are intentionally omitted.
 
-On 2026-12-29, a shell-only refresh of the isolated v12 pilot snapshot replaced
-the PWA shell while preserving every other snapshot object and map. The guest
-loaded the new manifest pin. After restarting the proxy to recreate its Unix
-socket, `:29443/reader/` returned 200 and the served `app.js` and `sw.js` hashes
-matched this checkout. Anonymous session and PDF requests returned 401. The
-v9 root and `:28443` routes remained available and returned 200. This canary
-still does not verify an authenticated reader session, real print preview or
-PDF output, phone installation, host reboot, or production state migration.
+On 2026-12-28, the v13 pilot snapshot was refreshed to v14 with the exact 15
+allowlisted PWA shell objects. Export verification preserved every backend map
+and row count across 3,782 shards. The v14 manifest SHA-256 is
+`bd63f98c0dc1ceda38c9ddd279eb3551a463816fd0e414e074f44a8d48f01259`; the v13
+snapshot remains available for rollback. The guest restarted with v14 and
+`/reader/` returned 200 over certificate-verified HTTPS. The served HTML and
+JavaScript hashes matched the published PWA source, and the service worker
+reported `private-reader-shell-v14-hebrew-print-parity`. Anonymous session and
+PDF requests returned 401. The existing v9 root and `:28443` route remained
+available; `:28443` returned its existing redirect. This still does not verify
+an authenticated reader session, real print preview or PDF output, phone
+installation, host reboot, or production state migration.
+
+Also on 2026-12-28, the isolated HTTP smoke ran against the v14 snapshot with
+synthetic state in a private network namespace with no default route. Three of
+the harness's 20 acceptance gates passed: the browser session HTTP contract,
+invite replay rejection, and authenticated pinned-library reads. The harness
+reported 17 gates still unrun. The guest and Uhyve SHA-256 values were
+`e267d269270daf2864e0ff599f21b5485c0cf50f19f174c6735fae44b011e8f5` and
+`799b322e456d9eb929e34eabe392b228db0a4f51b4afce0f4713fa9c95e700ec`,
+respectively. This evidence does not establish real-browser cookie behavior,
+server-side PDF output, phone installation, or production acceptance.
+
+The pilot's root-owned mode-0700 state is on the encrypted Netac volume. The
+`reader-hermit-pilot.target` is enabled under `srv-netac.mount`; starting it
+with the mount active left the target and all three pilot units active and the
+tailnet route healthy. Static unit verification included the generated mount
+unit. No host reboot or durable-volume restore was performed. Netac has no
+configured key file, so an operator must unlock it before the mount and pilot
+can start after reboot.
 
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
 guest certificate/key lifecycle; that behavior is not supplied by this image.
 
 No production cutover procedure is currently provided. Keep Asterinas serving
-production and do not change the tailnet route until the following artifacts
-exist, are reviewed, and have been exercised in a disposable rehearsal:
+its existing production traffic. The v14 `:29443` HTTPS route is a separate
+tailnet pilot, not a production cutover. Do not expose a public route until the
+following artifacts exist, are reviewed, and have been exercised in a
+disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The v12 systemd pilot returned `/reader/` 200 before and after a guest restart and rejected anonymous PDF requests with 401. Authenticated server-side PDF output, real browser print output, phone installation, host reboot, production state transfer, transport failover, fault recovery, and performance remain unverified. |
-| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The systemd pilot units ran v12 behind a Unix-socket proxy on a tailnet-only test route. The source repository has no host environment file or production route mapping; a reviewed production route switch and rollback are still missing. |
-| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | No Hermit production state-transfer procedure or verified restore evidence is supplied. Do not share live state or service identities between guests. |
-| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | The current systemd units ran the v12 guest and proxy and served `/reader/` after a guest restart using disposable `/tmp` state. They are not enabled at boot. No host-reboot, durable-volume restore, or production supervisor recovery has been completed. |
-| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | No rollback sequence is documented. Restoring stale registry state can revive spent credentials; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Three of 20 isolated HTTP smoke gates passed against v14: session contract, invite replay rejection, and authenticated pinned-library reads. Seventeen gates remain unrun. Real-browser cookie behavior, server-rendered PDF output, real browser print preview, phone installation, host reboot, transport failover, fault recovery, and performance remain unverified. |
+| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | Tailnet HTTPS on the separate `:29443` pilot route returned 200 through the Unix-socket proxy with certificate verification. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
+| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v14 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
+| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | A mount-bound target is enabled under `srv-netac.mount`; target activation and the guest/proxy route are verified while the encrypted mount is active. Host reboot and volume restore remain untested, and Netac needs an operator unlock before the pilot can start. |
+| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | The previous v13 shell snapshot and manifest remain available, and the PWA-only rollback pair is recorded above. A full route rollback after credential changes and reconciliation of spent/revoked credentials are not rehearsed; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
 
 This table is a list of blockers, not an executable migration procedure. Do not
 infer missing host addresses, keys, state paths, ports, commands, or firewall
