@@ -18,23 +18,24 @@ Use the public download above only for its matching site. A different operator m
 
 ## Operations and recovery
 
-### Current Asterinas deployment
+### Previously documented Asterinas deployment
 
-The current deployed path supervises an Asterinas VM running the Tor broker.
+The older deployment path described here supervises an Asterinas VM running the Tor broker.
 The VM reads a pinned PuzzleFS image. A small host bridge hands it UDP
 traffic, and a host-side PDF worker renders requests. Direct UDP is the
 preferred route; Tor can relay WireGuard traffic under the same enrollment
-when UDP is unavailable. These details describe the existing Asterinas
-deployment and its operator runtime, not the one-image Hermit guest. See the
+when UDP is unavailable. These details describe that Asterinas architecture
+and its operator runtime, not the one-image Hermit guest. See the
 [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
-for the candidate architecture, isolated rehearsal instructions, and the
-remaining production prerequisites. The guide is not a production migration
-procedure: a freeze, state-transfer, route-switch, and rollback sequence has
-not been documented or verified. Keep Asterinas serving production until the
-acceptance gates pass and an operator runbook is reviewed and rehearsed; the
-existence of a Hermit build target does not mean the deployed service has been
-switched. The gated Tailscale-only sequence and its stop conditions are in the
-[Hermit cutover runbook](hermit-cutover-runbook.md).
+for the Hermit architecture, isolated rehearsal instructions, and the
+remaining production prerequisites. A read-only Debian runtime inventory on
+2026-12-28 found an active released Hermit bridge and Iroh relay, plus separate
+v9 and v19 PWA routes. That does not establish whether an Asterinas endpoint
+still serves production elsewhere or which service owns production state.
+Confirm the authoritative endpoint, writer, and state owner before any route
+change. The gated Tailscale-only sequence and its stop conditions are in the
+[Hermit cutover runbook](hermit-cutover-runbook.md); its source-service
+assumptions still need operator confirmation.
 
 Local management is authenticated with the installed operator key. Keep the dashboard socket private. Only the trusted proxy may supply identity headers. Keep backups, site configuration, the signing root, management seed, encrypted pending codes, invite vault key, service identity and state disk outside the repository and Nix store. Protect the Android signing key separately.
 
@@ -71,6 +72,6 @@ do not start a guest from the stale registry.
 | Access remains pending | Refresh the console and retry the pending action using the same serial. Check signed confirmation and the generation applied by the hub. |
 | User lost app data | Revoke the old serial and issue a new invitation. An APK download cannot restore device keys. |
 
-For deployment rehearsals use isolated service identities and a disposable private test namespace. The repository includes systemd candidate templates for an isolated namespace, guest, and Unix-socket proxy in the [Hermit systemd pilot guide](../reader-hermit-pilot/deploy/systemd/README.md). The v12 rehearsal tested a guest restart with disposable state; at that time its units were not enabled at boot. The current v19 PWA shell runs under a mount-bound enabled target and is served on the separate, certificate-verified, tailnet-only HTTPS route. The v19 shell refresh preserved backend maps and replaced only the 16 allowlisted PWA objects. The isolated E2E now exercises the v19 shell assets with the v18 Hermit guest and the pinned v19 snapshot, using fresh disposable state in a private network namespace. It verified the browser session contract, invitation replay rejection, authenticated pinned catalog/library/passage access, and same-session recovery after restarting the guest. A separate Chrome HTTPS probe verified Secure-cookie delivery and that JavaScript cannot read the HttpOnly cookie. Five of the 20 acceptance gates passed; the other 15 were not run. The HTTPS probe used a synthetic certificate trusted only by its test profile and did not verify the live Tailscale certificate or phone flow. It also did not render a PWA page or invoke browser printing. An authenticated phone read, real print preview/PDF output, guest seccomp acceptance, host reboot, volume restore, production-state recovery, and route rollback rehearsal remain open. Asterinas remains the production service. Keep host-specific environment files, private routes, credentials, and production state outside the repository. Review the exact mount requirements, backup/restore, Tailscale Serve mapping, and rollback before any production route change.
+For deployment rehearsals use isolated service identities and a disposable private test namespace. The repository includes systemd candidate templates for an isolated namespace, guest, and Unix-socket proxy in the [Hermit systemd pilot guide](../reader-hermit-pilot/deploy/systemd/README.md). The v12 rehearsal tested a guest restart with disposable state; at that time its units were not enabled at boot. The current v19 PWA shell runs under a mount-bound enabled target and is served on the separate, certificate-verified, tailnet-only HTTPS route. The v19 shell refresh preserved backend maps and replaced only the 16 allowlisted PWA objects. The isolated E2E now exercises the v19 shell assets with the v18 Hermit guest and the pinned v19 snapshot, using fresh disposable state in a private network namespace. It verified the browser session contract, invitation replay rejection, authenticated pinned catalog/library/passage access, and same-session recovery after restarting the guest. A separate Chrome HTTPS probe verified Secure-cookie delivery and that JavaScript cannot read the HttpOnly cookie. Five of the 20 acceptance gates passed; the other 15 were not run. The HTTPS probe used a synthetic certificate trusted only by its test profile and did not verify the live Tailscale certificate or phone flow. It also did not render a PWA page or invoke browser printing. An authenticated phone read, real print preview/PDF output, guest seccomp acceptance, host reboot, volume restore, production-state recovery, and route rollback rehearsal remain open. The authoritative production endpoint and state owner are still unverified. Keep host-specific environment files, private routes, credentials, and production state outside the repository. Review the exact mount requirements, backup/restore, Tailscale Serve mapping, and rollback before any production route change.
 
 The committed `tests/pwa_reader_print_reflow.py` separately passed in headless Chrome with deterministic synthetic reader rows. It exercises responsive reflow, line-level track pairing and English fit, print pagination, commentary footers at page bottoms (including oversized continuation), hidden print controls, and fail-closed behavior for incomplete alignment. Its print hook is stubbed and it reports `pdfCreated: false`, so this verifies PWA pagination/layout logic rather than an actual browser print sheet or saved PDF.

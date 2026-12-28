@@ -7,8 +7,8 @@ the HTTP-only compatibility binary. Both are built on Debian with the
 repository's locked Nix inputs, pinned Rust nightly, and pinned Hermit kernel.
 Browser HTTPS currently comes
 from Tailscale Serve on Debian; the guest's browser listener is HTTP. This
-guide builds an artifact; it does not deploy it or cut traffic over from
-Asterinas.
+guide builds an artifact; it does not deploy it or change the current
+production route.
 
 ## Build on Debian
 
@@ -176,8 +176,8 @@ bottom and hides controls through print styles.
 ## Rehearsal and production cutover status
 
 The `asterinas` Cargo feature remains an alias for `full-network` for existing
-hosted launch workflows. This package does not change the running Asterinas
-service, its database, its relay routes, or its traffic. Keep the existing
+hosted launch workflows. This package does not change any running Asterinas
+service, database, relay route, or traffic. Keep the established production
 endpoint live while the Hermit image is tested in a separate disposable lab.
 The isolated smoke above is a lab rehearsal. It does not switch the deployed
 service or establish production readiness. The image build by itself is not a
@@ -302,13 +302,18 @@ unverified on a handset.
   production route rollback.
 - Close the remaining backend E2E gates that apply to the selected rollout.
   For the Tailscale-only PWA rollout, keep WireGuard, Nostr, DERP, and Tor on
-  Asterinas; run their full transport matrix before moving those services.
+  the verified current production service; run their full transport matrix
+  before moving those services.
 - The server `/api/print/v1/render` request does not carry the PWA-selected
   commentary, so the server PDF endpoint does not yet prove the requested
   page-bottom commentary contract.
 
-Asterinas remains the production service. The v19 `:29443` route is a
-separate Tailscale-only canary, not a production cutover or public endpoint.
-The cutover runbook remains a review draft until its operator-supplied change
-record, state migration, recovery, rollback, and remaining acceptance gates
-are complete.
+The current production endpoint and state owner are unverified. A read-only
+runtime inventory on 2026-12-28 found active released Hermit bridge and Iroh
+relay workloads alongside separate v9 and v19 PWA routes; this does not
+establish whether an Asterinas deployment elsewhere still serves production.
+Reconcile the authoritative route and writer before any cutover. The v19
+Tailscale-only route is a separate canary, not a production cutover or public
+endpoint. The cutover runbook remains a review draft until its operator-
+supplied change record, state migration, recovery, rollback, and remaining
+acceptance gates are complete.
