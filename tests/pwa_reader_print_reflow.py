@@ -121,7 +121,7 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v12-print-font-readiness";/u.test(serviceWorkerSource);
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v13-print-controls";/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
