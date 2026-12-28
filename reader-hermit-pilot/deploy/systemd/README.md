@@ -1,9 +1,10 @@
 # Hermit Reader systemd pilot candidate
 
-These files are an **uninstalled candidate** for reboot-persistent lab operation.
-They do not change the running `reader-hermit-v9-*` units, add a Tailscale
-route, or select production state. The namespace and socket names are distinct
-from the live v9 experiment.
+These are source templates for reboot-persistent lab operation. A copy is
+installed and running on the Debian lab host with the pinned v12 guest and
+disposable state. It is not enabled at boot or configured for production. The
+v9 units remain unchanged; the separate v12 tailnet test route now uses this
+candidate's Unix-socket proxy.
 
 ## Files and settings
 
@@ -31,9 +32,10 @@ from the live v9 experiment.
 
 The netns unit's `ExecStart` refers to the setup helper at
 `/usr/local/libexec/reader-hermit-pilot/setup-reader-hermit-pilot-netns.sh`.
-The source tree does not contain that installed path. The optional environment
-file is also not created here; with no completed environment file the guest
-unit's `ExecStartPre` checks fail closed.
+The source tree does not contain that installed path or the private
+environment file. The Debian lab copy uses a root-owned, mode-0600 environment
+file; with no completed environment file the guest unit's `ExecStartPre`
+checks fail closed.
 
 ## Evidence and limits
 
@@ -66,20 +68,13 @@ no session returned 401. `headscale_mini check` and `check-pair` passed before
 and after `systemctl restart reader-hermit-pilot-guest.service`; the same HTTP
 checks passed after the restart.
 
-The temporary installation, helper copy, environment file, namespace, and
-synthetic state were then removed. These candidate units remain uninstalled
-and disabled, and Tailscale Serve was not changed. The existing v11 HTTPS lab
-route still returned 200 after cleanup. This rehearsal did not test a host
+That temporary installation, helper copy, environment file, namespace, and
+synthetic state were removed. The existing v11 HTTPS lab route still returned
+200 after cleanup. This rehearsal did not test a host
 reboot, browser-session persistence, a production-state transfer, Tor
 reachability, an authenticated Reader, or PDF rendering. The isolated
 namespace intentionally has no uplink, NAT, or default route, and the
-candidate does not configure Tailscale or expose HTTPS.
-
-The current files pass `systemd-analyze verify`, and the parameterized setup
-helper was run in a disposable namespace with a documentation-only address; it
-created the TAP and left the namespace without a default route before cleanup.
-The current network-address parameterization and proxy environment expansion
-have not had a full unit-level runtime rehearsal.
+candidate does not provide outbound network access for Tor bootstrap.
 
 The environment file must point to a pinned executable runner, the matching
 Hermit ELF, a read-only snapshot with its `manifest.bin`, independently
@@ -88,21 +83,28 @@ addresses. Keep that file root-owned and mode 0600. The runner enforces state
 mode 0700, required state files, manifest digest, file-map restrictions, and a
 single-writer lock.
 
-The namespace has no uplink, NAT, or default route. This candidate intentionally
-does not expose HTTPS or configure Tailscale; a separate review and rehearsal
-must cover the UDS handoff before any tailnet route is added.
+The namespace has no uplink, NAT, or default route. Tailnet HTTPS terminates on
+Debian and reaches the guest through the host's private Unix-socket proxy. This
+lab network does not provide outbound connectivity for Tor bootstrap.
 
 
-### v12 tailnet HTTPS and guest-restart check (2026-12-28)
+### v12 systemd and tailnet HTTPS rehearsal (2026-12-28)
 
-A separate candidate guest using the pinned v12 snapshot served the PWA over a
-new tailnet-only HTTPS route while the existing root and `:28443` routes stayed
-on v9. The route returned the PWA shell and assets, rejected anonymous print
-requests with 401, and served authenticated catalog and Genesis 1:1 requests.
-A secure session cookie remained valid after an explicit guest process restart
-using the same root-owned disposable `/tmp` state; the one-use invite replay
-returned 401 after restart. That rehearsal used a transient `systemd-run` unit,
-not the three candidate units in this directory. It did not verify host reboot,
-production disk durability, state migration, real-browser PDF output, or phone
-installation. Host-specific names, addresses, ports and credentials are not
+The current unit templates were installed with a root-owned private environment
+file and started with the pinned v12 guest, snapshot, and root-owned disposable
+`/tmp` state. The isolated namespace had the configured TAP and no default
+route. The guest and Unix-socket proxy started under systemd; `/reader/` returned
+200 and an anonymous request to `/api/print/v1/render` returned 401. After
+`systemctl restart reader-hermit-pilot-guest.service`, the systemd units stayed
+active and the tailnet HTTPS route returned 200 again. The existing v9 root and
+`:28443` routes also returned 200 after the rehearsal. The unit files are not
+enabled at boot.
+
+This verifies the v12 systemd unit path and guest-process restart with
+disposable state only. It does not verify host reboot, durable-volume restore,
+authenticated session recovery in this unit run, authenticated server-side PDF
+output, real browser print output, or phone installation. A separate earlier
+manual HTTPS/API check was recorded as retaining a session across a transient
+guest restart, but it has no structured receipt and is not accepted as a
+release gate. Host-specific names, addresses, ports, and credentials are not
 included in this public guide.

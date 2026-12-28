@@ -126,16 +126,19 @@ The isolated smoke above is a lab rehearsal. It does not switch the deployed
 service or establish production readiness. The image build by itself is not a
 production deployment.
 
-On 2026-12-28, a separate v12 candidate route was exercised over tailnet-only
-HTTPS with the exact candidate guest and pinned snapshot. PWA assets returned
-200; anonymous print rendering returned 401; an authenticated session read the
-pinned catalog and Genesis 1:1. A secure session cookie remained valid
-across an explicit Uhyve guest process restart using root-owned disposable
-`/tmp` state, and replaying the one-use invite after restart returned 401. This
-proves process-restart behavior for that disposable state only. It does not
-prove host-reboot durability, restore from backup, production state transfer,
-real browser print output, or Android phone behavior. Private host names and
-addresses are intentionally omitted.
+On 2026-12-28, the pinned v12 guest and snapshot were exercised under the
+published systemd pilot units with root-owned disposable `/tmp` state. The
+guest ran in an isolated namespace with no default route; the systemd proxy
+served the PWA through tailnet-only HTTPS. `/reader/` returned 200, anonymous
+print rendering returned 401, and after a systemd guest restart the HTTPS route
+returned 200 again. The existing v9 root and `:28443` routes remained on v9 and
+returned 200. This verifies the unit and route behavior for a guest-process
+restart with disposable state only. It does not prove host-reboot durability,
+restore from backup, production state transfer, an authenticated PDF response,
+real browser print output, or Android phone behavior. A separate earlier manual
+HTTPS/API session-restart check is recorded in private working notes but has no
+structured receipt and is not accepted as a release gate. Private host names
+and addresses are intentionally omitted.
 
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
@@ -147,10 +150,10 @@ exist, are reviewed, and have been exercised in a disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The v12 HTTPS lab checked authenticated session recovery across a guest process restart. Real-browser PDF output, phone installation, host reboot, production state transfer, transport failover, fault recovery, and performance remain unverified. |
-| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The repository contains uninstalled isolated systemd unit candidates, and a separate v12 tailnet-only HTTPS lab route has been exercised. No target-host environment, production route mapping, or reviewed route-switch/rollback command is included. |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including real-browser secure-cookie behavior, Android enrollment and revocation, restart durability, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | The v12 systemd pilot returned `/reader/` 200 before and after a guest restart and rejected anonymous PDF requests with 401. Authenticated server-side PDF output, real browser print output, phone installation, host reboot, production state transfer, transport failover, fault recovery, and performance remain unverified. |
+| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The systemd pilot units ran v12 behind a Unix-socket proxy on a tailnet-only test route. The source repository has no host environment file or production route mapping; a reviewed production route switch and rollback are still missing. |
 | State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | No Hermit production state-transfer procedure or verified restore evidence is supplied. Do not share live state or service identities between guests. |
-| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | `deploy/uhyve/run.sh` is a foreground launcher that requires an existing TAP and KVM. An earlier systemd candidate was rehearsed with v11; the current units pass static verification and the setup helper passes an isolated no-default-route check. The v12 session restart check used a transient unit and disposable state, not these current units. No v12 host-reboot, durable-volume restore, or production supervisor rehearsal has been completed. |
+| Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | The current systemd units ran the v12 guest and proxy and served `/reader/` after a guest restart using disposable `/tmp` state. They are not enabled at boot. No host-reboot, durable-volume restore, or production supervisor recovery has been completed. |
 | Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | No rollback sequence is documented. Restoring stale registry state can revive spent credentials; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
 
 This table is a list of blockers, not an executable migration procedure. Do not
