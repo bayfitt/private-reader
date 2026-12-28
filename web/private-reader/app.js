@@ -3059,7 +3059,10 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
   const weights = chapterCounts.map(count => Math.sqrt(count + 1));
   const available = columns.map(column => rows.some(verse => plainText(String(verse[column.key] || "")).trim()));
   let enabled = columns.map((column, track) => Boolean(layoutSettings.columnMask & column.bit) && available[track]);
-  if (!enabled.some(Boolean)) enabled = available;
+  if (!enabled.some(Boolean)) {
+    if (printLayout) return false;
+    enabled = available;
+  }
   const activeTracks = columns.map((_, track) => track).filter(track => enabled[track]);
   const computed = getComputedStyle(content);
   const sidePadding = (Number.parseFloat(computed.paddingLeft) || 0) + (Number.parseFloat(computed.paddingRight) || 0);
@@ -3536,8 +3539,10 @@ async function printPassage() {
   }
   readerPrintLayoutActive = true;
   if (!preparePrintDocument(entries, printCheck.geometry, printCheck.overrides, notes)) {
+    const emptySelection = el("readerView")?.hasAttribute("data-print-columns-empty");
     readerPrintLayoutActive = false;
     el("readerView")?.removeAttribute("data-print-commentary-error");
+    el("readerView")?.removeAttribute("data-print-columns-empty");
     el("readerView")?.removeAttribute("data-print-pages");
     preparedPrintSnapshot = null;
     clearPrintPageRule();
@@ -3548,7 +3553,9 @@ async function printPassage() {
       delete printDocument.dataset.printMeasuring;
     }
     renderPassage();
-    showToast("Printing stopped: a verse row or commentary footer cannot fit safely on the selected paper size.");
+    showToast(emptySelection
+      ? "Printing stopped: the selected print columns contain no text in this selection."
+      : "Printing stopped: a verse row or commentary footer cannot fit safely on the selected paper size.");
     return;
   }
   preparedPrintSnapshot = { entries, notes, workTitle: state.activeWork?.pin?.title || "" };
@@ -3936,6 +3943,19 @@ function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber)
 function buildPrintPages(entries, geometry, overrides, notes = state.commentary.notes) {
   const documentRoot = el("printDocument");
   if (!documentRoot || !entries.length) return false;
+  const readerView = el("readerView");
+  readerView?.removeAttribute("data-print-columns-empty");
+  const selectedColumns = [
+    { bit: 1, key: "hebrew" },
+    { bit: 2, key: "transliteration" },
+    { bit: 4, key: "english" }
+  ].filter(column => state.printSettings.columnMask & column.bit);
+  const hasSelectedText = entries.some(entry => selectedColumns.some(column =>
+    plainText(String(entry.row[column.key] || "")).trim()));
+  if (!hasSelectedText) {
+    readerView?.setAttribute("data-print-columns-empty", "true");
+    return false;
+  }
   documentRoot.replaceChildren();
   documentRoot.hidden = false;
   documentRoot.dataset.printMeasuring = "true";

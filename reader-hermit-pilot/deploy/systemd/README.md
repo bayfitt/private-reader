@@ -109,8 +109,9 @@ route. The guest and Unix-socket proxy started under systemd; `/reader/` returne
 200 and an anonymous request to `/api/print/v1/render` returned 401. After
 `systemctl restart reader-hermit-pilot-guest.service`, the systemd units stayed
 active and the tailnet HTTPS route returned 200 again. The existing v9 root and
-`:28443` routes also returned 200 after the rehearsal. The unit files are not
-enabled at boot.
+`:28443` routes also returned 200 after the rehearsal. At the time of this
+v12 rehearsal, the unit files were not enabled at boot; see the v14 status
+below for the current mount-bound target state.
 
 This verifies the v12 systemd unit path and guest-process restart with
 disposable state only. It does not verify host reboot, durable-volume restore,
@@ -140,12 +141,20 @@ print-layout fixture passed exact synthetic Hebrew/transliteration row pairing
 and commentary footer continuation checks; `window.print()` was stubbed, so no
 PDF or real browser print preview was produced.
 
+The opt-in isolated Chrome E2E probe also passed the browser Secure/HttpOnly
+cookie gate with synthetic state: Chrome sent the session cookie on a follow-up
+authenticated request and page JavaScript could not read it. This probe used
+loopback TLS and a disposable test certificate; it does not verify the live
+Tailscale certificate chain or the PWA's authenticated screens. The Reader PWA
+was installed and launched from its home-screen icon in an Android 16 emulator
+through the anonymous route; authenticated reading and printing remain
+unverified there.
+
 The mount-bound target is enabled under `srv-netac.mount` and active. It was
 started while the volume was mounted; the target and all three pilot units
 reported active afterward, and the tailnet route remained healthy. Static unit
 validation and target activation are not a host-reboot test. Since LUKS has no
 key file configured, a reboot still needs an operator to unlock Netac before
-the pilot can start. Real
-private-edition transliteration accuracy, phone/emulator UI, authenticated
-print, restart-session recovery, and the remaining transport/security gates
-are still unverified.
+the pilot can start. Real private-edition transliteration accuracy,
+authenticated phone/emulator reading and print, restart-session recovery, and
+the remaining transport/security gates are still unverified.

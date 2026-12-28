@@ -225,6 +225,148 @@ class HarnessSafetyTests(unittest.TestCase):
             len(run.GATE_REASONS) - len(run.VERIFIED_HTTP_GATES),
         )
 
+    def test_secure_cookie_probe_is_opt_in(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        self.assertFalse(run.parser().parse_args(argv).browser_secure_cookie)
+        self.assertTrue(
+            run.parser().parse_args(argv + ["--browser-secure-cookie"]).browser_secure_cookie
+        )
+
+    def test_chrome_probe_runs_sandboxed_as_an_unprivileged_user(self) -> None:
+        with self.assertRaises(run.HarnessError):
+            run.browser_process_options(0, 0)
+        self.assertEqual(
+            run.browser_process_options(65534, 65534),
+            {"user": 65534, "group": 65534, "extra_groups": ()},
+        )
+        command = run.chrome_probe_command(
+            Path("/usr/bin/google-chrome"),
+            Path("/tmp/reader-probe-profile"),
+            "https://reader.test:43210/__reader_e2e__/secure-cookie.html",
+        )
+        self.assertNotIn("--no-sandbox", command)
+        self.assertIn("--user-data-dir=/tmp/reader-probe-profile", command)
+
+    def test_browser_session_cookie_requires_exact_security_attributes(self) -> None:
+        token = "browser-session-" + "a" * 64
+        good = f"private_reader_session={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
+        self.assertEqual(run.parse_browser_session_cookie(good), token)
+        self.assertEqual(
+            run.parse_browser_session_cookie(
+                f"private_reader_session={token}; path=/; secure; httponly; samesite=strict"
+            ),
+            token,
+        )
+        for malformed in (
+            f"private_reader_session={token}; Path=/; NotSecure; HttpOnly; SameSite=Strict",
+            f"private_reader_session={token}; Path=/; Secure=false; HttpOnly; SameSite=Strict",
+            f"private_reader_session={token}; Path=/; Secure; NotHttpOnly; SameSite=Strict",
+            f"private_reader_session={token}; Path=/; Secure; HttpOnly=false; SameSite=Strict",
+        ):
+            with self.subTest(cookie=malformed):
+                self.assertIsNone(run.parse_browser_session_cookie(malformed))
+
+    def test_openssl_requires_root_owned_nonwritable_binary_and_path(self) -> None:
+        def metadata(mode: int, uid: int = 0) -> os.stat_result:
+            return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+        binary = metadata(run.stat.S_IFREG | 0o755)
+        root_directory = metadata(run.stat.S_IFDIR | 0o755)
+        run.validate_trusted_openssl_metadata(binary, [root_directory])
+
+        with self.assertRaisesRegex(run.HarnessError, "owned by root"):
+            run.validate_trusted_openssl_metadata(
+                metadata(run.stat.S_IFREG | 0o755, uid=1000), [root_directory])
+        for writable_mode in (run.stat.S_IWGRP, run.stat.S_IWOTH):
+            with self.subTest(writable_mode=writable_mode), self.assertRaisesRegex(
+                run.HarnessError, "not be group- or world-writable"
+            ):
+                run.validate_trusted_openssl_metadata(
+                    metadata(run.stat.S_IFREG | 0o755 | writable_mode), [root_directory])
+
+        with self.assertRaisesRegex(run.HarnessError, "root-owned directories"):
+            run.validate_trusted_openssl_metadata(
+                binary, [metadata(run.stat.S_IFDIR | 0o755, uid=1000)])
+        with self.assertRaisesRegex(run.HarnessError, "untrusted writable directory"):
+            run.validate_trusted_openssl_metadata(
+                binary, [metadata(run.stat.S_IFDIR | 0o775)])
+        # A root-owned sticky directory such as /tmp protects a root-owned
+        # executable from replacement even though it is writable by others.
+        run.validate_trusted_openssl_metadata(
+            binary, [metadata(run.stat.S_IFDIR | 0o1777)])
+
+    def test_guest_proxy_normalizes_ephemeral_host_port_and_closes(self) -> None:
+        request = (
+            b"POST /api/private-reader/web/session HTTP/1.1\r\n"
+            b"Host: reader.test:43210\r\n"
+            b"Connection: keep-alive\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 2\r\n\r\n"
+        )
+        forwarded = run.normalize_guest_host_header(request)
+        self.assertIn(b"Host: reader.test\r\n", forwarded)
+        self.assertNotIn(b"reader.test:43210", forwarded)
+        self.assertIn(b"Connection: close\r\n", forwarded)
+        self.assertNotIn(b"Connection: keep-alive", forwarded)
+
+    def test_browser_gate_passes_only_when_explicitly_reported(self) -> None:
+        baseline = {item["id"]: item for item in run.result_gates(run.VERIFIED_HTTP_GATES)}
+        self.assertEqual(baseline["browser-secure-cookie"]["status"], "not_run")
+
+        secure = {item["id"]: item for item in run.result_gates(
+            run.VERIFIED_HTTP_GATES | run.VERIFIED_BROWSER_GATES)}
+        self.assertEqual(secure["browser-secure-cookie"]["status"], "passed")
+        self.assertEqual(
+            secure["browser-secure-cookie"]["reason"],
+            "verified by the isolated HTTPS Chrome probe",
+        )
+        self.assertEqual(
+            run.unrun_gate_count(run.VERIFIED_HTTP_GATES | run.VERIFIED_BROWSER_GATES),
+            len(run.GATE_REASONS) - len(run.VERIFIED_HTTP_GATES) - len(run.VERIFIED_BROWSER_GATES),
+        )
+
+    def test_probe_result_parser_reads_only_the_sanitized_result_element(self) -> None:
+        parser = run.ProbeResultParser()
+        parser.feed(
+            '<script>invite="not-receipted"</script>'
+            '<pre id="reader-e2e-result">'
+            '{"secure_context":true,"exchange_status":204,'
+            '"authenticated_status":204,"cookie_visible_to_document":false,"complete":true}'
+            '</pre>'
+        )
+        self.assertEqual(parser.result(), {
+            "secure_context": True,
+            "exchange_status": 204,
+            "authenticated_status": 204,
+            "cookie_visible_to_document": False,
+            "complete": True,
+        })
+
+    def test_serial_evidence_redacts_invite_and_session_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "raw-serial.log"
+            destination = root / "serial.log"
+            invite = "browser-invite-" + "a" * 64
+            session_secret = "b" * 64
+            source.write_text(f"invite={invite} session_secret={session_secret}\n", encoding="ascii")
+            run.persist_redacted_serial(source, destination, [invite, session_secret])
+            saved = destination.read_text(encoding="ascii")
+            self.assertNotIn(invite, saved)
+            self.assertNotIn(session_secret, saved)
+            self.assertIn("[REDACTED]", saved)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

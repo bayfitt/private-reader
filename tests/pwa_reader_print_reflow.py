@@ -330,6 +330,33 @@ async function run() {
       doc.getElementById("printDocument").children.length === 0 && !doc.getElementById("printPageRule") &&
       !doc.getElementById("readerView").hasAttribute("data-print-pages");
 
+    const printCallsBeforeSparse = printCalls;
+    const sparseRow = {
+      ...rows[0], reference: "Sparse Fixture 1:1", english: "",
+      hebrew: "Disabled Hebrew content", transliteration: "Disabled transliteration",
+      transliterationWords: ["Disabled", "transliteration"]
+    };
+    reader.state.activeRows = [sparseRow];
+    reader.state.commentary.selected = new Set();
+    reader.renderPassage();
+    const hebrewPrintColumn = doc.getElementById("printHebrewColumn");
+    const transliterationPrintColumn = doc.getElementById("printTransliterationColumn");
+    hebrewPrintColumn.checked = false;
+    hebrewPrintColumn.dispatchEvent(new Event("change", { bubbles: true }));
+    transliterationPrintColumn.checked = false;
+    transliterationPrintColumn.dispatchEvent(new Event("change", { bubbles: true }));
+    await reader.printPassage();
+    const sparseSelectionDoesNotPrintDisabledText = printCalls === printCallsBeforeSparse &&
+      doc.getElementById("printDocument").hidden && doc.getElementById("printDocument").textContent.trim() === "" &&
+      doc.getElementById("toast").textContent.includes("selected print columns contain no text");
+    hebrewPrintColumn.checked = true;
+    hebrewPrintColumn.dispatchEvent(new Event("change", { bubbles: true }));
+    transliterationPrintColumn.checked = true;
+    transliterationPrintColumn.dispatchEvent(new Event("change", { bubbles: true }));
+    reader.state.activeRows = rows;
+    reader.state.commentary.selected = new Set(["Synthetic Commentary"]);
+    reader.renderPassage();
+
     reader.state.printSettings.customHeight = 120;
     reader.state.printSettings.margins = { top: 20, bottom: 20, inside: 10, outside: 10 };
     const oversizedCommentary = "A deliberately oversized commentary footer. ".repeat(120).trim();
@@ -378,6 +405,7 @@ async function run() {
         hebrewCompressionControlsPresent && hebrewCompressionZeroLimitNoSqueeze &&
         hebrewCompressionMaximum65Capped && hebrewCompressionUncheckedUnlimited && hebrewCompressionChangesPersist &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
+        sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
         serviceWorkerCacheRevised && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
@@ -402,6 +430,7 @@ async function run() {
       printTrackSettingsApplied,
       printColumnMaskUpdates,
       allPrintColumnsCanBeRestored,
+      sparseSelectionDoesNotPrintDisabledText,
       serviceWorkerCacheRevised,
       print: { successfulPrintCalls, oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
       pdfCreated: false

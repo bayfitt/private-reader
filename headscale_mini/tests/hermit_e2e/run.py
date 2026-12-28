@@ -10,19 +10,24 @@ not create a PDF; the PWA currently uses the browser print dialog.
 from __future__ import annotations
 
 import argparse
+from html.parser import HTMLParser
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
 import signal
 import http.client
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Iterable
 
@@ -83,6 +88,8 @@ VERIFIED_HTTP_GATES = frozenset({
     "browser-invite-replay",
     "authenticated-pinned-library-read",
 })
+VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
+SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 
 
 class HarnessError(RuntimeError):
@@ -92,6 +99,70 @@ class HarnessError(RuntimeError):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise HarnessError(message)
+
+
+def validate_browser_identity(uid: int, gid: int) -> tuple[int, int]:
+    require(uid > 0 and gid >= 0, "Chrome must run as an unprivileged user")
+    return uid, gid
+
+
+def browser_process_options(uid: int, gid: int) -> dict[str, object]:
+    validate_browser_identity(uid, gid)
+    return {"user": uid, "group": gid, "extra_groups": ()}
+
+
+def resolve_browser_identity(chrome: Path) -> tuple[int, int]:
+    """Choose a low-privilege account that can execute the installed Chrome."""
+    requested_uid = os.environ.get("READER_HERMIT_BROWSER_UID")
+    requested_gid = os.environ.get("READER_HERMIT_BROWSER_GID")
+    try:
+        if requested_uid is not None and requested_gid is not None:
+            uid, gid = int(requested_uid), int(requested_gid)
+        elif os.geteuid() != 0:
+            uid, gid = os.geteuid(), os.getegid()
+        elif os.environ.get("SUDO_UID") is not None:
+            uid = int(os.environ["SUDO_UID"])
+            gid = int(os.environ.get("SUDO_GID", pwd.getpwuid(uid).pw_gid))
+        else:
+            account = pwd.getpwnam("nobody")
+            uid, gid = account.pw_uid, account.pw_gid
+    except (KeyError, ValueError, OSError) as error:
+        raise HarnessError("no unprivileged account is available for the Chrome probe") from error
+    uid, gid = validate_browser_identity(uid, gid)
+    try:
+        executable = os.access(chrome, os.X_OK, effective_ids=(uid, gid))
+    except (NotImplementedError, OSError) as error:
+        raise HarnessError("cannot verify unprivileged access to the Chrome executable") from error
+    require(executable, "the selected unprivileged account cannot execute the installed Chrome binary")
+    return uid, gid
+
+
+def prepare_browser_directories(root: Path, uid: int, gid: int) -> tuple[Path, Path, Path]:
+    """Create a private disposable profile, home, and temp directory for Chrome."""
+    validate_browser_identity(uid, gid)
+    require(root.is_dir() and not root.is_symlink(), "Chrome temporary root must be a real directory")
+    try:
+        if os.geteuid() == 0:
+            os.chown(root, uid, gid)
+        else:
+            require((os.geteuid(), os.getegid()) == (uid, gid),
+                    "cannot prepare a Chrome profile for a different unprivileged account")
+        os.chmod(root, 0o700)
+        profile = root / "profile"
+        home = root / "home"
+        tmp = root / "tmp"
+        for path in (profile, home, tmp):
+            path.mkdir(mode=0o700)
+            if os.geteuid() == 0:
+                os.chown(path, uid, gid)
+            os.chmod(path, 0o700)
+            metadata = path.stat()
+            require(metadata.st_uid == uid and metadata.st_gid == gid
+                    and stat.S_IMODE(metadata.st_mode) == 0o700,
+                    "Chrome profile directories must be private and owned by the browser user")
+    except OSError as error:
+        raise HarnessError("could not prepare the private unprivileged Chrome profile") from error
+    return profile, home, tmp
 
 
 def sha256(path: Path) -> str:
@@ -244,6 +315,393 @@ def create_fresh_state(work: Path, admin: Path, mint: Path) -> tuple[Path, Path]
     return state, browser_invite
 
 
+def browser_probe_html(invitation: str, session_id: str, session_secret: str) -> bytes:
+    """Build a one-shot page whose rendered result contains no secret material."""
+    body = json.dumps({
+        "invitation": invitation,
+        "session_id": session_id,
+        "session_secret": session_secret,
+    }, separators=(",", ":"))
+    body_literal = json.dumps(body)
+    document = f"""<!doctype html>
+<meta charset="utf-8">
+<title>Reader secure-cookie probe</title>
+<link rel="icon" href="data:,">
+<pre id="reader-e2e-result">pending</pre>
+<script>
+(async () => {{
+  const result = {{
+    secure_context: window.isSecureContext === true,
+    exchange_status: null,
+    authenticated_status: null,
+    cookie_visible_to_document: false,
+    complete: false
+  }};
+  try {{
+    if (result.secure_context) {{
+      const exchange = await fetch("/api/private-reader/web/session", {{
+        method: "POST",
+        credentials: "same-origin",
+        headers: {{"Content-Type": "application/json", "Accept": "application/json"}},
+        body: {body_literal}
+      }});
+      result.exchange_status = exchange.status;
+      result.cookie_visible_to_document = document.cookie.split(";").some(
+        value => value.trim().startsWith("private_reader_session=")
+      );
+      const status = await fetch("/api/private-reader/web/session", {{
+        method: "GET",
+        credentials: "same-origin",
+        headers: {{"Accept": "application/json"}}
+      }});
+      result.authenticated_status = status.status;
+    }}
+  }} catch (_) {{
+    result.fetch_failed = true;
+  }}
+  result.complete = true;
+  document.getElementById("reader-e2e-result").textContent = JSON.stringify(result);
+}})();
+</script>
+"""
+    return document.encode("utf-8")
+
+
+def normalize_guest_host_header(headers: bytes) -> bytes:
+    lines = headers.split(b"\r\n")
+    require(len(lines) >= 3 and lines[-2:] == [b"", b""],
+            "browser probe received malformed HTTP headers")
+    host_count = 0
+    normalized = [lines[0]]
+    for line in lines[1:-2]:
+        name, separator, _value = line.partition(b":")
+        if separator and name.strip().lower() == b"host":
+            host_count += 1
+        elif separator and name.strip().lower() == b"connection":
+            continue
+        else:
+            normalized.append(line)
+    require(host_count == 1, "browser probe requires exactly one Host header")
+    normalized.extend((b"Host: reader.test", b"Connection: close", b"", b""))
+    return b"\r\n".join(normalized)
+
+
+class LoopbackTlsProbeProxy:
+    """Temporary HTTPS terminator that forwards only to the isolated guest."""
+
+    def __init__(self, certificate: Path, private_key: Path, probe_html: bytes) -> None:
+        self._probe_html = probe_html
+        self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._context.load_cert_chain(str(certificate), str(private_key))
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+        self._listener.settimeout(0.2)
+        address = self._listener.getsockname()
+        require(address[0] == "127.0.0.1", "browser TLS probe must bind loopback only")
+        self.port = int(address[1])
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> "LoopbackTlsProbeProxy":
+        self._thread.start()
+        return self
+
+    def __exit__(self, _kind: object, _value: object, _traceback: object) -> None:
+        self._stopping.set()
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+    @staticmethod
+    def _read_headers(stream: ssl.SSLSocket) -> tuple[bytes, bytes]:
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            chunk = stream.recv(min(4096, 65536 - len(data)))
+            if not chunk:
+                return b"", b""
+            data.extend(chunk)
+            if len(data) >= 65536 and b"\r\n\r\n" not in data:
+                raise OSError("request headers exceeded the probe limit")
+        end = data.index(b"\r\n\r\n") + 4
+        return bytes(data[:end]), bytes(data[end:])
+
+    def _serve(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                client, _address = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(10)
+            with self._context.wrap_socket(client, server_side=True) as tls_client:
+                tls_client.settimeout(10)
+                headers, remainder = self._read_headers(tls_client)
+                if not headers:
+                    return
+                request_line = headers.split(b"\r\n", 1)[0].split(b" ", 2)
+                probe_request = (
+                    len(request_line) == 3
+                    and request_line[0] == b"GET"
+                    and request_line[1].split(b"?", 1)[0] == SECURE_COOKIE_PROBE_PATH.encode("ascii")
+                )
+                if probe_request:
+                    response = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/html; charset=utf-8\r\n"
+                        b"Cache-Control: no-store\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(self._probe_html)}\r\n\r\n".encode("ascii")
+                        + self._probe_html
+                    )
+                    tls_client.sendall(response)
+                    return
+
+                headers = normalize_guest_host_header(headers)
+                upstream = socket.create_connection((GUEST_IP, 8081), timeout=5)
+                upstream.settimeout(15)
+                upstream.sendall(headers)
+                if remainder:
+                    upstream.sendall(remainder)
+
+                def client_to_guest() -> None:
+                    try:
+                        while True:
+                            data = tls_client.recv(65536)
+                            if not data:
+                                break
+                            upstream.sendall(data)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            upstream.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+
+                pump = threading.Thread(target=client_to_guest, daemon=True)
+                pump.start()
+                try:
+                    while True:
+                        data = upstream.recv(65536)
+                        if not data:
+                            break
+                        tls_client.sendall(data)
+                except OSError:
+                    pass
+                pump.join(timeout=1)
+        except (HarnessError, OSError, ssl.SSLError):
+            # Never log HTTP bodies, invitation material, or browser cookies.
+            return
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+class ProbeResultParser(HTMLParser):
+    """Extract only the deliberately sanitized browser assertion result."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._capturing = False
+        self._result: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "pre" and dict(attrs).get("id") == "reader-e2e-result":
+            self._capturing = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "pre" and self._capturing:
+            self._capturing = False
+
+    def handle_data(self, data: str) -> None:
+        if self._capturing:
+            self._result.append(data)
+
+    def result(self) -> dict[str, object]:
+        require(bool(self._result), "Chrome secure-cookie probe returned no assertion result")
+        try:
+            value = json.loads("".join(self._result))
+        except (TypeError, json.JSONDecodeError) as error:
+            raise HarnessError("Chrome secure-cookie probe returned an invalid assertion result") from error
+        require(isinstance(value, dict), "Chrome secure-cookie probe returned an invalid assertion result")
+        return value
+
+
+def resolve_chrome(path: Path | None) -> Path:
+    candidate = str(path) if path is not None else shutil.which("google-chrome")
+    require(candidate is not None, "opt-in Chrome probe requires an already-installed Google Chrome executable")
+    try:
+        resolved = Path(candidate).resolve(strict=True)
+    except OSError as error:
+        raise HarnessError("cannot inspect the installed Google Chrome executable") from error
+    return regular_file(resolved, "Google Chrome executable", executable=True)
+
+
+def validate_trusted_openssl_metadata(
+    file_metadata: os.stat_result,
+    parent_metadata: Iterable[os.stat_result],
+) -> None:
+    """Require a root-controlled OpenSSL binary and path before root executes it."""
+    require(stat.S_ISREG(file_metadata.st_mode),
+            "OpenSSL executable must be a regular file")
+    require(file_metadata.st_uid == 0,
+            "OpenSSL executable must be owned by root")
+    require(file_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0,
+            "OpenSSL executable must not be group- or world-writable")
+    for metadata in parent_metadata:
+        require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == 0,
+                "OpenSSL executable path must use root-owned directories")
+        mode = stat.S_IMODE(metadata.st_mode)
+        require(mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
+                or mode & stat.S_ISVTX != 0,
+                "OpenSSL executable path must not include an untrusted writable directory")
+
+
+def resolve_openssl() -> Path:
+    candidate = shutil.which("openssl")
+    require(candidate is not None, "opt-in Chrome probe requires an already-installed OpenSSL executable")
+    try:
+        resolved = Path(candidate).resolve(strict=True)
+    except OSError as error:
+        raise HarnessError("cannot inspect the installed OpenSSL executable") from error
+    resolved = regular_file(resolved, "OpenSSL executable", executable=True)
+    try:
+        metadata = resolved.stat()
+        parent_metadata = [parent.stat() for parent in resolved.parents]
+    except OSError as error:
+        raise HarnessError("cannot verify the trusted OpenSSL executable path") from error
+    validate_trusted_openssl_metadata(metadata, parent_metadata)
+    return resolved
+
+
+def derived_session_token_for_redaction(session_id: str, session_secret: str) -> str:
+    digest = hashlib.sha256(
+        b"private-reader-browser-session-v1\0"
+        + session_id.encode("ascii") + b"\0" + session_secret.encode("ascii")
+    ).hexdigest()
+    return "browser-session-" + digest
+
+
+def chrome_probe_command(chrome: Path, profile: Path, origin: str) -> list[str]:
+    return [
+        str(chrome),
+        "--headless",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-extensions",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--ignore-certificate-errors",
+        "--host-resolver-rules=MAP reader.test 127.0.0.1",
+        f"--user-data-dir={profile}",
+        "--virtual-time-budget=10000",
+        "--timeout=15000",
+        "--dump-dom",
+        origin,
+    ]
+
+
+def verify_secure_cookie_browser(session_material: tuple[str, str, str], work: Path,
+                                 chrome: Path, openssl: Path,
+                                 browser_uid: int, browser_gid: int,
+                                 sensitive_values: list[str]) -> list[str]:
+    invitation, session_id, session_secret = session_material
+    probe_html = browser_probe_html(invitation, session_id, session_secret)
+    certificate = work / "browser-probe-cert.pem"
+    private_key = work / "browser-probe-key.pem"
+    run_private(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=reader.test", "-addext", "subjectAltName=DNS:reader.test",
+         "-keyout", private_key, "-out", certificate],
+        "create temporary browser TLS certificate",
+        timeout=30,
+    )
+    os.chmod(certificate, 0o600)
+    os.chmod(private_key, 0o600)
+    with tempfile.TemporaryDirectory(prefix="reader-hermit-browser-", dir="/tmp") as browser_temp:
+        browser_root = Path(browser_temp)
+        profile, chrome_home, chrome_tmp = prepare_browser_directories(
+            browser_root, browser_uid, browser_gid)
+        with LoopbackTlsProbeProxy(certificate, private_key, probe_html) as proxy:
+            origin = f"https://reader.test:{proxy.port}"
+            command = chrome_probe_command(
+                chrome, profile, f"{origin}{SECURE_COOKIE_PROBE_PATH}")
+            process: subprocess.Popen[bytes] | None = None
+            try:
+                process = subprocess.Popen(
+                    command,
+                    env=clean_env({
+                        "HOME": str(chrome_home),
+                        "TMPDIR": str(chrome_tmp),
+                        "XDG_CONFIG_HOME": str(chrome_home),
+                        "XDG_CACHE_HOME": str(chrome_home),
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
+                    }),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    cwd=browser_root,
+                    start_new_session=True,
+                    **browser_process_options(browser_uid, browser_gid),
+                )
+                try:
+                    output, _unused = process.communicate(timeout=25)
+                except subprocess.TimeoutExpired as error:
+                    stop_process_group(process)
+                    raise HarnessError("Chrome secure-cookie probe timed out") from error
+            except OSError as error:
+                raise HarnessError("Chrome secure-cookie probe could not complete") from error
+            finally:
+                if process is not None:
+                    stop_process_group(process)
+            require(process is not None and process.returncode == 0,
+                    "Chrome secure-cookie probe failed")
+            try:
+                rendered = output.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise HarnessError("Chrome secure-cookie probe returned invalid page output") from error
+            parser = ProbeResultParser()
+            parser.feed(rendered)
+            assertions = parser.result()
+
+    require(assertions.get("secure_context") is True,
+            "Chrome did not report a secure HTTPS context")
+    require(assertions.get("complete") is True,
+            "Chrome secure-cookie probe did not finish its asynchronous checks")
+    require(assertions.get("exchange_status") == 204,
+            "Chrome browser invitation exchange did not return 204")
+    require(assertions.get("authenticated_status") == 204,
+            "Chrome did not send its session cookie on the authenticated GET")
+    require(assertions.get("cookie_visible_to_document") is False,
+            "Chrome exposed the HttpOnly session cookie to document.cookie")
+    return [
+        "Chrome reported a secure HTTPS context for the disposable probe origin",
+        "Chrome retried the redeemed browser invitation with the same session identity",
+        "Chrome automatically sent the Secure session cookie on an authenticated GET",
+        "document.cookie did not expose the HttpOnly session cookie",
+    ]
+
+
 def configure_private_network(tap: str) -> None:
     ip = shutil.which("ip")
     require(ip is not None, "iproute2 is required in the isolated namespace")
@@ -386,21 +844,47 @@ def browser_session_exchange(invitation: str, session_id: str, session_secret: s
         cookie = response.getheader("Set-Cookie")
         require(response.status == 204,
                 f"browser session exchange returned {response.status}, expected 204")
-        require(
-            cookie is not None
-            and all(flag in cookie for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict")),
-            "browser session cookie is missing its required security attributes",
-        )
-        match = re.match(
-            r"^private_reader_session=(browser-session-[0-9a-f]{64})(?:;|$)",
-            cookie or "",
-        )
-        require(match is not None, "browser session exchange did not set a valid session cookie")
-        return match.group(1)
+        token = parse_browser_session_cookie(cookie)
+        require(token is not None,
+                "browser session cookie is missing its required security attributes")
+        return token
     except (OSError, http.client.HTTPException) as error:
         raise HarnessError("could not redeem disposable browser invitation") from error
     finally:
         connection.close()
+
+
+def parse_browser_session_cookie(cookie: str | None) -> str | None:
+    """Return the session token only when exact Set-Cookie attributes are present."""
+    if cookie is None:
+        return None
+    parts = cookie.split(";")
+    match = re.fullmatch(
+        r"private_reader_session=(browser-session-[0-9a-f]{64})",
+        parts[0].strip(),
+    )
+    if match is None:
+        return None
+    attributes: dict[str, str | None] = {}
+    for raw_attribute in parts[1:]:
+        raw_attribute = raw_attribute.strip()
+        if not raw_attribute:
+            return None
+        name, separator, value = raw_attribute.partition("=")
+        name = name.strip().lower()
+        if not name or name in attributes:
+            return None
+        attributes[name] = value.strip() if separator else None
+    if attributes.get("path") != "/":
+        return None
+    if attributes.get("secure", "missing") is not None:
+        return None
+    if attributes.get("httponly", "missing") is not None:
+        return None
+    same_site = attributes.get("samesite")
+    if same_site is None or same_site.casefold() != "strict":
+        return None
+    return match.group(1)
 
 
 def authenticated_get(path: str, cookie: str, label: str,
@@ -448,11 +932,23 @@ def browser_session_status(cookie: str) -> int:
         connection.close()
 
 
-def verify_authenticated_browser_routes(invite_path: Path) -> list[str]:
+def verify_authenticated_browser_routes(
+    invite_path: Path,
+    sensitive_values: list[str] | None = None,
+) -> tuple[list[str], tuple[str, str, str]]:
     invitation = read_private_browser_invite(invite_path)
     session_id = secrets.token_hex(16)
     session_secret = secrets.token_hex(32)
+    if sensitive_values is not None:
+        sensitive_values.extend((
+            invitation,
+            session_id,
+            session_secret,
+            derived_session_token_for_redaction(session_id, session_secret),
+        ))
     cookie = browser_session_exchange(invitation, session_id, session_secret)
+    if sensitive_values is not None:
+        sensitive_values.append(cookie)
     require(browser_session_status(cookie) == 204,
             "redeemed browser session did not return 204")
 
@@ -490,6 +986,12 @@ def verify_authenticated_browser_routes(invite_path: Path) -> list[str]:
 
     replay_id = secrets.token_hex(16)
     replay_secret = secrets.token_hex(32)
+    if sensitive_values is not None:
+        sensitive_values.extend((
+            replay_id,
+            replay_secret,
+            derived_session_token_for_redaction(replay_id, replay_secret),
+        ))
     replay_body = json.dumps({
         "invitation": invitation,
         "session_id": replay_id,
@@ -513,13 +1015,13 @@ def verify_authenticated_browser_routes(invite_path: Path) -> list[str]:
         connection.close()
     require(browser_session_status(cookie) == 204,
             "browser invite replay changed the original session")
-    return [
+    return ([
         "browser session POST/GET contract: 204",
         "authenticated pinned catalog: 200 application/json",
         "authenticated PWA library: 200 application/javascript",
         "authenticated real passage: 200 application/json",
         "browser invite replay with a different session secret: 401",
-    ]
+    ], (invitation, session_id, session_secret))
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -550,7 +1052,11 @@ def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
         {
             "id": gate,
             "status": "passed" if gate in passed_ids else "not_run",
-            "reason": "verified by the isolated HTTP smoke" if gate in passed_ids else why,
+            "reason": (
+                "verified by the isolated HTTPS Chrome probe"
+                if gate in VERIFIED_BROWSER_GATES and gate in passed_ids
+                else "verified by the isolated HTTP smoke" if gate in passed_ids else why
+            ),
         }
         for gate, why in GATE_REASONS
     ]
@@ -560,11 +1066,41 @@ def unrun_gate_count(passed: Iterable[str] = ()) -> int:
     return sum(item["status"] == "not_run" for item in result_gates(passed))
 
 
+def persist_redacted_serial(source: Path, destination: Path,
+                            sensitive_values: Iterable[str]) -> None:
+    """Copy the private boot log only after removing all invite/session values."""
+    require(not destination.exists() and not destination.is_symlink(),
+            "serial evidence path must be new")
+    try:
+        contents = source.read_bytes()
+    except OSError as error:
+        raise HarnessError("could not read private serial evidence") from error
+    redactions = {value.encode("ascii") for value in sensitive_values if value}
+    for value in redactions:
+        contents = contents.replace(value, b"[REDACTED]")
+    require(all(value not in contents for value in redactions),
+            "private serial evidence could not be sanitized")
+    try:
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(contents)
+            output.flush()
+            os.fsync(output.fileno())
+    except OSError as error:
+        raise HarnessError("could not save sanitized serial evidence") from error
+
+
 def run_boot(args: argparse.Namespace) -> int:
     validate_ack(args.ack_lab)
     require(os.geteuid() == 0, "isolated Uhyve acceptance requires root for a private network namespace")
     require(Path("/dev/kvm").exists() and os.access("/dev/kvm", os.R_OK | os.W_OK),
             "read-write /dev/kvm access is required")
+    chrome = resolve_chrome(args.chrome_bin) if args.browser_secure_cookie else None
+    openssl = resolve_openssl() if args.browser_secure_cookie else None
+    browser_uid, browser_gid = (
+        resolve_browser_identity(chrome)
+        if chrome is not None else (None, None)
+    )
     guest = regular_file(args.guest, "Hermit guest ELF", executable=True)
     runner = regular_file(args.runner, "Hermit Uhyve runner", executable=True)
     admin = regular_file(args.admin, "host headscale_mini admin binary", executable=True)
@@ -575,7 +1111,13 @@ def run_boot(args: argparse.Namespace) -> int:
     if os.environ.get("READER_HERMIT_E2E_NETNS") != "1":
         unshare = shutil.which("unshare")
         require(unshare is not None, "util-linux unshare is required for isolation")
-        child_env = clean_env({"READER_HERMIT_E2E_NETNS": "1"})
+        child_values = {"READER_HERMIT_E2E_NETNS": "1"}
+        if browser_uid is not None and browser_gid is not None:
+            child_values.update({
+                "READER_HERMIT_BROWSER_UID": str(browser_uid),
+                "READER_HERMIT_BROWSER_GID": str(browser_gid),
+            })
+        child_env = clean_env(child_values)
         command = [unshare, "--net", "--", sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
         try:
             return subprocess.run(command, env=child_env, stdin=subprocess.DEVNULL, check=False).returncode
@@ -591,6 +1133,7 @@ def run_boot(args: argparse.Namespace) -> int:
         work = Path(temp)
         os.chmod(work, 0o700)
         state, browser_invite = create_fresh_state(work, admin, mint)
+        sensitive_values = [read_private_browser_invite(browser_invite)]
         # Hermit Uhyve cannot mkdir through the guest mapping. The host-side
         # fixture must provision nested durable parents before the first boot.
         required_state_dirs = (
@@ -610,7 +1153,9 @@ def run_boot(args: argparse.Namespace) -> int:
         )
         for pending_file in uncommitted_files:
             pending_file.write_bytes(b"disposable, uncommitted recovery probe")
-        serial = result_dir / "serial.log"
+        # Keep the raw guest console inside the private temporary directory.
+        # It is copied into evidence only after invite/session values are redacted.
+        serial = work / "serial.log"
         serial_fd = os.open(serial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         command = [
             str(runner), str(guest),
@@ -624,24 +1169,38 @@ def run_boot(args: argparse.Namespace) -> int:
             "--memory", args.memory,
             "--cpus", str(args.cpus),
         ]
-        with os.fdopen(serial_fd, "wb", buffering=0) as output:
-            process = subprocess.Popen(
-                command,
-                env=clean_env({"UHYVE_BIN": str(uhyve)}),
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            try:
+        process: subprocess.Popen[bytes] | None = None
+        try:
+            with os.fdopen(serial_fd, "wb", buffering=0) as output:
+                process = subprocess.Popen(
+                    command,
+                    env=clean_env({"UHYVE_BIN": str(uhyve)}),
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
                 wait_for_boot(process, serial, args.timeout)
                 http_checks = verify_http_routes()
-                http_checks.extend(verify_authenticated_browser_routes(browser_invite))
+                browser_checks, browser_session_material = verify_authenticated_browser_routes(
+                    browser_invite, sensitive_values)
+                http_checks.extend(browser_checks)
+                passed_gates = set(VERIFIED_HTTP_GATES)
+                if args.browser_secure_cookie:
+                    require(chrome is not None and openssl is not None
+                            and browser_uid is not None and browser_gid is not None,
+                            "secure-cookie probe inputs were not initialized")
+                    http_checks.extend(verify_secure_cookie_browser(
+                        browser_session_material, work, chrome, openssl,
+                        browser_uid, browser_gid, sensitive_values))
+                    passed_gates.update(VERIFIED_BROWSER_GATES)
                 time.sleep(args.stability_seconds)
                 require(process.poll() is None,
                         "Hermit guest stopped after reporting readiness; see private serial.log")
-            finally:
+        finally:
+            if process is not None:
                 stop_process_group(process)
+            persist_redacted_serial(serial, result_dir / "serial.log", sensitive_values)
         require(
             all(not path.exists() for path in uncommitted_files),
             "Hermit recovery left files absent from the last committed state slot",
@@ -649,8 +1208,8 @@ def run_boot(args: argparse.Namespace) -> int:
         http_checks.append("boot recovery removed uncommitted and filtered temporary state files")
 
     report = {
-        "schema": "reader-hermit-e2e-http/v1",
-        "result": "http_smoke_pass",
+        "schema": "reader-hermit-e2e-browser/v1" if args.browser_secure_cookie else "reader-hermit-e2e-http/v1",
+        "result": "http_and_browser_smoke_pass" if args.browser_secure_cookie else "http_smoke_pass",
         "guest_elf_sha256": sha256(guest),
         "uhyve_sha256": sha256(uhyve),
         "snapshot_manifest_sha256": args.manifest_sha256,
@@ -678,7 +1237,7 @@ def run_boot(args: argparse.Namespace) -> int:
             "guest remained running through the configured stability interval",
             "only the supplied Hermit Uhyve runner was launched; no Asterinas or host renderer fallback was invoked",
         ],
-        "gates": result_gates(VERIFIED_HTTP_GATES),
+        "gates": result_gates(passed_gates),
     }
     report_path = result_dir / "result.json"
     fd = os.open(report_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -688,7 +1247,7 @@ def run_boot(args: argparse.Namespace) -> int:
         output.flush()
         os.fsync(output.fileno())
     print(f"Hermit boot smoke passed; private evidence: {result_path_label(report_path)}")
-    print(f"Acceptance gates still unrun: {unrun_gate_count(VERIFIED_HTTP_GATES)}")
+    print(f"Acceptance gates still unrun: {unrun_gate_count(passed_gates)}")
     return 0
 
 
@@ -716,6 +1275,10 @@ def parser() -> argparse.ArgumentParser:
                          help="seconds to wait for Hermit startup markers")
     command.add_argument("--stability-seconds", type=int, default=10,
                          help="seconds the ready guest must remain alive")
+    command.add_argument("--browser-secure-cookie", action="store_true",
+                         help="opt in to the isolated HTTPS Chrome Secure/HttpOnly cookie probe")
+    command.add_argument("--chrome-bin", type=Path,
+                         help="installed Google Chrome executable (requires --browser-secure-cookie)")
     command.add_argument("--memory", default="512MiB")
     command.add_argument("--cpus", type=int, default=1)
     return command
@@ -727,6 +1290,8 @@ def main() -> int:
         require(args.timeout > 0 and args.stability_seconds >= 0,
                 "timeout must be positive and stability interval nonnegative")
         require(args.cpus > 0, "CPU count must be positive")
+        require(args.chrome_bin is None or args.browser_secure_cookie,
+                "--chrome-bin requires --browser-secure-cookie")
         return run_boot(args)
     except HarnessError as error:
         print(f"Hermit E2E refused/failed: {error}", file=sys.stderr)
