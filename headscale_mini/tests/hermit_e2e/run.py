@@ -230,11 +230,28 @@ def private_new_directory(path: Path) -> Path:
     return path.resolve(strict=True)
 
 
+def private_temp_root(path: Path) -> Path:
+    """Resolve an existing scratch parent without accepting a symlink root."""
+    require(path.is_dir() and not path.is_symlink(),
+            "E2E temporary root must be an existing real directory")
+    require(os.access(path, os.W_OK | os.X_OK),
+            "E2E temporary root must be writable and searchable")
+    return path.resolve(strict=True)
+
+
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     if extra:
         env.update(extra)
     return env
+
+
+def e2e_support_environment(work: Path) -> dict[str, str]:
+    """Keep the helper's strict temp-root check aligned with the private workspace."""
+    return {
+        "READER_HERMIT_E2E_NETNS": "1",
+        "TMPDIR": str(work.parent),
+    }
 
 
 def run_private(argv: Iterable[str | Path], label: str, *, cwd: Path | None = None,
@@ -308,7 +325,7 @@ def create_fresh_state(work: Path, admin: Path, mint: Path) -> tuple[Path, Path]
         [admin, "e2e-support", "issue-browser", broker, browser_invite,
          "--ack-lab", ACK],
         "issue one disposable browser invitation",
-        extra_env={"READER_HERMIT_E2E_NETNS": "1"},
+        extra_env=e2e_support_environment(work),
     )
     invitation = work / "invite"
     run_private([mint, "issue", admin, broker, root_seed, "1", invitation,
@@ -651,7 +668,10 @@ def verify_secure_cookie_browser(session_material: BrowserSessionMaterial, work:
     )
     os.chmod(certificate, 0o600)
     os.chmod(private_key, 0o600)
-    with tempfile.TemporaryDirectory(prefix="reader-hermit-browser-", dir="/tmp") as browser_temp:
+    # Keep browser state on the selected scratch filesystem. Its parent stays
+    # traversable so the unprivileged Chrome identity can reach the private
+    # profile directory prepared below it.
+    with tempfile.TemporaryDirectory(prefix="reader-hermit-browser-", dir=work.parent) as browser_temp:
         browser_root = Path(browser_temp)
         profile, chrome_home, chrome_tmp = prepare_browser_directories(
             browser_root, browser_uid, browser_gid)
@@ -1129,14 +1149,14 @@ def persist_redacted_serial(source: Path, destination: Path,
 
 
 def launch_guest(command: list[str], uhyve: Path, serial: Path,
-                 *, append_serial: bool = False) -> subprocess.Popen[bytes]:
+                 *, temp_root: Path, append_serial: bool = False) -> subprocess.Popen[bytes]:
     flags = os.O_WRONLY | (os.O_APPEND if append_serial else os.O_CREAT | os.O_EXCL)
     try:
         serial_fd = os.open(serial, flags, 0o600)
         with os.fdopen(serial_fd, "wb", buffering=0) as output:
             return subprocess.Popen(
                 command,
-                env=clean_env({"UHYVE_BIN": str(uhyve)}),
+                env=clean_env({"UHYVE_BIN": str(uhyve), "TMPDIR": str(temp_root)}),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -1185,7 +1205,8 @@ def run_boot(args: argparse.Namespace) -> int:
     require(len(tap) <= 15, "generated TAP name is too long")
     configure_private_network(tap)
 
-    with tempfile.TemporaryDirectory(prefix="reader-hermit-e2e-", dir="/tmp") as temp:
+    temp_root = private_temp_root(args.temp_root)
+    with tempfile.TemporaryDirectory(prefix="reader-hermit-e2e-", dir=temp_root) as temp:
         work = Path(temp)
         os.chmod(work, 0o700)
         state, browser_invite = create_fresh_state(work, admin, mint)
@@ -1226,7 +1247,7 @@ def run_boot(args: argparse.Namespace) -> int:
         ]
         process: subprocess.Popen[bytes] | None = None
         try:
-            process = launch_guest(command, uhyve, serial)
+            process = launch_guest(command, uhyve, serial, temp_root=work)
             wait_for_boot(process, serial, args.timeout)
             http_checks = verify_http_routes()
             browser_checks, browser_session_material = verify_authenticated_browser_routes(
@@ -1248,7 +1269,7 @@ def run_boot(args: argparse.Namespace) -> int:
             stop_process_group(process)
             process = None
             restart_log_offset = serial.stat().st_size
-            process = launch_guest(command, uhyve, serial, append_serial=True)
+            process = launch_guest(command, uhyve, serial, temp_root=work, append_serial=True)
             wait_for_boot(process, serial, args.timeout, restart_log_offset)
             restart_checks = verify_restarted_browser_session(browser_session_material.cookie)
             http_checks.extend(restart_checks)
@@ -1329,6 +1350,8 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--manifest-sha256", required=True, help="lowercase SHA-256 pin")
     command.add_argument("--result-dir", type=Path, required=True,
                          help="new private directory for serial.log and result.json")
+    command.add_argument("--temp-root", type=Path, default=Path("/tmp"),
+                         help="existing directory for private disposable E2E state (default: /tmp)")
     command.add_argument("--ack-lab", required=True,
                          help=f"required explicit confirmation: {ACK}")
     command.add_argument("--timeout", type=int, default=120,

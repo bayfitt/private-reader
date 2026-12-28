@@ -74,6 +74,58 @@ class HarnessSafetyTests(unittest.TestCase):
                 run.private_new_directory(link)
             self.assertEqual(list(target.iterdir()), [])
 
+    def test_e2e_temp_root_is_existing_writable_directory_and_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scratch = root / "scratch"
+            scratch.mkdir(mode=0o700)
+            self.assertEqual(run.private_temp_root(scratch), scratch.resolve())
+
+            link = root / "scratch-link"
+            link.symlink_to(scratch, target_is_directory=True)
+            with self.assertRaisesRegex(run.HarnessError, "existing real directory"):
+                run.private_temp_root(link)
+            with self.assertRaisesRegex(run.HarnessError, "existing real directory"):
+                run.private_temp_root(root / "missing")
+
+    def test_cli_temp_root_defaults_and_accepts_override(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        self.assertEqual(run.parser().parse_args(argv).temp_root, Path("/tmp"))
+        override = Path("/srv/netac/Offloaded/Development/reader-hermit-e2e")
+        self.assertEqual(
+            run.parser().parse_args(argv + ["--temp-root", str(override)]).temp_root,
+            override,
+        )
+
+    def test_guest_runner_uses_private_temp_root_for_uhyve_scratch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = object()
+            with mock.patch.object(run.subprocess, "Popen", return_value=expected) as popen:
+                process = run.launch_guest(
+                    ["runner", "guest"], Path("/usr/bin/uhyve"), root / "serial.log",
+                    temp_root=root,
+                )
+            self.assertIs(process, expected)
+            self.assertEqual(popen.call_args.kwargs["env"]["TMPDIR"], str(root))
+
+    def test_disposable_invite_helper_uses_the_private_workspace_parent_as_tmpdir(self) -> None:
+        work = Path("/run/reader-hermit-e2e-fixture")
+        self.assertEqual(run.e2e_support_environment(work), {
+            "READER_HERMIT_E2E_NETNS": "1",
+            "TMPDIR": "/run",
+        })
+
     def test_writable_snapshot_manifest_and_shard_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
