@@ -71,6 +71,19 @@ Use a new output directory; the refresh never overwrites its source. When a
 shell release changes `sw.js`, increment its cache name so installed browsers
 download the refreshed static assets.
 
+For the separate systemd canary, keep the existing snapshot and manifest hash
+as the rollback pair. Update only `READER_HERMIT_PILOT_SNAPSHOT_DIR` and
+`READER_HERMIT_PILOT_MANIFEST_SHA256` in the host-only
+`/etc/reader-hermit-pilot/reader-hermit-pilot.env` file, then restart
+`reader-hermit-pilot-guest.service`. Do not change the Tailscale Serve mapping
+or the v9 root and `:28443` routes. If the canary `:29443` route returns 502
+after the guest restart, restart only `reader-hermit-pilot-proxy.service` so
+its Unix socket is recreated. Verify `/reader/` is 200, the served `app.js`
+and `sw.js` hashes match the checkout, and unauthenticated session and print
+requests return 401. To roll back, restore the saved pilot environment file
+and restart the guest; restart the proxy only if the canary route returns 502.
+Keep the previous snapshot until the canary check is complete.
+
 Use paths for your deployment and a new output directory. Treat the exported
 snapshot as private Reader data: it contains the library pin manifest and
 metadata as well as the PWA shell. Mount that snapshot read-only for the
@@ -159,6 +172,15 @@ real browser print output, or Android phone behavior. A separate earlier manual
 HTTPS/API session-restart check is recorded in private working notes but has no
 structured receipt and is not accepted as a release gate. Private host names
 and addresses are intentionally omitted.
+
+On 2026-12-29, a shell-only refresh of the isolated v12 pilot snapshot replaced
+the PWA shell while preserving every other snapshot object and map. The guest
+loaded the new manifest pin. After restarting the proxy to recreate its Unix
+socket, `:29443/reader/` returned 200 and the served `app.js` and `sw.js` hashes
+matched this checkout. Anonymous session and PDF requests returned 401. The
+v9 root and `:28443` routes remained available and returned 200. This canary
+still does not verify an authenticated reader session, real print preview or
+PDF output, phone installation, host reboot, or production state migration.
 
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
