@@ -88,8 +88,13 @@ const MAX_COMMENTARY_PARAGRAPHS = 2000;
 const MAX_COMMENTARY_BYTES = 8_000_000;
 const PRINT_PAPER_SIZES_MM = {
   letter: [215.9, 279.4],
+  legal: [215.9, 355.6],
+  tabloid: [279.4, 431.8],
+  a3: [297, 420],
   a4: [210, 297],
-  legal: [215.9, 355.6]
+  a5: [148, 210],
+  b5: [176, 250],
+  executive: [184.15, 266.7]
 };
 const DEFAULT_PRINT_SETTINGS = {
   scope: "section",
@@ -771,9 +776,9 @@ function normalizePrintSettings(value) {
   const savedMargins = saved.margins && typeof saved.margins === "object" && !Array.isArray(saved.margins)
     ? saved.margins : {};
   const marginValue = (side, legacySide = side) => Number.isFinite(savedMargins[side])
-    ? Math.round(clamp(savedMargins[side], 0, 50) * 10) / 10
+    ? Math.round(clamp(savedMargins[side], 0, 254) * 10) / 10
     : Number.isFinite(savedMargins[legacySide])
-      ? Math.round(clamp(savedMargins[legacySide], 0, 50) * 10) / 10
+      ? Math.round(clamp(savedMargins[legacySide], 0, 254) * 10) / 10
       : DEFAULT_PRINT_SETTINGS.margins[side];
   const margins = {
     top: marginValue("top"), bottom: marginValue("bottom"),
@@ -789,13 +794,14 @@ function normalizePrintSettings(value) {
     rangeEnd: Number.isInteger(saved.rangeEnd) ? Math.max(0, saved.rangeEnd) : 0,
     sectionStart: Number.isInteger(saved.sectionStart) ? Math.max(0, saved.sectionStart) : 0,
     sectionEnd: Number.isInteger(saved.sectionEnd) ? Math.max(0, saved.sectionEnd) : 0,
-    paper: ["letter", "a4", "legal", "custom"].includes(saved.paper) ? saved.paper : DEFAULT_PRINT_SETTINGS.paper,
+    paper: ["letter", "legal", "tabloid", "a3", "a4", "a5", "b5", "executive", "custom"].includes(saved.paper)
+      ? saved.paper : DEFAULT_PRINT_SETTINGS.paper,
     orientation: saved.orientation === "landscape" ? "landscape" : "portrait",
     customWidth,
     customHeight,
     margins,
     binding: saved.binding === "right" ? "right" : "left",
-    gutterMm: Number.isFinite(saved.gutterMm) ? Math.round(clamp(saved.gutterMm, 0, 50) * 10) / 10 : DEFAULT_PRINT_SETTINGS.gutterMm,
+    gutterMm: Number.isFinite(saved.gutterMm) ? Math.round(clamp(saved.gutterMm, 0, 254) * 10) / 10 : DEFAULT_PRINT_SETTINGS.gutterMm,
     textSizePt: Number.isFinite(saved.textSizePt) ? Math.round(clamp(saved.textSizePt, 8, 48) * 10) / 10 : DEFAULT_PRINT_SETTINGS.textSizePt,
     trackSizesPt: Array.isArray(saved.trackSizesPt) && saved.trackSizesPt.length === 3
       ? saved.trackSizesPt.map((size, track) => Number.isFinite(size)
@@ -4489,8 +4495,8 @@ function bindEvents() {
     const id = `printMargin${side[0].toUpperCase()}${side.slice(1)}`;
     el(id).addEventListener("change", () => {
       const value = Number(el(id).value);
-      if (!Number.isFinite(value) || value < 0 || value > 50) {
-        showToast("Print margins must be 0–50 mm.");
+      if (!Number.isFinite(value) || value < 0 || value > 254) {
+        showToast("Print margins must be 0–254 mm.");
         syncPrintControls();
         return;
       }
@@ -4504,8 +4510,8 @@ function bindEvents() {
   });
   el("printGutter").addEventListener("change", () => {
     const value = Number(el("printGutter").value);
-    if (!Number.isFinite(value) || value < 0 || value > 50) {
-      showToast("Spine gutter must be 0–50 mm.");
+    if (!Number.isFinite(value) || value < 0 || value > 254) {
+      showToast("Spine gutter must be 0–254 mm.");
       syncPrintControls();
       return;
     }

@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v14-hebrew-print-parity";
+const CACHE = "private-reader-shell-v15-print-controls-parity";
 const SHELL = [
   "./",
   "./index.html",

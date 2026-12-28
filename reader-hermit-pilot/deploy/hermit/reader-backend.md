@@ -166,7 +166,9 @@ service, its database, its relay routes, or its traffic. Keep the existing
 endpoint live while the Hermit image is tested in a separate disposable lab.
 The isolated smoke above is a lab rehearsal. It does not switch the deployed
 service or establish production readiness. The image build by itself is not a
-production deployment.
+production deployment. The gated, Tailscale-only maintenance-window and
+rollback sequence is in the [Hermit cutover runbook](../../../docs/hermit-cutover-runbook.md);
+it is a review draft, not approval to change the live route.
 
 On 2026-12-28, the pinned v12 guest and snapshot were exercised under the
 published systemd pilot units with root-owned disposable `/tmp` state. The
@@ -246,7 +248,8 @@ Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
 guest certificate/key lifecycle; that behavior is not supplied by this image.
 
-No production cutover procedure is currently provided. Keep Asterinas serving
+The [Tailscale-only cutover runbook](../../../docs/hermit-cutover-runbook.md)
+is a review draft, not a verified production procedure. Keep Asterinas serving
 its existing production traffic. The v14 `:29443` HTTPS route is a separate
 tailnet pilot, not a production cutover. Do not expose a public route until the
 following artifacts exist, are reviewed, and have been exercised in a

@@ -121,7 +121,7 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v14-hebrew-print-parity";/u.test(serviceWorkerSource);
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v15-print-controls-parity";/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
@@ -141,6 +141,77 @@ async function run() {
       transliterationCantillation: false
     });
     reader.renderPassage();
+    const lineSpacingControl = doc.getElementById("lineSpacing");
+    const lineSpacingRangeMatchesAndroid = lineSpacingControl.min === "1.25" &&
+      lineSpacingControl.max === "2.65" && lineSpacingControl.step === "0.01";
+    const previousLineSpacing = reader.state.settings.lineSpacing;
+    const savedDisplaySettings = () => JSON.parse(win.localStorage.getItem("private-reader.display-settings.v1") || "{}");
+    lineSpacingControl.value = "1.26";
+    lineSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const lineSpacingHundredthPersists = Math.abs(reader.state.settings.lineSpacing - 1.26) < 0.0001 &&
+      Math.abs(savedDisplaySettings().lineSpacing - 1.26) < 0.0001;
+    lineSpacingControl.value = String(previousLineSpacing);
+    lineSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const androidPaperSizes = {
+      letter: [215.9, 279.4], legal: [215.9, 355.6], tabloid: [279.4, 431.8],
+      a3: [297, 420], a4: [210, 297], a5: [148, 210], b5: [176, 250], executive: [184.15, 266.7]
+    };
+    const printPaperControl = doc.getElementById("printPaper");
+    const paperOptions = [...printPaperControl.options].map(option => option.value);
+    const printPaperOptionsMatchAndroid = JSON.stringify(paperOptions) ===
+      JSON.stringify(["letter", "legal", "tabloid", "a3", "a4", "a5", "b5", "executive", "custom"]);
+    const printPaperDimensionsMatchAndroid = Object.entries(androidPaperSizes).every(([paper, expected]) => {
+      const dimensions = reader.printDimensions({ ...reader.state.printSettings, paper, orientation: "portrait" });
+      return Math.abs(dimensions.width - expected[0]) < 0.05 && Math.abs(dimensions.height - expected[1]) < 0.05;
+    });
+    const savedPrintSettings = () => JSON.parse(win.localStorage.getItem("private-reader.print-settings.v1") || "{}");
+    printPaperControl.value = "tabloid";
+    printPaperControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const printPaperSelectionPersists = reader.state.printSettings.paper === "tabloid" && savedPrintSettings().paper === "tabloid";
+    printPaperControl.value = "letter";
+    printPaperControl.dispatchEvent(new Event("change", { bubbles: true }));
+
+    const marginControls = ["printMarginTop", "printMarginBottom", "printMarginInside", "printMarginOutside"]
+      .map(id => doc.getElementById(id));
+    const printBoundsMatchAndroid = marginControls.every(control => control.max === "254") &&
+      doc.getElementById("printGutter").max === "254";
+    const topMarginControl = doc.getElementById("printMarginTop");
+    topMarginControl.value = "254";
+    topMarginControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const margin254Persists = reader.state.printSettings.margins.top === 254 && savedPrintSettings().margins.top === 254;
+    topMarginControl.value = "12";
+    topMarginControl.dispatchEvent(new Event("change", { bubbles: true }));
+    topMarginControl.value = "255";
+    topMarginControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const marginAbove254Rejected = reader.state.printSettings.margins.top === 12 && topMarginControl.value === "12" &&
+      doc.getElementById("toast").textContent.includes("0–254 mm");
+
+    const gutterControl = doc.getElementById("printGutter");
+    gutterControl.value = "254";
+    gutterControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const gutter254Persists = reader.state.printSettings.gutterMm === 254 && savedPrintSettings().gutterMm === 254;
+    gutterControl.value = "0";
+    gutterControl.dispatchEvent(new Event("change", { bubbles: true }));
+    gutterControl.value = "255";
+    gutterControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const gutterAbove254Rejected = reader.state.printSettings.gutterMm === 0 && gutterControl.value === "0" &&
+      doc.getElementById("toast").textContent.includes("0–254 mm");
+
+    const clampedPrintSettings = reader.normalizePrintSettings({
+      paper: "a3", margins: { top: 500, bottom: 300, inside: 255, outside: 254 }, gutterMm: 999
+    });
+    const printSettingsClampAt254 = Object.values(clampedPrintSettings.margins).every(value => value === 254) &&
+      clampedPrintSettings.gutterMm === 254;
+    const restorablePrintSettings = JSON.parse(JSON.stringify(reader.state.printSettings));
+    reader.state.printSettings = reader.normalizePrintSettings({
+      ...restorablePrintSettings, paper: "custom", customWidth: 100, customHeight: 100,
+      margins: { top: 30, bottom: 30, inside: 20, outside: 20 }, gutterMm: 10
+    });
+    const printGeometryStillFailsClosed = reader.validatePrintLayout().error?.includes("leave at least 50 mm") === true;
+    reader.state.printSettings = restorablePrintSettings;
+    reader.syncPrintControls();
+
     const passage = doc.getElementById("passageContent");
     const narrowWidth = passage.clientWidth;
     const anchorBeforeRow = passage.querySelectorAll(".verse-row")[4];
@@ -402,6 +473,10 @@ async function run() {
     const result = {
       ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         screenLinePairsExact &&
+        lineSpacingRangeMatchesAndroid && lineSpacingHundredthPersists &&
+        printPaperOptionsMatchAndroid && printPaperDimensionsMatchAndroid && printPaperSelectionPersists &&
+        printBoundsMatchAndroid && margin254Persists && marginAbove254Rejected && gutter254Persists &&
+        gutterAbove254Rejected && printSettingsClampAt254 && printGeometryStillFailsClosed &&
         hebrewCompressionControlsPresent && hebrewCompressionZeroLimitNoSqueeze &&
         hebrewCompressionMaximum65Capped && hebrewCompressionUncheckedUnlimited && hebrewCompressionChangesPersist &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
@@ -413,6 +488,20 @@ async function run() {
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
+      controlParity: {
+        lineSpacingRangeMatchesAndroid,
+        lineSpacingHundredthPersists,
+        printPaperOptionsMatchAndroid,
+        printPaperDimensionsMatchAndroid,
+        printPaperSelectionPersists,
+        printBoundsMatchAndroid,
+        margin254Persists,
+        marginAbove254Rejected,
+        gutter254Persists,
+        gutterAbove254Rejected,
+        printSettingsClampAt254,
+        printGeometryStillFailsClosed
+      },
       hebrewCompression: {
         controlsPresent: hebrewCompressionControlsPresent,
         zeroLimitScale: zeroLimitScale,
@@ -476,7 +565,7 @@ def main() -> int:
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; } };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

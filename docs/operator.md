@@ -33,7 +33,8 @@ procedure: a freeze, state-transfer, route-switch, and rollback sequence has
 not been documented or verified. Keep Asterinas serving production until the
 acceptance gates pass and an operator runbook is reviewed and rehearsed; the
 existence of a Hermit build target does not mean the deployed service has been
-switched.
+switched. The gated Tailscale-only sequence and its stop conditions are in the
+[Hermit cutover runbook](hermit-cutover-runbook.md).
 
 Local management is authenticated with the installed operator key. Keep the dashboard socket private. Only the trusted proxy may supply identity headers. Keep backups, site configuration, the signing root, management seed, encrypted pending codes, invite vault key, service identity and state disk outside the repository and Nix store. Protect the Android signing key separately.
 
@@ -43,16 +44,15 @@ For an existing offline Asterinas deployment, make a consistent backup during
 planned downtime and verify the backup hashes before migration. The
 [offline migration helper](../headscale_mini/operator/src/bin/reader-enable-live.rs)
 pins the management public key. Run it only against an offline copy under a
-private directory; it does not stop or start system services. For a Hermit
-production cutover, no freeze, stop, state-transfer, verification, route-switch,
-or rollback procedure is currently provided. Do not direct production traffic
-to Hermit on the basis of the build or lab smoke alone. Before a future cutover,
-write and rehearse a single-writer plan that covers the state and keys to move,
-the exact traffic route, health checks, and recovery without restoring stale
-credentials; the [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
-lists the missing evidence and deployment inputs. A parallel Hermit rehearsal
-must use disposable state and different onion and WireGuard identities. Never
-run two guests with the same live state or service identity.
+private directory; it does not stop or start system services. A Hermit
+Tailscale-only cutover runbook is drafted, but its freeze, stop, state-transfer,
+verification, route-switch and rollback steps have not been exercised. Do not
+direct production traffic to Hermit on the basis of the build or lab smoke
+alone. Review and rehearse the [Hermit cutover runbook](hermit-cutover-runbook.md)
+and close the blockers in the [Hermit backend guide](../reader-hermit-pilot/deploy/hermit/reader-backend.md)
+before a future route change. A parallel Hermit rehearsal must use disposable
+state and different onion and WireGuard identities. Never run two guests with
+the same live state or service identity.
 
 After new invitations or revocations have been accepted, rolling the registry
 back to an old backup can revive spent credentials. Preserve the current
