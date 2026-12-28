@@ -322,6 +322,61 @@ async function run() {
     lineSpacingControl.value = String(previousLineSpacing);
     lineSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
 
+    const columnSpacingControl = doc.getElementById("columnSpacing");
+    const columnSpacingRangeMatchesAndroid = columnSpacingControl.min === "0" &&
+      columnSpacingControl.max === "32" && columnSpacingControl.step === "1";
+    const previousColumnSpacing = reader.state.settings.columnSpacing;
+    columnSpacingControl.value = "23";
+    columnSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const columnSpacingPersistence = reader.state.settings.columnSpacing === 23 &&
+      savedDisplaySettings().columnSpacing === 23 &&
+      win.getComputedStyle(doc.documentElement).getPropertyValue("--column-gap").trim() === "23px" &&
+      reader.getLastLayoutRequest()?.options?.column_gap_dp === 23;
+    columnSpacingControl.value = String(previousColumnSpacing);
+    columnSpacingControl.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const originalAppearance = JSON.parse(JSON.stringify(reader.state.settings.appearance));
+    const originalDisplaySettingsJson = win.localStorage.getItem("private-reader.display-settings.v1");
+    const appearancePalette = () => ["--background", "--ink", "--accent", "--marker"]
+      .map(property => win.getComputedStyle(doc.documentElement).getPropertyValue(property).trim()).join("|");
+    const originalAppearancePalette = appearancePalette();
+    doc.getElementById("appearanceEnabled").checked = false;
+    doc.getElementById("appearanceEnabled").dispatchEvent(new Event("change", { bubbles: true }));
+    const appearanceProfileControl = doc.getElementById("appearanceProfile");
+    appearanceProfileControl.value = "1";
+    appearanceProfileControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const appearanceTextControl = doc.getElementById("appearanceText");
+    appearanceTextControl.checked = true;
+    appearanceTextControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const appearanceHueControl = doc.getElementById("appearanceHue");
+    appearanceHueControl.value = "210";
+    appearanceHueControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const appearanceWhitenessControl = doc.getElementById("appearanceWhiteness");
+    appearanceWhitenessControl.value = "58.5";
+    appearanceWhitenessControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const appearanceTemperatureControl = doc.getElementById("appearanceTemperature");
+    appearanceTemperatureControl.value = "5000";
+    appearanceTemperatureControl.dispatchEvent(new Event("input", { bubbles: true }));
+    const storedAppearance = savedDisplaySettings().appearance;
+    const storedNightProfile = storedAppearance?.profiles?.[1];
+    const appearanceProfilePersists = storedAppearance?.selected === 1 &&
+      storedAppearance?.enabled === false && storedNightProfile?.background === false &&
+      storedNightProfile?.hue === 210 && storedNightProfile?.whiteness === 0.585 &&
+      storedNightProfile?.position === reader.state.settings.appearance.profiles[1].position;
+    const appearanceTextTargetApplied = reader.state.settings.theme === "dark" &&
+      win.getComputedStyle(doc.documentElement).colorScheme === "dark" &&
+      appearancePalette() !== originalAppearancePalette;
+    const appearanceBackgroundControl = doc.getElementById("appearanceBackground");
+    appearanceBackgroundControl.checked = true;
+    appearanceBackgroundControl.dispatchEvent(new Event("change", { bubbles: true }));
+    const appearanceBackgroundTargetApplied = reader.state.settings.appearance.profiles[1].background === true &&
+      reader.state.settings.theme === "light" &&
+      win.getComputedStyle(doc.documentElement).colorScheme === "light";
+    reader.state.settings.appearance = originalAppearance;
+    if (originalDisplaySettingsJson === null) win.localStorage.removeItem("private-reader.display-settings.v1");
+    else win.localStorage.setItem("private-reader.display-settings.v1", originalDisplaySettingsJson);
+    reader.applyReaderSettings();
+
     const menuSizeControl = doc.getElementById("menuSize");
     const menuSizeRangeMatchesAndroid = menuSizeControl.min === "85" &&
       menuSizeControl.max === "125" && menuSizeControl.step === "5";
@@ -775,6 +830,8 @@ async function run() {
         printFontPlannerMapping &&
         screenLinePairsExact &&
         lineSpacingRangeMatchesAndroid && lineSpacingHundredthPersists &&
+        columnSpacingRangeMatchesAndroid && columnSpacingPersistence &&
+        appearanceProfilePersists && appearanceTextTargetApplied && appearanceBackgroundTargetApplied &&
         menuSizeRangeMatchesAndroid && menuSizeUpperBoundPersists && menuSizeLowerBoundPersists &&
         menuSizeRestoresFromSaved && menuSizeLeavesReaderTextUnchanged &&
         settingsFormFitsAtMaximum && settingsFormFitsAtMinimum &&
@@ -826,6 +883,11 @@ async function run() {
       controlParity: {
         lineSpacingRangeMatchesAndroid,
         lineSpacingHundredthPersists,
+        columnSpacingRangeMatchesAndroid,
+        columnSpacingPersistence,
+        appearanceProfilePersists,
+        appearanceTextTargetApplied,
+        appearanceBackgroundTargetApplied,
         menuSizeRangeMatchesAndroid,
         menuSizeUpperBoundPersists,
         menuSizeRestoresFromSaved,

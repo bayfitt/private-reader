@@ -278,10 +278,11 @@ copy remains available.
 
 The v19 PWA fixture passed for Hebrew/transliteration pairing, English fitting,
 responsive anchor preservation, print-control suppression, page-bottom
-commentary with overflow continuation, and Android-matched settings. The later
-source update at commit `10f6805` adds full-viewport portrait/landscape reading
-checks and a service-worker cache-ownership regression test. It is published at
-branch head `0005bb7` but is not deployed; the live `:29443` route still reports
+commentary with overflow continuation, line/column spacing persistence, and
+appearance profile/color target behavior. The later source update at commit
+`10f6805` adds full-viewport portrait/landscape reading checks and a service-
+worker cache-ownership regression test. It is published on the public
+production-candidate branch but is not deployed; the live `:29443` route still reports
 `private-reader-shell-v19-menu-size`. The test stubs `window.print()` and
 reports `pdfCreated: false`; real print-preview pagination and printer output
 remain unverified. The exporter was built with Rust 1.99.1 and its locked test
