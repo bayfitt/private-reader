@@ -270,17 +270,22 @@ shell-only exporter verified all 3,783 shards, preserved the backend maps and
 non-shell object rows, and replaced exactly the 16 allowlisted PWA shell
 objects. The candidate tree is non-writable as required by Uhyve. Certificate-
 verified HTTPS returned 200 for `/reader/`; live `app.js`, `styles.css`,
-`sw.js`, and layout WASM hashes match the current source. The worker marker is
-`private-reader-shell-v19-menu-size`. The pilot target, guest, and proxy are
-active. Tailscale Serve mappings and the existing root and `:28443` routes
-were not changed. A private v18 environment rollback copy remains available.
+`sw.js`, and layout WASM hashes matched the v19 source at refresh time. The
+deployed worker marker is `private-reader-shell-v19-menu-size`. The pilot
+target, guest, and proxy are active. Tailscale Serve mappings and the existing
+root and `:28443` routes were not changed. A private v18 environment rollback
+copy remains available.
 
 The v19 PWA fixture passed for Hebrew/transliteration pairing, English fitting,
 responsive anchor preservation, print-control suppression, page-bottom
-commentary with overflow continuation, and Android-matched settings. The test
-stubs `window.print()` and reports `pdfCreated: false`; real print-preview
-pagination and printer output remain unverified. The exporter was built with
-Rust 1.99.1 and its locked test suite passed all 15 tests. No PDF was created.
+commentary with overflow continuation, and Android-matched settings. The later
+source update at commit `10f6805` adds full-viewport portrait/landscape reading
+checks and a service-worker cache-ownership regression test. It is published at
+branch head `0005bb7` but is not deployed; the live `:29443` route still reports
+`private-reader-shell-v19-menu-size`. The test stubs `window.print()` and
+reports `pdfCreated: false`; real print-preview pagination and printer output
+remain unverified. The exporter was built with Rust 1.99.1 and its locked test
+suite passed all 15 tests. No PDF was created.
 
 The five verified isolated backend gates were exercised with the v18 guest
 and snapshot: browser session contract, invite replay rejection, authenticated
