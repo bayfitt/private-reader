@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v17-rust-screen-layout";
+const CACHE = "private-reader-shell-v18-anchor-preserved";
 const SHELL = [
   "./",
   "./index.html",

@@ -164,7 +164,7 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v17-rust-screen-layout";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v18-anchor-preserved";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";

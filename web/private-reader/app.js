@@ -2584,7 +2584,15 @@ function rememberPassageViewportAnchor() {
 function reflowPassageForViewport() {
   updateReaderProgress();
   readerViewportResizePending = true;
-  const anchor = readerReflowAnchor || visiblePassageAnchor();
+  const rememberedAnchor = readerReflowAnchor;
+  const rememberedRow = rememberedAnchor?.reference
+    ? Array.from(el("passageContent")?.querySelectorAll(".verse-row") || [])
+      .find(row => row.dataset.reference === rememberedAnchor.reference)
+    : null;
+  const rememberedBounds = rememberedRow?.getBoundingClientRect();
+  const anchor = rememberedRow && rememberedBounds.bottom > 0 && rememberedBounds.top < window.innerHeight
+    ? { reference: rememberedAnchor.reference, top: rememberedBounds.top }
+    : visiblePassageAnchor();
   clearTimeout(readerReflowTimer);
   readerReflowTimer = window.setTimeout(() => {
     readerReflowTimer = 0;
@@ -2601,13 +2609,32 @@ function reflowPassageForViewport() {
 
     renderPassage();
     if (anchor?.reference) {
-      const next = Array.from(content.querySelectorAll(".verse-row"))
-        .find(row => row.dataset.reference === anchor.reference);
-      if (next) {
-        const scrollTop = window.scrollY;
-        const shift = next.getBoundingClientRect().top - anchor.top;
-        window.scrollTo({ top: Math.max(0, scrollTop + shift), behavior: "instant" });
-      }
+      const preserveAnchor = corrections => {
+        const next = Array.from(content.querySelectorAll(".verse-row"))
+          .find(row => row.dataset.reference === anchor.reference);
+        if (!next) {
+          readerViewportResizePending = false;
+          rememberPassageViewportAnchor();
+          return;
+        }
+        const top = next.getBoundingClientRect().top;
+        const shift = top - anchor.top;
+        if (Math.abs(shift) > 0.25 && corrections < 3) {
+          const scrollTop = window.scrollY;
+          const targetScrollTop = Math.max(0, scrollTop + shift);
+          if (Math.abs(targetScrollTop - scrollTop) > 0.25) {
+            window.scrollTo({ top: targetScrollTop, behavior: "instant" });
+          }
+          window.requestAnimationFrame(() => preserveAnchor(corrections + 1));
+          return;
+        }
+        readerReflowAnchor = { reference: anchor.reference, top };
+        window.requestAnimationFrame(() => {
+          if (readerReflowTimer === 0) readerViewportResizePending = false;
+        });
+      };
+      window.requestAnimationFrame(() => preserveAnchor(0));
+      return;
     }
     readerViewportResizePending = false;
     rememberPassageViewportAnchor();
