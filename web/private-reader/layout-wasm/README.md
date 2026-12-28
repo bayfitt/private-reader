@@ -8,8 +8,8 @@ claim parity with the separate native print planner.
 ## Build
 
 The build target is `wasm32-unknown-unknown`. This release artifact was built on
-Doran with Cargo 1.99.1 (`5f94df478`, 2026-08-27). Build from the repository
-root with:
+Doran with rustc 1.99.1 (`58cf8f9c3`, 2026-10-13) and Cargo 1.99.1
+(`5f94df478`, 2026-08-27). Build from the repository root with:
 
 ```sh
 cargo build --offline --locked --release --target wasm32-unknown-unknown \
