@@ -38,6 +38,50 @@ async fn main() -> Result<()> {
     let all_args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if all_args
         .first()
+        .is_some_and(|argument| argument.to_string_lossy() == "--refresh-pwa-shell-snapshot")
+    {
+        let mut args = all_args.into_iter().skip(1);
+        let Some(source) = args.next() else {
+            anyhow::bail!(
+                "usage: reader-snapshot-exporter --refresh-pwa-shell-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES]"
+            );
+        };
+        let Some(output) = args.next() else {
+            anyhow::bail!(
+                "usage: reader-snapshot-exporter --refresh-pwa-shell-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES]"
+            );
+        };
+        let max_shard_bytes = match args.next() {
+            Some(value) => value
+                .to_string_lossy()
+                .parse::<u64>()
+                .context("MAX_SHARD_BYTES must be an integer")?,
+            None => DEFAULT_MAX_SHARD_BYTES,
+        };
+        ensure!(args.next().is_none(), "too many command-line arguments");
+
+        let shell_entries = load_current_pwa_shell_objects()?;
+        let output = PathBuf::from(output);
+        let snapshot = refresh_snapshot_shell_with_pwa(
+            Path::new(&source),
+            &output,
+            max_shard_bytes,
+            shell_entries,
+        )?;
+        println!("archive={}", output.display());
+        println!("shards={}", snapshot.shard_count());
+        println!("max_shard_bytes={}", snapshot.max_shard_bytes());
+        for (name, count) in snapshot.table_counts() {
+            println!("{name}={count}");
+        }
+        let stats = snapshot.read_stats();
+        println!("verified_shard_loads={}", stats.shard_loads);
+        println!("verified_shard_bytes={}", stats.shard_bytes_read);
+        println!("largest_shard_bytes={}", stats.largest_shard_read);
+        return Ok(());
+    }
+    if all_args
+        .first()
         .is_some_and(|argument| argument.to_string_lossy() == "--refresh-pwa-snapshot")
     {
         let mut args = all_args.into_iter().skip(1);
@@ -120,7 +164,7 @@ async fn main() -> Result<()> {
     let mut args = all_args.into_iter();
     let Some(database) = args.next() else {
         anyhow::bail!(
-            "usage: reader-snapshot-exporter DATABASE OUTPUT_DIRECTORY [MAX_SHARD_BYTES] | reader-snapshot-exporter --repack-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES] | reader-snapshot-exporter --refresh-pwa-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES]"
+            "usage: reader-snapshot-exporter DATABASE OUTPUT_DIRECTORY [MAX_SHARD_BYTES] | reader-snapshot-exporter --repack-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES] | reader-snapshot-exporter --refresh-pwa-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES] | reader-snapshot-exporter --refresh-pwa-shell-snapshot SOURCE_SNAPSHOT OUTPUT_DIRECTORY [MAX_SHARD_BYTES]"
         );
     };
     let Some(output) = args.next() else {
@@ -188,6 +232,13 @@ fn load_current_pwa_objects() -> Result<PwaObjects> {
         "duplicate Private Reader deployment object path"
     );
     Ok(pwa_objects)
+}
+
+fn load_current_pwa_shell_objects() -> Result<Vec<RawEntry>> {
+    let web_root = std::env::var_os(PWA_WEB_ROOT_ENV)
+        .map(PathBuf::from)
+        .context("PRIVATE_READER_WEB_ROOT must point to the Private Reader web directory")?;
+    load_pwa_shell_objects(&web_root)
 }
 
 /// Repack a verified immutable snapshot with the current PWA deployment
@@ -274,6 +325,110 @@ fn repack_snapshot_with_pwa(
 /// Replace only the PWA-owned deployment objects in an immutable snapshot.
 /// This mode leaves every Reader/backend object outside the exact PWA route
 /// set byte-for-byte unchanged.
+fn refresh_snapshot_shell_with_pwa(
+    source_path: &Path,
+    output_path: &Path,
+    max_shard_bytes: u64,
+    mut shell_entries: Vec<RawEntry>,
+) -> Result<Snapshot> {
+    let source_path = source_path
+        .canonicalize()
+        .with_context(|| format!("resolve source snapshot {}", source_path.display()))?;
+    let output_candidate = canonicalize_future_path(output_path)?;
+    ensure!(
+        source_path != output_candidate,
+        "snapshot source and output must be different paths"
+    );
+    match std::fs::symlink_metadata(output_path) {
+        Ok(_) => anyhow::bail!("snapshot output already exists: {}", output_path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect snapshot output path"),
+    }
+    ensure!(
+        !output_candidate.starts_with(&source_path),
+        "snapshot output must be outside the source archive"
+    );
+
+    let source = Snapshot::open(&source_path)?;
+    source.verify_all_shards()?;
+    shell_entries.sort_by(|left, right| left.key.cmp(&right.key));
+    let expected_shell_keys = PWA_SHELL_OBJECTS
+        .iter()
+        .map(|(_, route)| route.as_bytes().to_vec())
+        .collect::<BTreeSet<_>>();
+    let supplied_shell_keys = shell_entries
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        shell_entries
+            .iter()
+            .all(|entry| is_pwa_shell_path(&entry.key)),
+        "PWA shell refresh object path is outside the managed shell routes"
+    );
+    ensure!(
+        supplied_shell_keys == expected_shell_keys
+            && supplied_shell_keys.len() == shell_entries.len(),
+        "PWA shell refresh must supply the exact allowlisted shell object set"
+    );
+
+    let source_object_count = snapshot_map_count(&source, MapId::Objects)?;
+    let source_shell_keys = source
+        .raw_rows(MapId::Objects)
+        .filter_map(|row| match row {
+            Ok(entry) if is_pwa_shell_path(&entry.key) => Some(Ok(entry.key)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        source_shell_keys == expected_shell_keys,
+        "source snapshot does not contain the exact PWA shell object set"
+    );
+    let expected_object_count = source_object_count
+        .checked_sub(source_shell_keys.len() as u64)
+        .and_then(|count| count.checked_add(shell_entries.len() as u64))
+        .context("PWA shell refresh object count overflow")?;
+
+    let expected_shell_entries = shell_entries.clone();
+    let mut builder = SnapshotBuilder::with_max_shard_bytes(output_path, max_shard_bytes)?;
+    for map in MapId::ALL {
+        if map == MapId::Objects {
+            let retained_source_objects = source.raw_rows(MapId::Objects).filter(|row| match row {
+                Ok(entry) => !is_pwa_shell_path(&entry.key),
+                Err(_) => true,
+            });
+            builder.add_map_for_random_reads(
+                map,
+                merge_object_entries(
+                    retained_source_objects,
+                    shell_entries.clone().into_iter().map(Ok),
+                ),
+            )?;
+        } else {
+            builder.add_map_for_random_reads(map, source.raw_rows(map))?;
+        }
+    }
+    builder.finish()?;
+
+    let output = Snapshot::open(output_path)?;
+    output.verify_all_shards()?;
+    verify_shell_refreshed_snapshot(
+        &source,
+        &output,
+        &expected_shell_entries,
+        expected_object_count,
+    )?;
+    Ok(output)
+}
+
+fn is_pwa_shell_path(key: &[u8]) -> bool {
+    let Ok(path) = std::str::from_utf8(key) else {
+        return false;
+    };
+    PWA_SHELL_OBJECTS.iter().any(|(_, route)| *route == path)
+}
+
 fn refresh_snapshot_with_pwa(
     source_path: &Path,
     output_path: &Path,
@@ -394,6 +549,70 @@ fn is_pwa_deployment_path(key: &[u8]) -> bool {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn verify_shell_refreshed_snapshot(
+    source: &Snapshot,
+    output: &Snapshot,
+    shell_entries: &[RawEntry],
+    expected_object_count: u64,
+) -> Result<()> {
+    for map in MapId::ALL {
+        let output_count = snapshot_map_count(output, map)?;
+        if map == MapId::Objects {
+            ensure!(
+                output_count == expected_object_count,
+                "refreshed object count differs from retained source plus current PWA shell"
+            );
+            verify_entry_streams_equal(
+                source.raw_rows(map).filter(|row| match row {
+                    Ok(entry) => !is_pwa_shell_path(&entry.key),
+                    Err(_) => true,
+                }),
+                output.raw_rows(map).filter(|row| match row {
+                    Ok(entry) => !is_pwa_shell_path(&entry.key),
+                    Err(_) => true,
+                }),
+                map,
+            )?;
+        } else {
+            let source_count = snapshot_map_count(source, map)?;
+            ensure!(
+                output_count == source_count,
+                "refreshed {} row count differs from source",
+                map.name()
+            );
+            verify_map_rows_equal(source, output, map)?;
+        }
+    }
+
+    let expected_shell_keys = shell_entries
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect::<BTreeSet<_>>();
+    let mut actual_shell_keys = BTreeSet::new();
+    for row in output.raw_rows(MapId::Objects) {
+        let row = row?;
+        if is_pwa_shell_path(&row.key) {
+            actual_shell_keys.insert(row.key);
+        }
+    }
+    ensure!(
+        actual_shell_keys == expected_shell_keys,
+        "refreshed snapshot contains stale or missing PWA shell objects"
+    );
+    for entry in shell_entries {
+        let path =
+            std::str::from_utf8(&entry.key).context("PWA shell object path is not valid UTF-8")?;
+        let (size, bytes) = output
+            .object(path)?
+            .with_context(|| format!("refreshed snapshot is missing PWA shell object {path}"))?;
+        ensure!(
+            usize::try_from(entry.order).ok() == Some(size) && bytes == entry.payload,
+            "refreshed snapshot PWA shell object differs from source asset {path}"
+        );
+    }
+    Ok(())
 }
 
 fn verify_refreshed_snapshot(
@@ -2406,6 +2625,89 @@ mod tests {
         assert!(output
             .object(&format!("/reader-data/library/{current_key}.json"))?
             .is_some());
+        for map in MapId::ALL {
+            if map != MapId::Objects {
+                verify_map_rows_equal(&source, &output, map)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_shell_refresh_preserves_private_reader_data_and_replaces_only_shell() -> Result<()>
+    {
+        let root = test_path("refresh-pwa-shell-only");
+        let source_path = root.join("source");
+        let output_path = root.join("output");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::fs::create_dir_all(&root)?;
+
+        let existing_key = "0123456789abcdef01234567";
+        let unexpected_new_key = "fedcba9876543210fedcba98";
+        let old_pwa = test_pwa_entries("old", &[existing_key]);
+        let current_pwa = test_pwa_entries("current", &[unexpected_new_key]);
+        let shell_entries = current_pwa
+            .iter()
+            .filter(|entry| is_pwa_shell_path(&entry.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let unrelated = RawEntry::new("/api/catalog.json", 7, [], b"catalog".to_vec());
+        let mut source_objects = old_pwa.clone();
+        source_objects.push(unrelated.clone());
+        build_snapshot_with_objects(&source_path, source_objects)?;
+
+        let source = Snapshot::open(&source_path)?;
+        let source_manifest_before = std::fs::read(source_path.join("manifest.bin"))?;
+        let source_object_count = snapshot_map_count(&source, MapId::Objects)?;
+        let output = refresh_snapshot_shell_with_pwa(
+            &source_path,
+            &output_path,
+            DEFAULT_MAX_SHARD_BYTES,
+            shell_entries.clone(),
+        )?;
+
+        assert_eq!(
+            std::fs::read(source_path.join("manifest.bin"))?,
+            source_manifest_before,
+            "shell refresh must leave the source snapshot unchanged"
+        );
+        assert_eq!(
+            snapshot_map_count(&output, MapId::Objects)?,
+            source_object_count,
+            "a shell refresh changes no private Reader data object count"
+        );
+        for object in old_pwa
+            .iter()
+            .filter(|object| !is_pwa_shell_path(&object.key))
+            .chain(std::iter::once(&unrelated))
+        {
+            let path = std::str::from_utf8(&object.key)?;
+            assert_eq!(
+                source.object(path)?,
+                output.object(path)?,
+                "non-shell object {path} must remain byte-identical"
+            );
+        }
+        for object in &shell_entries {
+            let path = std::str::from_utf8(&object.key)?;
+            assert_eq!(
+                output.object(path)?,
+                Some((object.order as usize, object.payload.clone())),
+                "new PWA shell object {path} must replace its prior value"
+            );
+        }
+        assert!(output
+            .object(&format!("/reader-data/library/{existing_key}.json"))?
+            .is_some());
+        assert!(output
+            .object(&format!("/reader-data/library/{unexpected_new_key}.json"))?
+            .is_none());
         for map in MapId::ALL {
             if map != MapId::Objects {
                 verify_map_rows_equal(&source, &output, map)?;

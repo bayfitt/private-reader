@@ -51,6 +51,26 @@ cargo run --locked \
 unset PRIVATE_READER_ASSETS_ROOT PRIVATE_READER_WEB_ROOT
 ```
 
+When only the browser shell changes and the pinned library data should stay
+exactly as-is, use the shell-only refresh mode instead. It replaces the
+allowlisted `/reader/*` files, verifies that all other snapshot objects and
+maps are preserved, and does not need the private assets directory:
+
+```sh
+export PRIVATE_READER_WEB_ROOT="$PWD/web/private-reader"
+cargo run --locked \
+  --manifest-path reader-hermit-pilot/reader-snapshot/exporter/Cargo.toml \
+  -- --refresh-pwa-shell-snapshot \
+  /srv/reader/snapshots/reader-current \
+  /srv/reader/snapshots/reader-shell-candidate
+unset PRIVATE_READER_WEB_ROOT
+sha256sum /srv/reader/snapshots/reader-shell-candidate/manifest.bin
+```
+
+Use a new output directory; the refresh never overwrites its source. When a
+shell release changes `sw.js`, increment its cache name so installed browsers
+download the refreshed static assets.
+
 Use paths for your deployment and a new output directory. Treat the exported
 snapshot as private Reader data: it contains the library pin manifest and
 metadata as well as the PWA shell. Mount that snapshot read-only for the

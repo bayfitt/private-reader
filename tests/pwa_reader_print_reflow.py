@@ -108,6 +108,8 @@ async function run() {
     const reader = app();
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
+    const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v12-print-font-readiness";/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
@@ -261,11 +263,12 @@ async function run() {
     const result = {
       ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
-        afterPrintClean && rejectedPrintCalls === successfulPrintCalls && sourceRowsRestored &&
+        serviceWorkerCacheRevised && afterPrintClean && rejectedPrintCalls === successfulPrintCalls && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize: win.scrollY, currentAnchor: reader.getReflowAnchor(), responsiveReflow, anchorPreserved },
       screenRowsExact,
       englishCompressionApplied,
+      serviceWorkerCacheRevised,
       print: { successfulPrintCalls, rejectedPrintCalls, pageCount: printPages.length, pages: printPages, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
       pdfCreated: false
     };
