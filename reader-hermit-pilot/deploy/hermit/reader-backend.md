@@ -244,24 +244,40 @@ unit. No host reboot or durable-volume restore was performed. Netac has no
 configured key file, so an operator must unlock it before the mount and pilot
 can start after reboot.
 
+The current v15 pilot snapshot has manifest SHA-256
+`5890b9778e4a0316fff5557e7a31bb166831aef1d4563e49eaafad11413be725`. The
+separate tailnet-only `:29443` route returned `/reader/` and `/reader/sw.js`
+with HTTP 200 and certificate verification enabled; the service worker reports
+`private-reader-shell-v15-print-controls-parity`. The v14 pilot and its five
+of 20 isolated acceptance gates described above are historical evidence, not
+v15 acceptance results. The v15 route check does not verify an authenticated
+PWA session or print dialog/PDF output.
+
+The deployed v15 pilot proxy keeps its Unix-socket listener in the host network
+namespace, and Tailscale Serve maps the tailnet route to that socket.
+`systemd-socket-activate` starts `ip netns exec reader-hermit-pilot
+systemd-socket-proxyd` for the upstream connection to the guest's HTTP port
+8081; only this upstream proxy enters the isolated guest namespace. This
+topology is verified for the pilot route, not for a production deployment.
+
 Tailscale Serve supplies the current tailnet HTTPS front end outside the guest.
 Moving TLS termination into Hermit would need a separate implementation and
 guest certificate/key lifecycle; that behavior is not supplied by this image.
 
 The [Tailscale-only cutover runbook](../../../docs/hermit-cutover-runbook.md)
 is a review draft, not a verified production procedure. Keep Asterinas serving
-its existing production traffic. The v14 `:29443` HTTPS route is a separate
+its existing production traffic. The v15 `:29443` HTTPS route is a separate
 tailnet pilot, not a production cutover. Do not expose a public route until the
 following artifacts exist, are reviewed, and have been exercised in a
 disposable rehearsal:
 
 | Required before a route change | Evidence the operator must provide | Current status |
 | --- | --- | --- |
-| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The probe used loopback TLS with a disposable test certificate and does not verify the live Tailscale certificate chain or actual PWA reading. Emulator install and standalone launch passed, while authenticated reading, print preview/output, physical phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
-| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | Tailnet HTTPS on the separate `:29443` pilot route returned 200 through the Unix-socket proxy with certificate verification. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
-| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v14 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
+| Full acceptance results | Results for every gate listed above, tied to the exact guest hash and snapshot manifest hash, including Android enrollment and revocation, host reboot and restore, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, PDF layout parity, fault recovery, and performance. | Five of 20 isolated gates passed against v14, including the opt-in Chrome Secure/HttpOnly cookie probe and synthetic guest-process restart with the same browser session; 15 gates remain unrun. The v15 pilot has shell-route evidence only, not an authenticated PWA session or print dialog/PDF result. The probe used loopback TLS with a disposable test certificate and does not verify the live PWA's authenticated screens. Emulator install and standalone launch passed, while authenticated reading, print preview/output, physical phone use, host reboot, volume restore, transport failover, fault recovery, and performance remain unverified. |
+| Host and HTTPS topology | Reviewed host addresses and ports, TAP/gateway/firewall setup, the guest HTTP upstream, and the exact Tailscale Serve mapping and health check. | The separate tailnet-only `:29443` v15 pilot route returned 200 for `/reader/` and `/reader/sw.js` with certificate verification; the worker marker is `private-reader-shell-v15-print-controls-parity`. The host-side Unix-socket listener is visible to `tailscaled`; only the upstream proxy enters the isolated guest network namespace. The v9 `:28443` route remained available. Host-specific mapping values are kept outside this public repository; no public route is configured. |
+| State and identity migration | An inventory of durable broker state, Arti identity, operator database and vault, pending operations, and snapshot inputs; a write-freeze procedure; a hashed backup; and a successful restore/import rehearsal with one writer. | Pilot state is root-owned on encrypted Netac and active in the v15 guest. A production identity inventory, backup/restore rehearsal, and stale-credential reconciliation are not complete. Do not share live state or service identities between guests. |
 | Host lifecycle and recovery | Reviewed service supervision, permissions, resource limits, restart and health policy, logs, disk capacity, backup cadence, and an operator-tested recovery path. | A mount-bound target is enabled under `srv-netac.mount`; target activation and the guest/proxy route are verified while the encrypted mount is active. Host reboot and volume restore remain untested, and Netac needs an operator unlock before the pilot can start. |
-| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | The previous v13 shell snapshot and manifest remain available, and the PWA-only rollback pair is recorded above. A full route rollback after credential changes and reconciliation of spent/revoked credentials are not rehearsed; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
+| Rollback and credential reconciliation | A rehearsed route rollback and a process for reconciling every invitation, spent serial, revocation, enrollment, and route update accepted after the backup point. | The previous v14 shell snapshot and manifest remain available, and the PWA-only rollback pair is recorded above. A full route rollback after credential changes and reconciliation of spent/revoked credentials are not rehearsed; see [operator recovery guidance](../../../docs/operator.md#operations-and-recovery). |
 
 This table is a list of blockers, not an executable migration procedure. Do not
 infer missing host addresses, keys, state paths, ports, commands, or firewall

@@ -22,10 +22,12 @@ does not configure a public Funnel.
   before checking those paths, then restarts after clean or failed exits with
   a five second delay and a systemd start limit. `RequiresMountsFor=` covers
   the current Nix, encrypted Netac, and temporary paths used by this pilot.
-- `reader-hermit-pilot-proxy.service` uses the verified
-  `systemd-socket-activate --listen=... systemd-socket-proxyd` pattern, bound
-  to a private mode-0700 runtime directory, and forwards to the guest's
-  verified HTTP port 8081.
+- `reader-hermit-pilot-proxy.service` creates its Unix listener in the host
+  namespace, which Tailscale Serve maps to the pilot route.
+  `systemd-socket-activate` then starts `ip netns exec reader-hermit-pilot
+  systemd-socket-proxyd`, which forwards to the guest's verified HTTP port 8081
+  from the isolated namespace. The listener stays under the root-owned
+  mode-0700 runtime directory.
 - `reader-hermit-pilot.target` starts the namespace, guest, and proxy when
   `srv-netac.mount` becomes active. Enabling this target under the mount keeps
   startup tied to successful volume unlock and mount, instead of starting the
@@ -96,8 +98,9 @@ mode 0700, required state files, manifest digest, file-map restrictions, and a
 single-writer lock.
 
 The namespace has no uplink, NAT, or default route. Tailnet HTTPS terminates on
-Debian and reaches the guest through the host's private Unix-socket proxy. This
-lab network does not provide outbound connectivity for Tor bootstrap.
+Debian and reaches the guest through a private Unix socket; only the proxy's
+upstream connection enters the isolated namespace. This lab network does not
+provide outbound connectivity for Tor bootstrap.
 
 
 ### v12 systemd and tailnet HTTPS rehearsal (2026-12-28)
