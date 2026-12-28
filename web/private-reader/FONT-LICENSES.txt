@@ -17,20 +17,14 @@ nameID 13: This Font Software is licensed under the SIL Open Font License, Versi
 nameID 14: http://scripts.sil.org/OFL
 
 trope-sans.ttf
-nameID 0: Copyright 2015 Google LLC. All Rights Reserved.
-nameID 1: Reader Sans Cantillation Anchored
-nameID 2: Regular
-nameID 6: ReaderSansCantillationAnchored-Regular
-nameID 13: This Font Software is licensed under the SIL Open Font License, Version 1.1. This Font Software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.
-nameID 14: http://scripts.sil.org/OFL
+Shared planner input: `assets/fonts/trope-sans.ttf` (font ID 2).
+Source inputs and the upstream attribution are recorded in `assets/fonts.json`.
+SHA-256: `15f39b370cb689f8cdcff7c4d2b2eeb2314c3a86275beced7efc47e316dcce0f`.
 
 trope-serif.ttf
-nameID 0: Copyright 2015 Google LLC. All Rights Reserved.
-nameID 1: Reader Serif Cantillation Anchored
-nameID 2: Regular
-nameID 6: ReaderSerifCantillationAnchored-Regular
-nameID 13: This Font Software is licensed under the SIL Open Font License, Version 1.1. This Font Software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.
-nameID 14: http://scripts.sil.org/OFL
+Shared planner input: `assets/fonts/trope-serif.ttf` (font ID 3).
+Source inputs and the upstream attribution are recorded in `assets/fonts.json`.
+SHA-256: `de97f5abb9a819ef1785dddc7274e1e4ba5ddd4e683d5cfb64f615686e2a83e2`.
 
 
 Noto packaging copyright and complete SIL OFL text:
@@ -209,6 +203,12 @@ by the GNU General Public License. If you modify this font,
 you may extend this exception to your version of the font,
 but you are not obligated to do so. If you do not wish to do so,
 delete this exception statement from your version.
+
+The PWA's `trope-sans.ttf` and `trope-serif.ttf` are byte-for-byte copies of
+the corresponding pinned Rust planner inputs. Their generated source inputs
+and attribution are recorded in the repository's `assets/fonts.json`; the
+GPL-2 text and this document's quoted embedding exception accompany them.
+The PWA and planner therefore use the same font bytes for those choices.
 
 Additional 0.2 font inputs: unmodified Debian Noto Serif and Noto Serif Hebrew.
 Pinned SHA-256 values for the bundled PWA font files are in fonts/SHA256SUMS.

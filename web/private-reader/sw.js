@@ -1,10 +1,11 @@
-const CACHE = "private-reader-shell-v15-print-controls-parity";
+const CACHE = "private-reader-shell-v17-rust-screen-layout";
 const SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./transliteration.wasm",
+  "./layout-wasm/reader_layout_wasm.wasm",
   "./manifest.webmanifest",
   "./icons/reader-native.png",
   "./fonts/hebrew.ttf",

@@ -179,6 +179,7 @@ fn measure(shape: &Shape) -> f32 {
 }
 
 const UNPAIRED_UNLIMITED_TARGET_SCALE: f32 = 0.35;
+const MIN_PAIRED_TRANSLITERATION_SCALE: f32 = 0.35;
 
 // Without mapped Hebrew words, an unlimited transliteration line still needs
 // a readable packing target. A single overlong word may shrink further below.
@@ -232,6 +233,24 @@ fn transliteration_scale(
     } else {
         Some(scale)
     }
+}
+
+/// Keep a mapped transliteration word on its matching Hebrew row. If the
+/// selected compression limit cannot fit that indivisible word, permit an
+/// emergency scale down to 35% of its natural width. `Flow::place` preserves
+/// that effective scale in `Placed::scale_x`; callers can compare it with
+/// `Options::minimum_transliteration_scale` and warn when the selected cap was
+/// exceeded. A word that needs more compression returns a layout error rather
+/// than creating an unmatched transliteration continuation row.
+fn paired_transliteration_scale(
+    width: f32,
+    available: f32,
+    options: &Options,
+    hebrew_fallback: bool,
+) -> Option<f32> {
+    let selected = transliteration_scale(width, available, options, hebrew_fallback, true, 1);
+    let scale = selected.unwrap_or_else(|| (available / width.max(0.01)).min(1.));
+    (scale.is_finite() && scale + 0.0001 >= MIN_PAIRED_TRANSLITERATION_SCALE).then_some(scale)
 }
 
 fn wrap_uncompressed(
@@ -559,13 +578,13 @@ impl Flow {
                         if widths[track] > 0. {
                             let width = get(track, lanes[track].range(first, end))?.width();
                             let fits = if track == 1 {
-                                transliteration_fits(
+                                paired_transliteration_scale(
                                     width,
                                     capacity(track, r),
                                     options,
                                     latin_fallback,
-                                    true,
                                 )
+                                .is_some()
                             } else {
                                 width <= capacity(track, r)
                             };
@@ -596,38 +615,24 @@ impl Flow {
             let mut expanded = Vec::with_capacity(rows.len());
             for (r, mut row) in rows.into_iter().enumerate() {
                 let Some(mut line) = row[1].take() else {
-                    expanded.push(row);
-                    continue;
+                    return Err(
+                        "A paired Hebrew row is missing its transliteration placement".into(),
+                    );
                 };
-                if let Some(scale) = transliteration_scale(
+                let Some(scale) = paired_transliteration_scale(
                     line.width(),
                     capacity(1, r),
                     options,
                     latin_fallback,
-                    true,
-                    1,
-                ) {
-                    line.scale = scale;
-                    row[1] = Some(line);
-                    expanded.push(row);
-                } else {
-                    let fragments = wrap_uncompressed(
-                        &line,
-                        if latin_fallback {
-                            c.hebrew_font
-                        } else {
-                            font(c, 1)
-                        },
-                        latin_fallback,
-                        f,
-                        c,
-                        capacity(1, r),
-                    )?;
-                    let mut fragments = fragments.into_iter();
-                    row[1] = fragments.next();
-                    expanded.push(row);
-                    expanded.extend(fragments.map(|line| [None, Some(line), None]));
-                }
+                ) else {
+                    return Err(
+                        "A paired transliteration word cannot fit at the minimum readable scale"
+                            .into(),
+                    );
+                };
+                line.scale = scale;
+                row[1] = Some(line);
+                expanded.push(row);
             }
             rows = expanded;
         }
@@ -890,6 +895,125 @@ impl Flow {
 mod tests {
     use super::*;
 
+    fn paired_long_word_case(
+        fonts: &Fonts,
+        transliteration_limit: Option<u8>,
+        width_ratio: f32,
+    ) -> (Result<Flow>, Options) {
+        let c = Layout {
+            width: 294.,
+            height: 640.,
+            size: 18.,
+            density: 1.,
+            face: 0,
+            trope: false,
+            hebrew_font: DEFAULT_HEBREW_FONT,
+            english_font: 1,
+            columns: [true, true, true],
+            theme: 0,
+        };
+        let hebrew = "אָב־בֵּן";
+        let transliteration = "extraordinaryreadingword";
+        let verse = Verse {
+            reference: "Book 1:1".into(),
+            hebrew: hebrew.into(),
+            plain: transliteration.into(),
+            display: transliteration.into(),
+            english: Some("and".into()),
+            h_words: vec![hebrew.into()],
+            l_plain: vec![transliteration.into()],
+            l_display: vec![transliteration.into()],
+            ..Verse::default()
+        };
+        let hebrew_width = measure(&fonts.shape(hebrew, c.hebrew_font, c.size, true).unwrap());
+        let transliteration_width = measure(
+            &fonts
+                .shape(transliteration, c.font(), c.size, false)
+                .unwrap(),
+        );
+        let options = Options {
+            transliteration_compression_limit: transliteration_limit,
+            ..Options::default()
+        };
+        let widths = [
+            hebrew_width * 1.25,
+            transliteration_width * width_ratio,
+            90.,
+        ];
+        (
+            Flow::new(&verse, 0, c, fonts, widths, Tail::default(), &options, None),
+            options,
+        )
+    }
+
+    fn paired_multiple_long_words_case(fonts: &Fonts) -> (Result<Flow>, Options, f32, f32) {
+        let c = Layout {
+            width: 294.,
+            height: 640.,
+            size: 18.,
+            density: 1.,
+            face: 0,
+            trope: false,
+            hebrew_font: DEFAULT_HEBREW_FONT,
+            english_font: 1,
+            columns: [true, true, true],
+            theme: 0,
+        };
+        let hebrew_words = ["אָב־בֵּן", "עוֹלָם"];
+        let transliteration_word = "extraordinaryreadingword";
+        let hebrew = hebrew_words.join(" ");
+        let transliterations = vec![transliteration_word, transliteration_word];
+        let latin = transliterations.join(" ");
+        let verse = Verse {
+            reference: "Book 1:1".into(),
+            hebrew: hebrew.clone(),
+            plain: latin.clone(),
+            display: latin,
+            english: Some("and made".into()),
+            h_words: hebrew_words.into_iter().map(str::to_owned).collect(),
+            l_plain: transliterations
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect(),
+            l_display: transliterations
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect(),
+            ..Verse::default()
+        };
+        let hebrew_width = measure(&fonts.shape(&hebrew, c.hebrew_font, c.size, true).unwrap());
+        let transliteration_width = measure(
+            &fonts
+                .shape(transliteration_word, c.font(), c.size, false)
+                .unwrap(),
+        );
+        let combined_transliteration_width = measure(
+            &fonts
+                .shape(&transliterations.join(" "), c.font(), c.size, false)
+                .unwrap(),
+        );
+        let options = Options {
+            transliteration_compression_limit: None,
+            ..Options::default()
+        };
+        let paired_widths = [hebrew_width * 1.25, transliteration_width * 0.50, 200.];
+        (
+            Flow::new(
+                &verse,
+                0,
+                c,
+                fonts,
+                paired_widths,
+                Tail::default(),
+                &options,
+                None,
+            ),
+            options,
+            transliteration_width,
+            combined_transliteration_width,
+        )
+    }
+
     #[test]
     fn trailing_latin_continuation_closes_the_line_for_the_next_verse() {
         let fonts = Fonts::load().unwrap();
@@ -998,5 +1122,82 @@ mod tests {
             ..Options::default()
         };
         assert!(!transliteration_fits(101., 100., &options, false, false));
+    }
+
+    #[test]
+    fn paired_long_transliteration_stays_on_its_hebrew_row_under_zero_and_capped_limits() {
+        let fonts = Fonts::load().unwrap();
+        for limit in [Some(0), Some(35)] {
+            let (flow, options) = paired_long_word_case(&fonts, limit, 0.50);
+            let flow = flow.expect("word fits above the paired emergency floor");
+            assert_eq!(flow.rows.len(), 1);
+            let row = &flow.rows[0];
+            assert!(row[0].is_some(), "Hebrew stays on the paired row");
+            assert!(row[1].is_some(), "transliteration stays on the paired row");
+            assert!(row[2].is_some(), "English stays on the shared row");
+
+            let scale = row[1].as_ref().unwrap().scale;
+            assert!(scale >= MIN_PAIRED_TRANSLITERATION_SCALE);
+            assert!(
+                scale < options.minimum_transliteration_scale(),
+                "effective scale {scale} should signal an override of limit {limit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paired_long_transliteration_errors_below_the_readable_scale_floor() {
+        let fonts = Fonts::load().unwrap();
+        for limit in [Some(0), None] {
+            let (flow, _) = paired_long_word_case(&fonts, limit, 0.25);
+            let error = flow.err().expect("unfit word is rejected instead of split");
+            assert!(error.contains("minimum readable scale"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unlimited_transliteration_splits_at_paired_boundary_before_readable_floor() {
+        let fonts = Fonts::load().unwrap();
+        let (flow, _, single_width, combined_width) = paired_multiple_long_words_case(&fonts);
+        let available = single_width * 0.50;
+        assert!(single_width * MIN_PAIRED_TRANSLITERATION_SCALE <= available);
+        assert!(combined_width * MIN_PAIRED_TRANSLITERATION_SCALE > available);
+
+        let flow = flow.expect("two shorter mapped pairs fit above the readable floor");
+        assert_eq!(flow.rows.len(), 2);
+        for row in &flow.rows {
+            assert!(row[0].is_some(), "Hebrew remains on each paired row");
+            assert!(
+                row[1].is_some(),
+                "transliteration remains on each paired row"
+            );
+            assert!(row[2].is_some(), "English remains on each shared row");
+            let scale = row[1].as_ref().unwrap().scale;
+            assert!(scale >= MIN_PAIRED_TRANSLITERATION_SCALE && scale < 1.0);
+        }
+        assert!(flow.rows[0][0]
+            .as_ref()
+            .unwrap()
+            .shape
+            .text
+            .contains("אָב־בֵּן"));
+        assert!(flow.rows[0][1]
+            .as_ref()
+            .unwrap()
+            .shape
+            .text
+            .contains("extraordinaryreadingword"));
+        assert!(flow.rows[1][0]
+            .as_ref()
+            .unwrap()
+            .shape
+            .text
+            .contains("עוֹלָם"));
+        assert!(flow.rows[1][1]
+            .as_ref()
+            .unwrap()
+            .shape
+            .text
+            .contains("extraordinaryreadingword"));
     }
 }

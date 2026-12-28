@@ -78,7 +78,7 @@
   --line-scale: 1.85;
   --column-gap: 10px;
   --hebrew-scale: 1;
-  --font-hebrew: "Reader Hebrew Sans", "Noto Sans Hebrew", sans-serif;
+  --font-hebrew: "Reader Ezra SIL SR", "Noto Serif Hebrew", serif;
   --font-english: "Reader Sans", Arial, sans-serif;
   --font-transliteration: "Reader Trope Sans", "Reader Sans", Arial, sans-serif;
   font-family: Roboto, "Noto Sans Hebrew", Arial, sans-serif;

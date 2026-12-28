@@ -649,6 +649,7 @@ function blendColor(from, to, amount) {
 }
 
 function applyReaderSettings() {
+  if (!["ezra", "ezra-regular"].includes(state.settings.hebrewFont)) state.settings.hebrewFont = "ezra";
   state.showHebrew = Boolean(state.settings.columnMask & 1);
   state.showTransliteration = Boolean(state.settings.columnMask & 2);
   state.showEnglish = Boolean(state.settings.columnMask & 4);
@@ -681,14 +682,27 @@ function applyReaderSettings() {
     "ezra-regular": '"Reader Ezra SIL", "Noto Serif Hebrew", serif'
   };
   const englishFaces = { sans: '"Reader Sans", Arial, sans-serif', serif: '"Reader Serif", Georgia, serif' };
-  const transliterationFaces = {
-    "trope-sans": '"Reader Trope Sans", "Reader Sans", Arial, sans-serif',
-    "trope-serif": '"Reader Trope Serif", "Reader Serif", Georgia, serif',
-    regular: '"Reader Sans", Arial, sans-serif'
-  };
+  const tropeActive = state.settings.transliterationCantillation && state.settings.transliterationFont !== "regular";
+  const transliterationSerif = state.settings.transliterationFont === "trope-serif";
+  const transliterationFace = tropeActive
+    ? (transliterationSerif ? '"Reader Trope Serif", "Reader Serif", Georgia, serif' : '"Reader Trope Sans", "Reader Sans", Arial, sans-serif')
+    : (transliterationSerif ? '"Reader Serif", Georgia, serif' : '"Reader Sans", Arial, sans-serif');
+  const hebrewFontSelect = el("hebrewFont");
+  if (hebrewFontSelect) {
+    for (const option of hebrewFontSelect.options) {
+      if (!["ezra", "ezra-regular"].includes(option.value)) {
+        option.disabled = true;
+        option.hidden = true;
+      } else {
+        option.disabled = false;
+        option.hidden = false;
+        option.textContent = option.value === "ezra" ? "Ezra SIL SR" : "Ezra SIL";
+      }
+    }
+  }
   root.style.setProperty("--font-hebrew", hebrewFaces[state.settings.hebrewFont]);
   root.style.setProperty("--font-english", englishFaces[state.settings.englishFont]);
-  root.style.setProperty("--font-transliteration", transliterationFaces[state.settings.transliterationFont]);
+  root.style.setProperty("--font-transliteration", transliterationFace);
   root.style.colorScheme = light ? "light" : "dark";
   state.settings.theme = light ? "light" : "dark";
   state.activeAppearanceIndex = activeProfileIndex;
@@ -836,14 +850,13 @@ function printPresetSettings(value = state.printSettings) {
 }
 
 function printFontFamilies(fontFamily = state.printSettings.fontFamily) {
-  return fontFamily === "serif" ? {
-    hebrew: '"Reader Hebrew Serif", "Noto Serif Hebrew", serif',
-    transliteration: '"Reader Trope Serif", "Reader Serif", Georgia, serif',
-    english: '"Reader Serif", Georgia, serif'
-  } : {
-    hebrew: '"Reader Hebrew Sans", "Noto Sans Hebrew", sans-serif',
-    transliteration: '"Reader Trope Sans", "Reader Sans", Arial, sans-serif',
-    english: '"Reader Sans", Arial, sans-serif'
+  const serif = fontFamily === "serif";
+  return {
+    hebrew: '"Reader Ezra SIL SR", "Noto Serif Hebrew", serif',
+    transliteration: state.settings.transliterationCantillation
+      ? (serif ? '"Reader Trope Serif", "Reader Serif", Georgia, serif' : '"Reader Trope Sans", "Reader Sans", Arial, sans-serif')
+      : (serif ? '"Reader Serif", Georgia, serif' : '"Reader Sans", Arial, sans-serif'),
+    english: serif ? '"Reader Serif", Georgia, serif' : '"Reader Sans", Arial, sans-serif'
   };
 }
 
@@ -2071,6 +2084,7 @@ async function openSection(index) {
   el("readerStatus").hidden = false;
   setReaderControls();
   try {
+    await loadLayoutPlanner();
     state.activeRows = await fetchVerifiedSection(state.activeWork.metadata, index);
     el("readerStatus").textContent = "";
     el("readerStatus").hidden = true;
@@ -2082,6 +2096,14 @@ async function openSection(index) {
     saveLastLocation(state.activeWork.pin.title, index);
     window.scrollTo({ top: 0, behavior: "instant" });
   } catch (error) {
+    if (error instanceof ReaderError && error.kind === "layout") {
+      el("passageContent").replaceChildren();
+      el("readerStatus").textContent = error.message;
+      el("readerStatus").hidden = false;
+      state.activeRows = [];
+      syncPrintControls();
+      return;
+    }
     el("readerStatus").textContent = "";
     el("readerStatus").hidden = true;
     if (isSessionError(error)) {
@@ -2801,19 +2823,6 @@ function appendVerseMarker(target, value) {
   target.append(marker);
 }
 
-function appendVerseText(target, source, marker, leading, isTransliteration = false) {
-  if (leading) {
-    appendVerseMarker(target, marker);
-    target.append(document.createTextNode("\u00a0"));
-  }
-  if (isTransliteration) target.append(document.createTextNode(source));
-  else appendSafeSource(target, source);
-  if (!leading) {
-    target.append(document.createTextNode("\u00a0"));
-    appendVerseMarker(target, marker);
-  }
-}
-
 function sourceWordTexts(source) {
   return sourceWordParts(source).map(sourceWordValue);
 }
@@ -2860,445 +2869,640 @@ function sourceWordValue(parts) {
   return parts.map(part => part.text).join("");
 }
 
-function appendSourceWord(target, parts, withSpace) {
-  if (withSpace) target.append(document.createTextNode(" "));
-  for (const part of parts || []) {
+const LAYOUT_WASM_URL = "./layout-wasm/reader_layout_wasm.wasm";
+const MAX_LAYOUT_INPUT_BYTES = 4_000_000;
+const MAX_LAYOUT_OUTPUT_BYTES = 8_000_000;
+const LAYOUT_UNAVAILABLE_MESSAGE = "The shared Reader layout engine is unavailable. Refresh this page; if it still fails, contact your Reader service operator.";
+let layoutPlannerApi = null;
+let layoutPlannerPromise = null;
+let lastPassageLayoutPlan = null;
+let lastPassageLayoutRequest = null;
+
+async function instantiateLayoutPlanner(bytes) {
+  try {
+    // The planner is larger than Chrome's synchronous main-thread compile
+    // limit. Compile asynchronously so initialization remains supported on
+    // mobile browsers without weakening the fail-closed interface checks.
+    const module = await WebAssembly.compile(bytes);
+    const instance = await WebAssembly.instantiate(module, {});
+    const api = instance.exports;
+    if (!(api.memory instanceof WebAssembly.Memory) || typeof api.reader_alloc !== "function" ||
+        typeof api.reader_dealloc !== "function" || typeof api.reader_layout !== "function") {
+      throw new Error("The shared layout module exports an unsupported interface.");
+    }
+    layoutPlannerApi = api;
+    return api;
+  } catch (error) {
+    throw new ReaderError(LAYOUT_UNAVAILABLE_MESSAGE, error, "layout");
+  }
+}
+
+async function loadLayoutPlanner() {
+  if (layoutPlannerApi) return layoutPlannerApi;
+  if (!layoutPlannerPromise) {
+    layoutPlannerPromise = requestBytes(new URL(LAYOUT_WASM_URL, location.href).href, {
+      accept: "application/wasm",
+      limit: 12_000_000,
+      timeout: 30_000
+    }).then(instantiateLayoutPlanner).catch(error => {
+      layoutPlannerPromise = null;
+      if (error instanceof ReaderError && error.kind === "layout") throw error;
+      throw new ReaderError(LAYOUT_UNAVAILABLE_MESSAGE, error, "layout");
+    });
+  }
+  return layoutPlannerPromise;
+}
+
+function runLayoutPlanner(request) {
+  const api = layoutPlannerApi;
+  if (!api) throw new ReaderError(LAYOUT_UNAVAILABLE_MESSAGE, undefined, "layout");
+  const input = transliterationEncoder.encode(JSON.stringify(request));
+  if (!input.length || input.length > MAX_LAYOUT_INPUT_BYTES) {
+    throw new ReaderError("This section is too large for the shared Reader layout engine.", undefined, "layout");
+  }
+  const inputPtr = api.reader_alloc(input.length);
+  if (!inputPtr) throw new ReaderError("The shared Reader layout engine could not allocate its input.", undefined, "layout");
+  let packed = 0n;
+  try {
+    new Uint8Array(api.memory.buffer, inputPtr, input.length).set(input);
+    packed = api.reader_layout(inputPtr, input.length);
+  } catch (error) {
+    throw new ReaderError("The shared Reader layout engine could not plan this section.", error, "layout");
+  } finally {
+    api.reader_dealloc(inputPtr, input.length);
+  }
+  if (typeof packed !== "bigint" || packed === 0n) {
+    throw new ReaderError("The shared Reader layout engine returned no plan.", undefined, "layout");
+  }
+  const outputPtr = Number(packed & 0xffffffffn);
+  const outputLength = Number(packed >> 32n);
+  if (!outputPtr || !outputLength || outputLength > MAX_LAYOUT_OUTPUT_BYTES ||
+      outputPtr + outputLength > api.memory.buffer.byteLength) {
+    throw new ReaderError("The shared Reader layout engine returned an invalid plan buffer.", undefined, "layout");
+  }
+  let result;
+  try {
+    result = JSON.parse(transliterationDecoder.decode(new Uint8Array(api.memory.buffer, outputPtr, outputLength)));
+  } catch (error) {
+    throw new ReaderError("The shared Reader layout engine returned invalid plan data.", error, "layout");
+  } finally {
+    api.reader_dealloc(outputPtr, outputLength);
+  }
+  if (result?.error) throw new ReaderError(`The shared Reader layout engine could not plan this section: ${String(result.error)}`, undefined, "layout");
+  return result;
+}
+
+function richLayoutSource(words) {
+  let text = "";
+  let byteOffset = 0;
+  const segments = [];
+  const sourceWords = [];
+  const bold = [];
+  for (const [wordIndex, parts] of words.entries()) {
+    if (wordIndex > 0) {
+      const start = text.length;
+      text += " ";
+      segments.push({ start, end: text.length, text: " ", tags: [] });
+      byteOffset += 1;
+    }
+    const wordStart = text.length;
+    for (const part of parts) {
+      const value = String(part.text || "");
+      if (!value) continue;
+      const start = text.length;
+      text += value;
+      const end = text.length;
+      const tags = Array.isArray(part.tags) ? part.tags.filter(tag => ["strong", "em", "u"].includes(tag)) : [];
+      segments.push({ start, end, text: value, tags });
+      const bytes = transliterationEncoder.encode(value).length;
+      if (tags.includes("strong")) bold.push({ start: byteOffset, end: byteOffset + bytes });
+      byteOffset += bytes;
+    }
+    if (text.length > wordStart) sourceWords.push({ start: wordStart, end: text.length, text: text.slice(wordStart) });
+  }
+  return { text, segments, bold, words: sourceWords };
+}
+
+function normalizedLayoutWord(value) {
+  return String(value || "").replace(/[\u200e\u200f\u2066-\u2069]/gu, "").normalize("NFC");
+}
+
+function layoutSourceRangeForWords(source, cursor, plannedText) {
+  const plannedWords = String(plannedText || "").trim().split(/[\s\u00a0]+/u).filter(Boolean);
+  const nextCursor = { word: Number(cursor?.word) || 0, offset: Number(cursor?.offset) || 0 };
+  if (!plannedWords.length) return { start: 0, end: 0, nextCursor, insertedHyphens: 0 };
+  let start = null;
+  let end = null;
+  let insertedHyphens = 0;
+  for (const plannedWord of plannedWords) {
+    const word = source.words[nextCursor.word];
+    if (!word || nextCursor.offset < 0 || nextCursor.offset >= word.text.length) return null;
+    const remaining = word.text.slice(nextCursor.offset);
+    if (normalizedLayoutWord(remaining) === normalizedLayoutWord(plannedWord)) {
+      start ??= word.start + nextCursor.offset;
+      end = word.end;
+      nextCursor.word += 1;
+      nextCursor.offset = 0;
+      continue;
+    }
+
+    const trailingHyphen = plannedWord.endsWith("-");
+    const prefix = trailingHyphen ? plannedWord.slice(0, -1) : plannedWord;
+    if (!prefix || prefix.length >= remaining.length ||
+        !normalizedLayoutWord(remaining).startsWith(normalizedLayoutWord(prefix))) return null;
+    start ??= word.start + nextCursor.offset;
+    const sourceHyphen = trailingHyphen && /^[\-\u2010\u2011\u2012\u2013\u2014]/u.test(remaining.slice(prefix.length));
+    const consumed = prefix.length + Number(sourceHyphen);
+    end = word.start + nextCursor.offset + consumed;
+    nextCursor.offset += consumed;
+    if (trailingHyphen && !sourceHyphen) insertedHyphens += 1;
+    if (nextCursor.offset >= word.text.length) {
+      nextCursor.word += 1;
+      nextCursor.offset = 0;
+    }
+  }
+  return { start, end, nextCursor, insertedHyphens };
+}
+
+function appendMappedLayoutText(target, mapping, start, end) {
+  for (const segment of mapping.segments) {
+    const from = Math.max(start, segment.start);
+    const to = Math.min(end, segment.end);
+    if (from >= to) continue;
     let parent = target;
-    for (const tag of part.tags) {
+    for (const tag of segment.tags) {
       const nested = document.createElement(tag);
       parent.append(nested);
       parent = nested;
     }
-    parent.append(document.createTextNode(part.text));
+    parent.append(document.createTextNode(segment.text.slice(from - segment.start, to - segment.start)));
   }
 }
 
-let passageMeasureContext = null;
-function measurePassageText(text, fontFamily, fontSize, direction = "ltr") {
-  if (!passageMeasureContext) passageMeasureContext = document.createElement("canvas").getContext("2d");
-  if (!passageMeasureContext) return String(text || "").length * fontSize * 0.55;
-  passageMeasureContext.font = `400 ${fontSize}px ${fontFamily}`;
-  passageMeasureContext.direction = direction;
-  return passageMeasureContext.measureText(String(text || "")).width;
+function validateLayoutPlan(plan, request) {
+  if (!plan || plan.schema !== 1 || !Number.isFinite(plan.height) || plan.height < 0 ||
+      !Array.isArray(plan.rows) || plan.rows.length > 50_000) {
+    throw new ReaderError("The shared Reader layout engine returned a plan with an unsupported schema.", undefined, "layout");
+  }
+  const seen = new Set();
+  for (const row of plan.rows) {
+    if (!Number.isInteger(row?.verse) || row.verse < 0 || row.verse >= request.verses.length ||
+        row.reference !== request.verses[row.verse].reference || ![0, 1, 2].includes(row.track) ||
+        !Number.isInteger(row.row) || row.row < 0 || row.row >= 300 || typeof row.text !== "string" ||
+        row.text.length > 50_000 || !Number.isFinite(row.x) || !Number.isFinite(row.baseline) ||
+        !Number.isFinite(row.scale) || row.scale <= 0 || row.scale > 8) {
+      throw new ReaderError("The shared Reader layout engine returned an invalid row placement.", undefined, "layout");
+    }
+    const key = `${row.verse}:${row.track}:${row.row}`;
+    if (seen.has(key)) throw new ReaderError("The shared Reader layout engine returned a duplicate row placement.", undefined, "layout");
+    seen.add(key);
+  }
+  return plan;
 }
 
-function planEnglishRows(words, targets, fontFamily, fontSize, capacity, minimumScale) {
-  const rowCount = targets.length;
-  const groups = Array.from({ length: rowCount }, () => []);
-  const scales = Array.from({ length: rowCount }, () => 1);
-  if (!rowCount || !words.length) return { groups, scales, fits: true };
-
-  const values = words.map(sourceWordValue);
-  const starts = [];
-  const ends = [];
-  let text = "";
-  for (const value of values) {
-    if (starts.length) text += " ";
-    starts.push(text.length);
-    text += value;
-    ends.push(text.length);
+function layoutRequest(rows, widthOverride, baseSizeOverride, printLayout) {
+  const content = el("passageContent");
+  const computed = getComputedStyle(content);
+  const screenDensity = clamp(Number(window.devicePixelRatio) || 1, 0.25, 8);
+  const printing = Boolean(printLayout);
+  const unitsPerCssPixel = printing ? 72 / 96 : screenDensity;
+  const padding = printing ? 0 :
+    (Number.parseFloat(computed.paddingLeft) || 0) + (Number.parseFloat(computed.paddingRight) || 0);
+  const usableCssWidth = Math.max(16, (Number.isFinite(widthOverride) ? widthOverride : (content.clientWidth || window.innerWidth)) - padding);
+  const rootSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const readerSizeCss = Number.isFinite(baseSizeOverride) && baseSizeOverride > 0
+    ? baseSizeOverride : state.readerSize * rootSize;
+  const columnMask = printing ? printLayout.columnMask : state.settings.columnMask;
+  const requestedColumns = [1, 2, 4].map(bit => Boolean(columnMask & bit));
+  if (!requestedColumns.some(Boolean)) throw new ReaderError("Select at least one reading column.", undefined, "layout");
+  const availableColumns = [
+    rows.some(row => plainText(String(row.hebrew || "")).trim()),
+    rows.some(row => {
+      const plainWords = Array.isArray(row.transliterationWords)
+        ? row.transliterationWords.map(value => String(value || "")).filter(value => value.trim())
+        : sourceWordTexts(row.transliteration);
+      const displayWords = Array.isArray(row.transliterationCantillationWords)
+        ? row.transliterationCantillationWords.map(value => String(value || "")).filter(value => value.trim())
+        : plainWords;
+      return (state.settings.transliterationCantillation && displayWords.length ? displayWords : plainWords).length > 0;
+    }),
+    rows.some(row => plainText(String(row.english || "")).trim())
+  ];
+  const selectedAvailable = requestedColumns.map((selected, track) => selected && availableColumns[track]);
+  const columns = printing
+    ? requestedColumns
+    : selectedAvailable.some(Boolean) ? selectedAvailable : availableColumns;
+  if (!columns.some(Boolean)) {
+    throw new ReaderError(printing ? "The selected print columns contain no text." : "This section has no reading text available.", undefined, "layout");
   }
-  const wordCount = values.length;
-  const fallback = () => {
-    const widths = values.map(value => measurePassageText(value, fontFamily, fontSize));
-    const space = measurePassageText(" ", fontFamily, fontSize);
-    const total = widths.reduce((sum, width) => sum + width, 0) + space * Math.max(0, wordCount - 1);
-    const targetTotal = targets.reduce((sum, target) => sum + target, 0) || capacity * rowCount;
-    let first = 0;
-    let used = 0;
-    let cumulativeTarget = 0;
-    for (let row = 0; row < rowCount; row += 1) {
-      if (first >= wordCount) break;
-      if (row === rowCount - 1) {
-        groups[row] = words.slice(first);
-        break;
-      }
-      cumulativeTarget += targets[row];
-      const desired = total * cumulativeTarget / targetTotal;
-      let end = first + 1;
-      let sum = used + widths[first];
-      const lastAllowed = wordCount - (rowCount - row - 1);
-      while (end < lastAllowed) {
-        const next = sum + space + widths[end];
-        if (Math.abs(next - desired) >= Math.abs(sum - desired)) break;
-        sum = next;
-        end += 1;
-      }
-      groups[row] = words.slice(first, end);
-      first = end;
-      used = sum;
+
+  let hebrewFont = 6;
+  if (!printing && columns[0] && rows.some(row => plainText(String(row.hebrew || "")).trim())) {
+    if (state.settings.hebrewFont === "ezra") hebrewFont = 6;
+    else if (state.settings.hebrewFont === "ezra-regular") hebrewFont = 0;
+    else {
+      state.settings.hebrewFont = "ezra";
+      hebrewFont = 6;
     }
-    let fits = true;
-    for (let row = 0; row < rowCount; row += 1) {
-      if (!groups[row].length) continue;
-      const naturalWidth = measurePassageText(groups[row].map(sourceWordValue).join(" "), fontFamily, fontSize);
-      scales[row] = targets[row] / Math.max(naturalWidth, 0.01);
-      if (scales[row] + 0.000001 < minimumScale) fits = false;
-    }
-    return { groups, scales, fits };
+  }
+
+  const transliterationChoice = printing
+    ? (printLayout.fontFamily === "serif" ? "trope-serif" : "trope-sans")
+    : state.settings.transliterationFont;
+  if (!["trope-sans", "trope-serif", "regular"].includes(transliterationChoice)) {
+    throw new ReaderError("The selected transliteration font has no Android layout match. Choose Trope Sans, Trope Serif, or Regular in Reader settings.", undefined, "layout");
+  }
+  const face = transliterationChoice === "trope-serif" ? 1 : 0;
+  const trope = printing
+    ? Boolean(state.settings.transliterationCantillation)
+    : Boolean(state.settings.transliterationCantillation && transliterationChoice !== "regular");
+  const englishFont = (printing ? printLayout.fontFamily : state.settings.englishFont) === "serif" ? 5 : 1;
+  const palette = profilePalette(state.settings.appearance.profiles[activeAppearanceIndex()]);
+  const nativePalette = {
+    paper: palette.paper,
+    ink: palette.ink,
+    accent: palette.accent,
+    chapter: palette.chapter,
+    menu_button: palette.menuButton,
+    light: palette.light
   };
-  // The native layout uses a word-boundary dynamic program. Keep the same
-  // partitioning rule while bounding work for unusually large single verses.
-  if (rowCount * (wordCount + 1) * (wordCount + 1) > 4_000_000) {
-    return fallback();
-  }
-  const natural = measurePassageText(text, fontFamily, fontSize);
-  const desired = targets.reduce((sum, target) => sum + target, 0) / Math.max(natural, 0.01);
-  const stride = wordCount + 1;
-  const widths = new Float64Array(stride * stride);
-  widths.fill(Number.NaN);
-  const costs = Array.from({ length: rowCount + 1 }, () => {
-    const row = new Float64Array(stride);
-    row.fill(Number.POSITIVE_INFINITY);
-    return row;
+  const trackScales = printing
+    ? printLayout.trackSizesPt.map(size => size / printLayout.baseSizePt)
+    : state.settings.trackScales.slice();
+  const layout = {
+    width: usableCssWidth * unitsPerCssPixel + 14 * (printing ? 1 : screenDensity),
+    height: printing
+      ? Math.max(1, (printLayout.contentHeightPt || 1000) + 14)
+      : Math.max(1, window.innerHeight * screenDensity),
+    size: printing ? printLayout.baseSizePt : readerSizeCss * screenDensity,
+    density: printing ? 1 : screenDensity,
+    face,
+    trope,
+    hebrew_font: hebrewFont,
+    english_font: englishFont,
+    columns,
+    theme: palette.light ? 0 : 1
+  };
+  const options = {
+    compression_limit: state.settings.englishCompressionEnabled ? state.settings.englishCompressionLimit : null,
+    transliteration_compression_limit: state.settings.transliterationCompressionEnabled ? state.settings.transliterationCompressionLimit : null,
+    english_hyphenation: Boolean(state.settings.englishHyphenation),
+    track_scales: trackScales,
+    palette: nativePalette,
+    spacing: 1,
+    color: palette.ink,
+    column_gap_dp: state.settings.columnSpacing * (printing ? 72 / 96 : 1),
+    line_scale: state.settings.lineSpacing
+  };
+
+  const sources = [];
+  const verses = rows.map(row => {
+    const hebrewWords = sourceWordParts(row.hebrew);
+    const plainWords = Array.isArray(row.transliterationWords)
+      ? row.transliterationWords.map(value => String(value || "")).filter(value => value.trim())
+      : sourceWordTexts(row.transliteration);
+    const displayWords = Array.isArray(row.transliterationCantillationWords)
+      ? row.transliterationCantillationWords.map(value => String(value || "")).filter(value => value.trim())
+      : plainWords.slice();
+    const latinWords = trope && displayWords.length ? displayWords : plainWords;
+    const englishWords = sourceWordParts(row.english);
+    const source = [richLayoutSource(hebrewWords), richLayoutSource(latinWords.map(text => [{ text, tags: [] }])), richLayoutSource(englishWords)];
+    sources.push(source);
+    return {
+      library_source: false,
+      reference: String(row.reference || ""),
+      hebrew: source[0].text,
+      plain: plainWords.join(" "),
+      display: displayWords.join(" "),
+      english: source[2].text || null,
+      english_edition: null,
+      h_words: hebrewWords.map(sourceWordValue),
+      section_label: null,
+      l_plain: plainWords,
+      l_display: displayWords,
+      unavailable: null,
+      vowel_eligibility: null,
+      bold: source.map(track => track.bold),
+      embedded_notes: [],
+      footnotes: [[], [], []]
+    };
   });
-  const choices = Array.from({ length: rowCount }, () => new Uint32Array(stride));
-  costs[rowCount][wordCount] = 0;
-
-  for (let row = rowCount - 1; row >= 0; row -= 1) {
-    const remainingRows = rowCount - row;
-    for (let first = 0; first <= wordCount; first += 1) {
-      const allowEmpty = wordCount - first < remainingRows;
-      for (let end = first; end <= wordCount; end += 1) {
-        if (end === first && !allowEmpty) continue;
-        const remaining = costs[row + 1][end];
-        if (!Number.isFinite(remaining)) continue;
-        let penalty;
-        if (end === first) {
-          penalty = 1 + targets[row] / Math.max(capacity, 0.01);
-        } else {
-          const slot = first * stride + end;
-          if (Number.isNaN(widths[slot])) {
-            widths[slot] = measurePassageText(text.slice(starts[first], ends[end - 1]), fontFamily, fontSize);
-          }
-          const scale = targets[row] / Math.max(widths[slot], 0.01);
-          const deviation = Math.log(scale / Math.max(desired, 0.01));
-          penalty = deviation * deviation;
-        }
-        const candidate = penalty + remaining;
-        if (candidate < costs[row][first]) {
-          costs[row][first] = candidate;
-          choices[row][first] = end;
-        }
-      }
-    }
-  }
-  if (!Number.isFinite(costs[0][0])) return fallback();
-
-  let first = 0;
-  let fits = true;
-  for (let row = 0; row < rowCount; row += 1) {
-    const end = choices[row][first];
-    groups[row] = words.slice(first, end);
-    if (end > first) {
-      const slot = first * stride + end;
-      if (Number.isNaN(widths[slot])) {
-        widths[slot] = measurePassageText(text.slice(starts[first], ends[end - 1]), fontFamily, fontSize);
-      }
-      scales[row] = targets[row] / Math.max(widths[slot], 0.01);
-      if (scales[row] + 0.000001 < minimumScale) fits = false;
-    }
-    first = end;
-  }
-  return { groups, scales, fits };
+  return {
+    request: { layout, options, verses, comments: [] },
+    sources,
+    unitsPerCssPixel,
+    trackScales,
+    columns,
+    nativeSize: layout.size
+  };
 }
 
-function wrapIndependentWords(words, width, fontFamily, fontSize, minimumScale = null, baseScale = 1) {
-  const lines = [];
-  let first = 0;
-  while (first < words.length) {
-    let end = first + 1;
-    let line = sourceWordValue(words[first]);
-    while (end < words.length) {
-      const next = `${line} ${sourceWordValue(words[end])}`;
-      const nextWidth = measurePassageText(next, fontFamily, fontSize) * baseScale;
-      if (minimumScale === null ? nextWidth > width : nextWidth * minimumScale > width) break;
-      line = next;
-      end += 1;
-    }
-    const natural = measurePassageText(line, fontFamily, fontSize);
-    const fitted = Math.min(1, width / Math.max(natural * baseScale, 0.01));
-    lines.push({
-      first,
-      end,
-      scale: baseScale * (minimumScale === null ? fitted : Math.max(minimumScale, fitted))
-    });
-    first = end;
+function showLayoutFailure(error) {
+  const content = el("passageContent");
+  content?.replaceChildren();
+  if (content) {
+    content.style.removeProperty("min-height");
+    content.style.removeProperty("height");
   }
-  return lines;
-}
-
-function appendLineBody(target, words, first, end, scale = 1, layoutWidth = null, hyphenate = false, breakLongWords = false) {
-  if (first >= end) return;
-  const body = document.createElement("span");
-  body.className = "line-body";
-  if (Number.isFinite(layoutWidth) && layoutWidth > 0) body.classList.add("line-body-constrained");
-  if (hyphenate) body.classList.add("line-body-hyphenated");
-  if (breakLongWords) body.classList.add("line-body-breakable");
-  body.style.setProperty("--line-scale-x", String(scale));
-  if (hyphenate && Number.isFinite(layoutWidth) && layoutWidth > 0) body.style.width = `${layoutWidth}px`;
-  for (let index = first; index < end; index += 1) appendSourceWord(body, words[index], index > first);
-  target.append(body);
+  const status = el("readerStatus");
+  if (status) {
+    status.textContent = error instanceof ReaderError && error.kind === "layout" ? error.message : LAYOUT_UNAVAILABLE_MESSAGE;
+    status.hidden = false;
+  }
+  const notice = el("readerNotice");
+  if (notice) {
+    notice.textContent = "";
+    notice.hidden = true;
+  }
+  return false;
 }
 
 function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOverride = null, rowsOverride = null, printLayout = null) {
+  void forceContinuous;
   const content = el("passageContent");
-  const renderedContent = document.createDocumentFragment();
-  content.style.setProperty("--reader-size", `${state.readerSize}rem`);
   const rows = Array.isArray(rowsOverride) ? rowsOverride : state.activeRows;
-  const continuous = forceContinuous || state.settings.layout === "continuous";
-  const printBaseSizePt = Number.isFinite(printLayout?.baseSizePt) && printLayout.baseSizePt > 0
-    ? printLayout.baseSizePt : state.printSettings.textSizePt;
-  const layoutSettings = printLayout ? {
-    ...state.settings,
-    columnMask: printLayout.columnMask,
-    trackScales: printLayout.trackSizesPt.map(size => size / printBaseSizePt)
-  } : state.settings;
-  const columns = [
-    { bit: 1, key: "hebrew", className: "hebrew", lang: "he", dir: "rtl" },
-    { bit: 2, key: "transliteration", className: "transliteration", lang: "en-Latn", dir: "ltr" },
-    { bit: 4, key: "english", className: "english", lang: "en", dir: "ltr" }
-  ];
-  const chapterCounts = columns.map(column => rows.reduce((sum, verse) => {
-    return sum + graphemeCount(plainText(String(verse[column.key] || "")).trim());
-  }, 0));
-  const weights = chapterCounts.map(count => Math.sqrt(count + 1));
-  const available = columns.map(column => rows.some(verse => plainText(String(verse[column.key] || "")).trim()));
-  let enabled = columns.map((column, track) => Boolean(layoutSettings.columnMask & column.bit) && available[track]);
-  if (!enabled.some(Boolean)) {
-    if (printLayout) return false;
-    enabled = available;
-  }
-  const activeTracks = columns.map((_, track) => track).filter(track => enabled[track]);
-  const computed = getComputedStyle(content);
-  const sidePadding = (Number.parseFloat(computed.paddingLeft) || 0) + (Number.parseFloat(computed.paddingRight) || 0);
-  const screenWidth = content.clientWidth || window.innerWidth;
-  if (!Number.isFinite(widthOverride)) lastScreenPassageWidth = screenWidth;
-  const usable = Math.max(96, (Number.isFinite(widthOverride) ? widthOverride : screenWidth) - sidePadding);
-  const gap = activeTracks.length > 1 ? Math.min(state.settings.columnSpacing, (usable - 48) / (activeTracks.length - 1)) : 0;
-  const room = Math.max(48, usable - gap * Math.max(0, activeTracks.length - 1));
-  const weightTotal = activeTracks.reduce((sum, track) => sum + weights[track], 0) || 1;
-  const widths = columns.map((_, track) => enabled[track] ? room * weights[track] / weightTotal : 0);
-  const columnTemplate = activeTracks.map(track => `minmax(0, ${weights[track]}fr)`).join(" ") || "minmax(0, 1fr)";
-  const rootSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  const readerPx = Number.isFinite(baseSizeOverride) && baseSizeOverride > 0 ? baseSizeOverride : state.readerSize * rootSize;
-  const trackPixels = layoutSettings.trackScales.map(scale => readerPx * scale);
-  const linePixels = Math.max(...activeTracks.map(track => trackPixels[track]), 1);
-  const families = printLayout?.fontFamilies || {
-    hebrew: computed.getPropertyValue("--font-hebrew").trim(),
-    transliteration: computed.getPropertyValue("--font-transliteration").trim(),
-    english: computed.getPropertyValue("--font-english").trim()
-  };
-  const hebrewUserScale = state.settings.hebrewCompression / 100;
-  const hebrewMinimum = compressionMinimum(
-    state.settings.hebrewCompressionEnabled,
-    state.settings.hebrewCompressionLimit
-  );
-  const labelWidths = columns.map((column, track) => measurePassageText(
-    verseMarker(rows[0]?.reference || "", 0, track),
-    families[column.className], trackPixels[track] * 0.72, column.dir
-  ) + trackPixels[track] * 0.29);
-  const transliterationMinimum = compressionMinimum(
-    state.settings.transliterationCompressionEnabled,
-    state.settings.transliterationCompressionLimit
-  );
-  const englishMinimum = compressionMinimum(
-    state.settings.englishCompressionEnabled,
-    state.settings.englishCompressionLimit
-  );
-  let englishCompressionFailure = false;
-  const unpairedReferences = [];
-  for (const [index, verse] of rows.entries()) {
-    const row = document.createElement("section");
-    row.className = "verse-row";
-    row.dataset.reference = verse.reference;
-    row.style.setProperty("--row-size", `${linePixels}px`);
-    row.style.setProperty("--reader-columns", columnTemplate);
-    const wordParts = [sourceWordParts(verse.hebrew), null, sourceWordParts(verse.english)];
-    const hebrewWords = wordParts[0];
-    const plainTransliterationWords = Array.isArray(verse.transliterationWords)
-      ? verse.transliterationWords.map(value => String(value || ""))
-      : sourceWordTexts(verse.transliteration);
-    const cantillationWords = Array.isArray(verse.transliterationCantillationWords)
-      ? verse.transliterationCantillationWords.map(value => String(value || ""))
-      : null;
-    const transliterationWords = state.settings.transliterationCantillation && Array.isArray(cantillationWords) &&
-      hasValidWordPair(hebrewWords, cantillationWords)
-      ? cantillationWords
-      : plainTransliterationWords;
-    const paired = enabled[0] && enabled[1] && hasValidWordPair(hebrewWords, transliterationWords);
-    if (enabled[0] && enabled[1] && !paired && (hebrewWords.length || transliterationWords.length)) {
-      unpairedReferences.push(verse.reference || `verse ${index + 1}`);
-      continue;
-    }
-    row.dataset.alignment = paired ? (verse.alignmentSource || "generated-word-pair") : "unpaired";
-    let linePlans = [];
-    if (paired) {
-      const hValues = hebrewWords.map(sourceWordValue);
-      const tValues = transliterationWords;
-      const lines = [];
-      for (let first = 0; first < hValues.length;) {
-        const markerOnFirst = continuous && first === 0;
-        const hCapacity = Math.max(1, widths[0] - (markerOnFirst ? labelWidths[0] : 0));
-        const tCapacity = Math.max(1, widths[1] - (markerOnFirst ? labelWidths[1] : 0));
-        let end = first + 1;
-        let hText = hValues[first];
-        let tText = tValues[first];
-        while (end < hValues.length) {
-          const nextHebrew = `${hText} ${hValues[end]}`;
-          const nextTransliteration = `${tText} ${tValues[end]}`;
-          const nextTransliterationWidth = measurePassageText(nextTransliteration, families.transliteration, trackPixels[1]);
-          if (measurePassageText(nextHebrew, families.hebrew, trackPixels[0], "rtl") * hebrewUserScale > hCapacity ||
-              nextTransliterationWidth * transliterationMinimum > tCapacity) break;
-          hText = nextHebrew;
-          tText = nextTransliteration;
-          end += 1;
-        }
-        const hNatural = measurePassageText(hText, families.hebrew, trackPixels[0], "rtl");
-        const tNatural = measurePassageText(tText, families.transliteration, trackPixels[1]);
-        const hScale = hebrewUserScale * Math.max(
-          hebrewMinimum,
-          Math.min(1, hCapacity / Math.max(hNatural * hebrewUserScale, 0.01))
-        );
-        const tScale = Math.max(transliterationMinimum, Math.min(1, tCapacity / Math.max(tNatural, 0.01)));
-        lines.push({
-          first,
-          end,
-          hebrewScale: hScale,
-          transliterationScale: tScale,
-          transliterationWidth: tNatural * tScale,
-          transliterationNatural: tNatural,
-          transliterationCapacity: tCapacity
-        });
-        first = end;
-      }
-      const englishWords = wordParts[2];
-      const widestTransliteration = Math.max(...lines.map(line => line.transliterationWidth), 1);
-      const englishTargets = lines.map((line, lineIndex) => {
-        const markerReserve = continuous && lineIndex === 0 ? labelWidths[2] : 0;
-        const rowCapacity = Math.max(1, widths[2] - markerReserve);
-        return Math.max(1, rowCapacity * line.transliterationWidth / widestTransliteration);
-      });
-      const englishPlan = enabled[2]
-        ? planEnglishRows(englishWords, englishTargets, families.english, trackPixels[2], widths[2], englishMinimum)
-        : { groups: [], scales: [], fits: true };
-      if (!englishPlan.fits) englishCompressionFailure = true;
-      // The paired plan owns the English line count. Fit each assigned phrase
-      // horizontally so wrapping or hyphenation cannot add English-only rows.
-      linePlans = lines.map((line, lineIndex) => ({
-        ...line,
-        englishWords: englishPlan.groups[lineIndex] || [],
-        englishScale: englishPlan.scales[lineIndex] || 1
-      }));
-    } else {
-      const independent = columns.map((column, track) => {
-        if (!enabled[track]) return [];
-        const words = track === 0 ? wordParts[0] : track === 1
-          ? transliterationWords.map(text => [{ text, tags: [] }]).filter(parts => sourceWordValue(parts).trim())
-          : wordParts[2];
-        const minimumScale = track === 0
-          ? (state.settings.hebrewCompressionEnabled ? hebrewMinimum : null)
-          : track === 1 ? transliterationMinimum : track === 2 ? englishMinimum : null;
-        const baseScale = track === 0 ? hebrewUserScale : 1;
-        return wrapIndependentWords(words, widths[track], families[column.className], trackPixels[track], minimumScale, baseScale);
-      });
-      const count = Math.max(1, ...independent.map(lines => lines.length));
-      linePlans = Array.from({ length: count }, (_, line) => ({
-        independent: independent.map((lines, track) => ({
-          words: track === 0 ? wordParts[0] : track === 1
-            ? transliterationWords.map(text => [{ text, tags: [] }]).filter(parts => sourceWordValue(parts).trim())
-            : wordParts[2],
-          range: lines[line] || null
-        }))
-      }));
-    }
-    const lineCount = Math.max(1, linePlans.length);
-    for (const [lineIndex, plan] of linePlans.entries()) {
-      const line = document.createElement("div");
-      line.className = "verse-line";
-      line.style.setProperty("--line-size", `${linePixels}px`);
-      line.style.gridTemplateColumns = columnTemplate;
-      row.append(line);
-      for (const track of activeTracks) {
-        const column = columns[track];
-        const wrapper = document.createElement("div");
-        wrapper.className = `verse-column ${column.className}-column`;
-        const text = document.createElement("div");
-        text.className = `verse-text ${column.className}`;
-        text.lang = column.lang;
-        text.dir = column.dir;
-        text.style.fontSize = `${trackPixels[track]}px`;
-        let words;
-        let first;
-        let end;
-        let scale = 1;
-        let layoutWidth = null;
-        const hyphenateEnglish = track === 2 && !paired && state.settings.englishHyphenation;
-        if (paired && track === 0) {
-          words = wordParts[0]; first = plan.first; end = plan.end; scale = plan.hebrewScale;
-        } else if (paired && track === 1) {
-          words = transliterationWords.map(value => [{ text: value, tags: [] }]); first = plan.first; end = plan.end; scale = plan.transliterationScale;
-          const target = plan.transliterationCapacity / Math.max(scale, 0.01);
-          if (plan.transliterationNatural > target + 0.5) layoutWidth = target;
-        } else if (paired && track === 2) {
-          words = plan.englishWords; first = 0; end = words.length; scale = plan.englishScale;
-        } else {
-          const independent = plan.independent[track];
-          words = independent.words;
-          first = independent.range?.first ?? 0;
-          end = independent.range?.end ?? 0;
-          scale = independent.range?.scale ?? 1;
-          if (track > 0 && first < end) {
-            const natural = measurePassageText(words.slice(first, end).map(sourceWordValue).join(" "), families[column.className], trackPixels[track]);
-            const target = widths[track] / Math.max(scale, 0.01);
-            if (natural > target + 0.5) layoutWidth = target;
-          }
-        }
-        const markerAtStart = continuous && lineIndex === 0;
-        const markerAtEnd = !continuous && lineIndex === lineCount - 1;
-        if (markerAtStart) appendVerseMarker(text, verseMarker(verse.reference, index, track));
-        if (first < end) appendLineBody(text, words, first, end, scale, layoutWidth, hyphenateEnglish, track === 1);
-        if (markerAtEnd) appendVerseMarker(text, verseMarker(verse.reference, index, track));
-        wrapper.append(text);
-        line.append(wrapper);
-      }
-    }
-    renderedContent.append(row);
-  }
-  content.replaceChildren(renderedContent);
   const notice = el("readerNotice");
-  if (notice) {
-    const warnings = [];
-    if (unpairedReferences.length) {
-      const examples = unpairedReferences.slice(0, 3).join(", ");
-      const more = unpairedReferences.length > 3 ? `, and ${unpairedReferences.length - 3} more` : "";
-      warnings.push(`One-to-one Hebrew/transliteration alignment is unavailable for ${unpairedReferences.length} verse(s) (${examples}${more}). Those verses are hidden to prevent mismatched line starts.`);
-      notice.dataset.unpairedAlignmentWarning = "true";
-    } else {
-      delete notice.dataset.unpairedAlignmentWarning;
-    }
-    if (englishCompressionFailure && !forceContinuous) {
-      warnings.push("The full English text remains visible, but one or more rows need more compression than the selected limit allows. Increase maximum English compression or reduce English text size.");
-      notice.dataset.englishCompressionWarning = "true";
-    } else {
-      delete notice.dataset.englishCompressionWarning;
-    }
-    if (warnings.length) {
-      notice.textContent = warnings.join(" ");
-      notice.hidden = false;
-    } else if (notice.dataset.unpairedAlignmentWarning === undefined &&
-               notice.dataset.englishCompressionWarning === undefined &&
-               (notice.textContent.includes("One-to-one Hebrew/transliteration alignment") ||
-                notice.textContent.includes("The full English text remains visible"))) {
-      notice.textContent = "";
-      notice.hidden = true;
-    }
-  }
-  setReaderControls();
-  rememberPassageViewportAnchor();
-  return !englishCompressionFailure;
-}
+  state.settings.layout = "continuous";
+  document.body.dataset.readingLayout = "continuous";
+  lastPassageLayoutPlan = null;
+  lastPassageLayoutRequest = null;
+  if (!layoutPlannerApi) return showLayoutFailure(new ReaderError(LAYOUT_UNAVAILABLE_MESSAGE, undefined, "layout"));
+  try {
+    const specification = layoutRequest(rows, widthOverride, baseSizeOverride, printLayout);
+    const plan = validateLayoutPlan(runLayoutPlanner(specification.request), specification.request);
+    lastPassageLayoutPlan = plan;
+    lastPassageLayoutRequest = specification.request;
+    if (!Number.isFinite(widthOverride) && !printLayout) lastScreenPassageWidth = content.clientWidth || window.innerWidth;
 
+    const plannedByVerse = Array.from({ length: rows.length }, () => [[], [], []]);
+    for (const placement of plan.rows) plannedByVerse[placement.verse][placement.track].push(placement);
+    const warnings = [];
+    const unpairedReferences = [];
+    const unavailableFallbackReferences = [];
+    let englishCompressionFailure = false;
+    let transliterationCompressionExceeded = false;
+    const renderedContent = document.createDocumentFragment();
+    const lineScale = clamp(Number(specification.request.options.line_scale) || 1.85, 1.25, 2.65);
+    const nativeMinimumEnglishScale = specification.request.options.compression_limit === null
+      ? 0 : 1 - Math.min(65, specification.request.options.compression_limit) / 100;
+    const nativeMinimumTransliterationScale = specification.request.options.transliteration_compression_limit === null
+      ? 0 : 1 - Math.min(65, specification.request.options.transliteration_compression_limit) / 100;
+    const activeTracks = specification.columns.map((enabled, track) => enabled ? track : -1).filter(track => track >= 0);
+    const acceptedGroups = [];
+    const sourceCursors = rows.map(() => [{ word: 0, offset: 0 }, { word: 0, offset: 0 }, { word: 0, offset: 0 }]);
+
+    for (const [verseIndex, verse] of specification.request.verses.entries()) {
+      const tracks = plannedByVerse[verseIndex];
+      for (const track of tracks) track.sort((left, right) => left.row - right.row);
+      if (tracks.some((trackRows, track) => trackRows.length > 0 && !specification.columns[track])) {
+        unavailableFallbackReferences.push(verse.reference || ("verse " + (verseIndex + 1)));
+        continue;
+      }
+      const hasHebrew = Boolean(verse.hebrew.trim());
+      const hasLatin = Boolean((specification.request.layout.trope ? verse.display : verse.plain)?.trim());
+      const latinFallback = specification.columns[1] && !specification.columns[0] && hasHebrew && !hasLatin &&
+        !(specification.columns[2] && Boolean(verse.english?.trim()));
+      if (latinFallback) {
+        unavailableFallbackReferences.push(verse.reference || ("verse " + (verseIndex + 1)));
+        continue;
+      }
+      const pairedRequested = specification.columns[0] && specification.columns[1];
+      let paired = false;
+      if (pairedRequested && (hasHebrew || hasLatin)) {
+        const hebrewWords = verse.h_words;
+        const latinWords = specification.request.layout.trope ? verse.l_display : verse.l_plain;
+        paired = hebrewWords.length > 0 && hebrewWords.length === latinWords.length &&
+          hebrewWords.every((word, index) => String(word || "").trim() && String(latinWords[index] || "").trim() &&
+            !/\s/u.test(String(latinWords[index] || "")) && !/[\u0590-\u05ff]/u.test(String(latinWords[index] || "")));
+        const hebrewRows = tracks[0];
+        const latinRows = tracks[1];
+        paired = paired && hebrewRows.length === latinRows.length &&
+          hebrewRows.every((row, index) => row.row === latinRows[index]?.row &&
+            Math.abs(row.baseline - latinRows[index].baseline) <= 0.02);
+        if (!paired) {
+          unpairedReferences.push(verse.reference || ("verse " + (verseIndex + 1)));
+          continue;
+        }
+      }
+      if (specification.columns[2] && verse.english && pairedRequested && paired &&
+          tracks[2].some(row => row.row >= Math.max(tracks[0].length, tracks[1].length))) {
+        throw new ReaderError("The shared Reader layout engine returned an English row outside its Hebrew/transliteration plan.", undefined, "layout");
+      }
+      for (const englishRow of tracks[2]) {
+        if (englishRow.scale + 0.000001 < nativeMinimumEnglishScale) englishCompressionFailure = true;
+      }
+      for (const latinRow of tracks[1]) {
+        if (latinRow.scale + 0.000001 < nativeMinimumTransliterationScale) transliterationCompressionExceeded = true;
+      }
+      const rowNumbers = new Set(tracks.flatMap(track => track.map(row => row.row)));
+      if (!rowNumbers.size) {
+        if (activeTracks.some(track => specification.sources[verseIndex][track].text)) {
+          throw new ReaderError("The shared Reader layout engine omitted text from " + verse.reference + ".", undefined, "layout");
+        }
+        continue;
+      }
+      acceptedGroups.push({ verseIndex, verse, tracks, paired, rowNumbers: [...rowNumbers].sort((a, b) => a - b) });
+    }
+
+    const fontSizeFor = track => specification.nativeSize * specification.trackScales[track] / specification.unitsPerCssPixel;
+    const baselineOffsetFor = track => fontSizeFor(track) * 0.79;
+    let previousGroup = null;
+    for (const group of acceptedGroups) {
+      const { verseIndex, verse, tracks, paired, rowNumbers } = group;
+      const allPlacements = tracks.flat();
+      if (!allPlacements.length) continue;
+      const firstBaseline = Math.min(...allPlacements.map(row => row.baseline));
+      const lastBaseline = Math.max(...allPlacements.map(row => row.baseline));
+      const maximumBaselineOffset = Math.max(...activeTracks.map(baselineOffsetFor));
+      const linePitch = specification.nativeSize * lineScale;
+      const rowHeightNative = Math.max(linePitch, lastBaseline - firstBaseline + linePitch);
+      const row = document.createElement("section");
+      row.className = "verse-row";
+      row.dataset.reference = verse.reference;
+      row.dataset.alignment = paired ? (rows[verseIndex].alignmentSource || "shared-rust-layout") : "shared-rust-layout";
+      row.dataset.nativeFirstBaseline = String(firstBaseline);
+      row.dataset.nativeLastBaseline = String(lastBaseline);
+      row.style.position = "relative";
+      row.style.display = "block";
+      row.style.height = (rowHeightNative / specification.unitsPerCssPixel) + "px";
+      row.style.marginBottom = "0";
+      row.style.marginTop = previousGroup
+        ? ((firstBaseline - maximumBaselineOffset * specification.unitsPerCssPixel -
+            previousGroup.firstBaseline + previousGroup.maximumBaselineOffset * specification.unitsPerCssPixel -
+            previousGroup.rowHeightNative) / specification.unitsPerCssPixel) + "px"
+        : ((firstBaseline - maximumBaselineOffset * specification.unitsPerCssPixel) /
+            specification.unitsPerCssPixel) + "px";
+      row.style.setProperty("--row-size", (fontSizeFor(activeTracks[0]) || 16) + "px");
+
+      const maxLineIndex = Math.max(...rowNumbers);
+      for (let rowIndex = 0; rowIndex <= maxLineIndex; rowIndex += 1) {
+        const placements = tracks.map(track => track.find(item => item.row === rowIndex) || null);
+        const baselineValues = placements.filter(Boolean).map(item => item.baseline);
+        if (!baselineValues.length) continue;
+        const lineBaseline = Math.min(...baselineValues);
+        const line = document.createElement("div");
+        line.className = "verse-line";
+        line.dataset.planRow = String(rowIndex);
+        line.dataset.nativeBaseline = String(lineBaseline);
+        line.style.position = "absolute";
+        line.style.left = "0";
+        line.style.top = ((lineBaseline - firstBaseline) / specification.unitsPerCssPixel) + "px";
+        line.style.display = "block";
+        line.style.width = "100%";
+        line.style.height = "0";
+        line.style.minHeight = "0";
+        row.append(line);
+
+        for (const track of activeTracks) {
+          const placement = placements[track];
+          const column = [
+            { key: "hebrew", className: "hebrew", lang: "he", dir: "rtl" },
+            { key: "transliteration", className: "transliteration", lang: "en-Latn", dir: "ltr" },
+            { key: "english", className: "english", lang: "en", dir: "ltr" }
+          ][track];
+          const wrapper = document.createElement("div");
+          wrapper.className = "verse-column " + column.className + "-column";
+          wrapper.dataset.track = String(track);
+          wrapper.style.position = "absolute";
+          wrapper.style.left = placement ? (placement.x / specification.unitsPerCssPixel) + "px" : "0";
+          wrapper.style.top = placement
+            ? (((placement.baseline - lineBaseline) / specification.unitsPerCssPixel) +
+                maximumBaselineOffset - baselineOffsetFor(track)) + "px"
+            : (maximumBaselineOffset - baselineOffsetFor(track)) + "px";
+          wrapper.style.width = "max-content";
+          wrapper.style.minWidth = "0";
+          const text = document.createElement("div");
+          text.className = "verse-text " + column.className;
+          text.lang = column.lang;
+          text.dir = column.dir;
+          text.style.position = "relative";
+          text.style.left = "0";
+          text.style.top = "0";
+          text.style.width = "max-content";
+          text.style.maxWidth = "none";
+          text.style.fontSize = fontSizeFor(track) + "px";
+          text.style.lineHeight = String(lineScale);
+          text.style.whiteSpace = "pre";
+          text.dataset.planReference = verse.reference;
+          text.dataset.planTrack = String(track);
+          text.dataset.planRow = String(rowIndex);
+          if (placement) {
+            text.dataset.planText = placement.text;
+            text.dataset.layoutX = String(placement.x);
+            text.dataset.layoutBaseline = String(placement.baseline);
+            text.dataset.nativeScale = String(placement.scale);
+            const pwaHebrewScale = track === 0 ? state.settings.hebrewCompression / 100 : 1;
+            const nativeScaleWithPwaLimit = track === 0 && state.settings.hebrewCompressionEnabled
+              ? Math.max(compressionMinimum(true, state.settings.hebrewCompressionLimit), placement.scale)
+              : placement.scale;
+            const appliedScale = nativeScaleWithPwaLimit * pwaHebrewScale;
+            text.dataset.layoutScale = String(appliedScale);
+            if (track === 0) text.dataset.pwaHebrewScale = String(appliedScale / Math.max(placement.scale, 0.000001));
+            const marker = verseMarker(verse.reference, verseIndex, track);
+            let bodyText = placement.text;
+            if (placement.row === 0 && bodyText.startsWith(marker)) {
+              const afterMarker = bodyText.slice(marker.length);
+              if (afterMarker.startsWith("\u00a0") || afterMarker.startsWith(" ")) {
+                const separator = afterMarker[0];
+                bodyText = afterMarker.slice(1);
+                appendVerseMarker(text, marker);
+                text.append(document.createTextNode(separator));
+              }
+            }
+            const source = specification.sources[verseIndex][track];
+            const cursor = sourceCursors[verseIndex][track];
+            const sourceRange = layoutSourceRangeForWords(source, cursor, bodyText);
+            if (!sourceRange) {
+              throw new ReaderError("The shared Reader layout text did not match the verified source for " +
+                verse.reference + " on track " + track + ", row " + placement.row + ". The passage was withheld.", undefined, "layout");
+            }
+            if (bodyText) {
+              const body = document.createElement("span");
+              body.className = "line-body";
+              body.dataset.sourceStart = String(sourceRange.start);
+              body.dataset.sourceEnd = String(sourceRange.end);
+              body.dataset.planText = bodyText;
+              body.style.setProperty("--line-scale-x", String(appliedScale));
+              appendMappedLayoutText(body, source, sourceRange.start, sourceRange.end);
+              if (sourceRange.insertedHyphens) body.append(document.createTextNode("-".repeat(sourceRange.insertedHyphens)));
+              text.append(body);
+            }
+            sourceCursors[verseIndex][track] = sourceRange.nextCursor;
+          }
+          wrapper.append(text);
+          line.append(wrapper);
+        }
+      }
+      renderedContent.append(row);
+      previousGroup = { firstBaseline, lastBaseline, maximumBaselineOffset, rowHeightNative };
+    }
+
+    for (const group of acceptedGroups) {
+      for (const track of activeTracks) {
+        const source = specification.sources[group.verseIndex][track];
+        const cursor = sourceCursors[group.verseIndex][track];
+        if (source.words.length && (cursor.word !== source.words.length || cursor.offset !== 0)) {
+          throw new ReaderError("The shared Reader layout engine omitted part of " + group.verse.reference +
+            ". The passage was withheld.", undefined, "layout");
+        }
+      }
+    }
+
+    content.replaceChildren(renderedContent);
+    content.style.minHeight = Math.max(0, plan.height / specification.unitsPerCssPixel) + "px";
+    const readerStatus = el("readerStatus");
+    if (readerStatus) {
+      readerStatus.textContent = "";
+      readerStatus.hidden = true;
+    }
+    if (notice) {
+      if (unpairedReferences.length) {
+        const examples = unpairedReferences.slice(0, 3).join(", ");
+        const more = unpairedReferences.length > 3 ? ", and " + (unpairedReferences.length - 3) + " more" : "";
+        warnings.push("One-to-one Hebrew/transliteration alignment is unavailable for " + unpairedReferences.length +
+          " verse(s) (" + examples + more + "). Those verses are hidden to prevent mismatched line starts.");
+        notice.dataset.unpairedAlignmentWarning = "true";
+      } else {
+        delete notice.dataset.unpairedAlignmentWarning;
+      }
+      if (unavailableFallbackReferences.length) {
+        const uniqueReferences = [...new Set(unavailableFallbackReferences)];
+        const examples = uniqueReferences.slice(0, 3).join(", ");
+        const moreCount = uniqueReferences.length - 3;
+        const more = moreCount > 0 ? ", and " + moreCount + " more" : "";
+        warnings.push("The shared planner has no text in the selected column(s) for " + uniqueReferences.length +
+          " verse(s) (" + examples + more + "). Those verses were withheld instead of substituting Hebrew into a different language column.");
+        notice.dataset.nativeFallbackWarning = "true";
+      } else {
+        delete notice.dataset.nativeFallbackWarning;
+      }
+      if (englishCompressionFailure && !printLayout) {
+        warnings.push("The full English text remains visible, but one or more rows need more compression than the selected limit allows. Increase maximum English compression or reduce English text size.");
+        notice.dataset.englishCompressionWarning = "true";
+      } else {
+        delete notice.dataset.englishCompressionWarning;
+      }
+      if (transliterationCompressionExceeded) {
+        warnings.push("A long transliteration word exceeded its selected compression limit so it could stay paired with the Hebrew row.");
+        notice.dataset.transliterationCompressionWarning = "true";
+      } else {
+        delete notice.dataset.transliterationCompressionWarning;
+      }
+      if (warnings.length) {
+        notice.textContent = warnings.join(" ");
+        notice.hidden = false;
+      } else {
+        notice.textContent = "";
+        notice.hidden = true;
+      }
+    }
+    setReaderControls();
+    rememberPassageViewportAnchor();
+    return !englishCompressionFailure;
+  } catch (error) {
+    return showLayoutFailure(error);
+  }
+}
 function setReaderControls() {
   const pressed = [["hebrewToggle", state.showHebrew], ["transliterationToggle", state.showTransliteration], ["englishToggle", state.showEnglish]];
   for (const [id, value] of pressed) el(id)?.setAttribute("aria-pressed", String(value));
@@ -3973,6 +4177,8 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
     columnMask: state.printSettings.columnMask,
     trackSizesPt: state.printSettings.trackSizesPt,
     baseSizePt: state.printSettings.textSizePt,
+    contentHeightPt: geometry.contentHeight / 25.4 * 72,
+    fontFamily: state.printSettings.fontFamily,
     fontFamilies
   };
   setPrintPageRule(geometry);
@@ -4300,6 +4506,7 @@ function bindEvents() {
   });
   el("transliterationFont").addEventListener("change", () => {
     state.settings.transliterationFont = el("transliterationFont").value;
+    if (state.settings.transliterationFont === "regular") state.settings.transliterationCantillation = false;
     persistReaderSettings();
   });
   for (const [id, bit] of [["showHebrew", 1], ["showTransliteration", 2], ["showEnglish", 4]]) {
@@ -4344,6 +4551,9 @@ function bindEvents() {
     persistReaderSettings();
   });
   el("transliterationCantillation").addEventListener("change", () => {
+    if (el("transliterationCantillation").checked && state.settings.transliterationFont === "regular") {
+      state.settings.transliterationFont = "trope-sans";
+    }
     state.settings.transliterationCantillation = el("transliterationCantillation").checked;
     persistReaderSettings();
   });

@@ -8,6 +8,7 @@ The harness copies the PWA into a temporary directory and never writes a PDF.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.server
 import os
 from pathlib import Path
@@ -25,14 +26,14 @@ PWA = ROOT / "web" / "private-reader"
 FIXTURE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Private Reader reflow and print regression</title>
-<style>html,body{margin:0;font:14px sans-serif}iframe{display:block;width:320px;height:900px;border:0}pre{white-space:pre-wrap}</style></head>
+<style>html,body{margin:0;font:14px sans-serif}iframe{display:block;width:480px;height:900px;border:0}pre{white-space:pre-wrap}</style></head>
 <body><iframe id="reader" src="./reader/index.html" title="Synthetic Private Reader"></iframe><pre id="result">RUNNING</pre>
 <script>
 const frame = document.getElementById("reader");
 const output = document.getElementById("result");
 const app = () => frame.contentWindow.__fixtureApi;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-const normalized = value => String(value || "").replace(/\s+/g, " ").trim();
+const normalized = value => String(value || "").replace(/\s+/g, " ").trim().normalize("NFC");
 const heWords = ["אָב", "בָּרָא", "אֱלֹהִים", "אֵת", "הַשָּׁמַיִם", "וְאֵת", "הָאָרֶץ", "וַיֹּאמֶר", "יְהִי", "אוֹר", "וְהָיָה", "יוֹם"];
 const latinWords = ["av", "bara", "elohim", "et", "hashamayim", "ve'et", "ha'aretz", "vayomer", "yehi", "or", "vehaya", "yom"];
 const english = "At the very beginning of a remarkably quiet morning every small detail appeared to gather around the central work while distant clouds drifted slowly above the broad fields and bright rivers toward the far horizon.";
@@ -112,6 +113,48 @@ function printControlsHiddenByCss(doc) {
   return false;
 }
 
+function exactPlanToDom(reader, content) {
+  window.__planDomFailureReason = "";
+  const fail = reason => { window.__planDomFailureReason = reason; return false; };
+  const plan = reader.getLastLayoutPlan();
+  const request = reader.getLastLayoutRequest();
+  if (!plan || !request || !plan.rows.length) return fail("missing plan or rows");
+  const unitsPerCssPixel = request.layout.density;
+  for (const placement of plan.rows) {
+    const verse = [...content.querySelectorAll(".verse-row")]
+      .find(node => node.dataset.reference === placement.reference);
+    const text = verse?.querySelector('.verse-line[data-plan-row="' + placement.row + '"] .verse-column[data-track="' + placement.track + '"] .verse-text');
+    const wrapper = text?.parentElement;
+    const line = wrapper?.parentElement;
+    const verseScale = Number.parseFloat(text?.style.fontSize || "0");
+    const lineTop = Number.parseFloat(line?.style.top || "NaN");
+    const wrapperTop = Number.parseFloat(wrapper?.style.top || "NaN");
+    const trackScale = request.options.track_scales[placement.track];
+    const maxBaselineOffset = Math.max(...request.layout.columns.map((enabled, track) => enabled
+      ? request.layout.size * request.options.track_scales[track] / unitsPerCssPixel * 0.79 : 0));
+    const expectedWrapperTop = ((placement.baseline - Number(line?.dataset.nativeBaseline)) / unitsPerCssPixel) +
+      maxBaselineOffset - (request.layout.size * trackScale / unitsPerCssPixel * 0.79);
+    if (!text || !wrapper || text.dataset.planReference !== placement.reference ||
+        text.dataset.planTrack !== String(placement.track) || text.dataset.planText !== placement.text ||
+        Number(text.dataset.layoutX) !== placement.x || Number(text.dataset.layoutBaseline) !== placement.baseline ||
+        Math.abs(Number.parseFloat(wrapper.style.left) - placement.x / unitsPerCssPixel) > 0.001 ||
+        !Number.isFinite(verseScale) || Math.abs(verseScale - request.layout.size * trackScale / unitsPerCssPixel) > 0.000001 ||
+        Math.abs(lineTop -
+          (Number(line?.dataset.nativeBaseline) - Number(verse?.dataset.nativeFirstBaseline)) / unitsPerCssPixel) > 0.001 ||
+        Math.abs(wrapperTop - expectedWrapperTop) > 0.001) return fail(JSON.stringify({
+          reference: placement.reference, track: placement.track, row: placement.row,
+          planX: placement.x, domLeft: wrapper?.style.left, lineTop, wrapperTop, expectedWrapperTop,
+          baselineData: text?.dataset.layoutBaseline, planBaseline: placement.baseline
+        }));
+    const expectedScale = placement.scale * (placement.track === 0 ? Number(text.dataset.pwaHebrewScale || 1) : 1);
+    if (Math.abs(Number(text.dataset.layoutScale) - expectedScale) > 0.000001) return fail("scale dataset mismatch");
+    const body = text.querySelector(".line-body");
+    if (body && Math.abs(Number(body.style.getPropertyValue("--line-scale-x")) - expectedScale) > 0.000001) return fail("body scale mismatch");
+    if (normalized(text.textContent) !== normalized(placement.text)) return fail("mapped text mismatch");
+  }
+  return true;
+}
+
 async function run() {
   try {
     const started = Date.now();
@@ -121,7 +164,8 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v15-print-controls-parity";/u.test(serviceWorkerSource);
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v17-rust-screen-layout";/u.test(serviceWorkerSource) &&
+      /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource);
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
     doc.body.dataset.readingLayout = "continuous";
@@ -133,14 +177,76 @@ async function run() {
     reader.state.activeRows = rows;
     reader.state.activeSectionIndex = 0;
     reader.state.activeWork = { pin: { title: "Fixture Work" }, metadata: { title: "Fixture Work", sections: [{ ref: "Fixture Work 1" }] } };
+    const missingPlanFailsClosed = reader.renderPassage() === false &&
+      doc.getElementById("passageContent").querySelectorAll(".verse-row").length === 0 &&
+      doc.getElementById("readerStatus").textContent.includes("shared Reader layout engine");
+    let malformedWasmFailsClosed = false;
+    try {
+      await reader.instantiateLayoutPlannerForFixture(new Uint8Array([0, 1, 2]));
+    } catch (error) {
+      malformedWasmFailsClosed = String(error).includes("shared Reader layout engine");
+    }
+    await reader.loadLayoutPlanner();
     Object.assign(reader.state.settings, {
       layout: "continuous", columnMask: 7, columnSpacing: 10,
       trackScales: [1, 1, 1], englishCompressionEnabled: true,
       englishCompressionLimit: 50, englishHyphenation: false,
       transliterationCompressionEnabled: true, transliterationCompressionLimit: 0,
-      transliterationCantillation: false
+      transliterationCantillation: false, hebrewFont: "ezra", englishFont: "sans", transliterationFont: "trope-sans"
     });
     reader.renderPassage();
+    if (!doc.querySelector("#passageContent .verse-row")) {
+      throw new Error("shared planner render did not produce rows: " + doc.getElementById("readerStatus").textContent +
+        " notice=" + doc.getElementById("readerNotice").textContent + " counts=" +
+        JSON.stringify([0, 1, 2].map(track => reader.getLastLayoutPlan()?.rows?.filter(row => row.track === track).length)) +
+        " request=" + JSON.stringify(reader.getLastLayoutRequest()?.layout) +
+        " hebrewSource=" + JSON.stringify(rows[0].hebrew) + " hebrewPlan=" + JSON.stringify(reader.getLastLayoutPlan()?.rows?.filter(row => row.verse === 0 && row.track === 0).slice(0, 4).map(row => row.text)));
+    }
+    const sharedPlanToDomExact = exactPlanToDom(reader, doc.getElementById("passageContent"));
+    const sharedPlanToDomFailureReason = window.__planDomFailureReason;
+    const sharedRequestMapping = reader.getLastLayoutRequest()?.layout?.hebrew_font === 6 &&
+      reader.getLastLayoutRequest()?.layout?.english_font === 1 &&
+      reader.getLastLayoutRequest()?.layout?.trope === false &&
+      reader.getLastLayoutRequest()?.options?.compression_limit === 50 &&
+      reader.getLastLayoutRequest()?.options?.transliteration_compression_limit === 0 &&
+      reader.getLastLayoutRequest()?.options?.line_scale === reader.state.settings.lineSpacing &&
+      reader.getLastLayoutRequest()?.options?.column_gap_dp === reader.state.settings.columnSpacing;
+    const hebrewFontControl = doc.getElementById("hebrewFont");
+    const unsupportedHebrewChoicesDisabled = ["sans", "serif"].every(value => {
+      const option = [...hebrewFontControl.options].find(item => item.value === value);
+      return option?.disabled && option.hidden;
+    });
+    reader.state.settings.hebrewFont = "sans";
+    reader.applyReaderSettings();
+    const staleHebrewChoiceRemapped = reader.state.settings.hebrewFont === "ezra" && hebrewFontControl.value === "ezra";
+    Object.assign(reader.state.settings, { hebrewFont: "ezra", columnMask: 4 });
+    reader.state.activeRows = [{ reference: "Fallback Fixture 1:1", hebrew: "אָב בֵּן", transliteration: "av ben", transliterationWords: ["av", "ben"], english: "" }];
+    reader.renderPassage();
+    const selectedEmptyTrackFallsBackToAvailable =
+      JSON.stringify(reader.getLastLayoutRequest()?.layout?.columns) === JSON.stringify([true, true, false]) &&
+      doc.getElementById("passageContent").querySelectorAll(".verse-row").length === 1;
+    reader.state.settings.columnMask = 2;
+    reader.state.activeRows = [
+      { reference: "Fallback Fixture 1:1", hebrew: "אָב בֵּן", transliteration: "av ben", transliterationWords: ["av", "ben"], english: "" },
+      { reference: "Fallback Fixture 1:2", hebrew: "גַּם בֵּן", transliteration: "", transliterationWords: [], english: "" }
+    ];
+    reader.renderPassage();
+    const unavailableLatinFallbackWithheld =
+      ![...doc.getElementById("passageContent").querySelectorAll(".verse-row")].some(row => row.dataset.reference === "Fallback Fixture 1:2") &&
+      doc.getElementById("readerNotice").textContent.includes("instead of substituting Hebrew into a different language column");
+    reader.state.settings.columnMask = 7;
+    reader.state.activeRows = rows;
+    reader.renderPassage();
+    const printSpec = reader.layoutRequestForFixture(rows, 500, 12, {
+      columnMask: 7, fontFamily: "serif", trackSizesPt: [12, 10, 8], baseSizePt: 12, contentHeightPt: 700
+    });
+    const printSpecSans = reader.layoutRequestForFixture(rows, 500, 12, {
+      columnMask: 7, fontFamily: "sans", trackSizesPt: [12, 10, 8], baseSizePt: 12, contentHeightPt: 700
+    });
+    const printColumnGapUsesPoints = Math.abs(printSpec.request.options.column_gap_dp - reader.state.settings.columnSpacing * 0.75) < 0.000001 &&
+      Math.abs(printSpecSans.request.options.column_gap_dp - reader.state.settings.columnSpacing * 0.75) < 0.000001;
+    const printFontPlannerMapping = printSpec.request.layout.face === 1 && printSpec.request.layout.english_font === 5 &&
+      printSpecSans.request.layout.face === 0 && printSpecSans.request.layout.english_font === 1;
     const lineSpacingControl = doc.getElementById("lineSpacing");
     const lineSpacingRangeMatchesAndroid = lineSpacingControl.min === "1.25" &&
       lineSpacingControl.max === "2.65" && lineSpacingControl.step === "0.01";
@@ -232,6 +338,19 @@ async function run() {
     const anchorAfterRow = [...passage.querySelectorAll(".verse-row")].find(row => row.dataset.reference === anchorReference);
     const anchorTopAfter = anchorAfterRow?.getBoundingClientRect().top ?? null;
     const wideLines = anchorAfterRow?.querySelectorAll(".verse-line").length || 0;
+    const scrollAfterResize = win.scrollY;
+    const currentAnchorAfterResize = reader.getReflowAnchor();
+    const resizeLayoutDebug = {
+      planHeight: reader.getLastLayoutPlan()?.height,
+      scrollY: win.scrollY,
+      documentHeight: doc.documentElement.scrollHeight,
+      firstRowTop: passage.querySelector(".verse-row")?.getBoundingClientRect().top,
+      firstRowHeight: passage.querySelector(".verse-row")?.getBoundingClientRect().height,
+      anchorRowTop: anchorAfterRow?.getBoundingClientRect().top,
+      anchorRowHeight: anchorAfterRow?.getBoundingClientRect().height,
+      anchorNativeFirst: anchorAfterRow?.dataset.nativeFirstBaseline,
+      anchorNativeLast: anchorAfterRow?.dataset.nativeLastBaseline
+    };
     const responsiveReflow = wideWidth > narrowWidth + 200 && wideLines > 0 && wideLines !== narrowLines;
     const anchorPreserved = anchorAfterRow && Math.abs(anchorTopAfter - anchorTopBefore) <= 2;
     const screen = inspectPassage(passage);
@@ -267,6 +386,7 @@ async function run() {
     hebrewCompressionLimit.value = "0";
     hebrewCompressionLimit.dispatchEvent(new Event("input", { bubbles: true }));
     const zeroLimitScale = renderedHebrewScale();
+    const zeroLimitPlan = JSON.stringify(reader.getLastLayoutPlan()?.rows || []);
     const zeroLimitSaved = readSavedSettings();
     const hebrewCompressionZeroLimitNoSqueeze = Math.abs(zeroLimitScale - 1) < 0.001;
     const hebrewCompressionZeroLimitPersisted = zeroLimitSaved.hebrewCompressionEnabled === true &&
@@ -275,6 +395,7 @@ async function run() {
     hebrewCompressionLimit.value = "65";
     hebrewCompressionLimit.dispatchEvent(new Event("input", { bubbles: true }));
     const maximumLimitScale = renderedHebrewScale();
+    const maximumLimitPlan = JSON.stringify(reader.getLastLayoutPlan()?.rows || []);
     const maximumLimitSaved = readSavedSettings();
     const hebrewCompressionMaximum65Capped = Math.abs(maximumLimitScale - 0.35) < 0.005 &&
       hebrewCompressionLimitValue.value === "65%";
@@ -284,6 +405,7 @@ async function run() {
     hebrewCompressionToggle.checked = false;
     hebrewCompressionToggle.dispatchEvent(new Event("change", { bubbles: true }));
     const unlimitedScale = renderedHebrewScale();
+    const unlimitedPlan = JSON.stringify(reader.getLastLayoutPlan()?.rows || []);
     const unlimitedSaved = readSavedSettings();
     const hebrewCompressionUncheckedUnlimited = unlimitedScale > 0 && unlimitedScale < 0.35 &&
       hebrewCompressionLimit.disabled && hebrewCompressionLimitValue.value === "Unlimited";
@@ -297,7 +419,51 @@ async function run() {
       enabledSaved.hebrewCompressionLimit === 65 && !hebrewCompressionLimit.disabled;
     const hebrewCompressionChangesPersist = hebrewCompressionZeroLimitPersisted &&
       hebrewCompressionMaximum65Persisted && hebrewCompressionUncheckedPersisted && hebrewCompressionEnabledPersisted;
+    const hebrewCompressionDoesNotChangeRustBreakpoints =
+      zeroLimitPlan === maximumLimitPlan && maximumLimitPlan === unlimitedPlan && reader.getLastLayoutPlan()?.rows?.length > 0;
     reader.state.activeRows = rows;
+    reader.renderPassage();
+
+    const previousTransliterationLimit = reader.state.settings.transliterationCompressionLimit;
+    const previousTransliterationLimitEnabled = reader.state.settings.transliterationCompressionEnabled;
+    reader.state.settings.columnMask = 3;
+    reader.state.settings.transliterationCompressionEnabled = true;
+    reader.state.settings.transliterationCompressionLimit = 0;
+    reader.state.activeRows = [{
+      reference: "Transliteration Limit 1:1", hebrew: "אָב", transliteration: "supercalifragilisticexpialidocious",
+      transliterationWords: ["supercalifragilisticexpialidocious"], english: ""
+    }];
+    reader.renderPassage(false, 439);
+    const transliterationEmergencyScale = reader.getLastLayoutPlan()?.rows?.find(row => row.track === 1)?.scale;
+    const transliterationCompressionWarningVisible = Number.isFinite(transliterationEmergencyScale) &&
+      transliterationEmergencyScale < 0.999 &&
+      doc.getElementById("readerNotice").textContent.includes("exceeded its selected compression limit") &&
+      doc.getElementById("readerNotice").dataset.transliterationCompressionWarning === "true";
+
+    const previousEnglishHyphenation = reader.state.settings.englishHyphenation;
+    reader.state.settings.columnMask = 7;
+    reader.state.settings.englishHyphenation = true;
+    reader.state.activeRows = [{
+      ...rows[0], reference: "Hyphenation Fixture 1:1",
+      english: "pneumonoultramicroscopicsilicovolcanoconiosis"
+    }];
+    reader.renderPassage(false, 439);
+    const nativeHyphenationPlan = reader.getLastLayoutPlan();
+    const nativeHyphenationMapped = nativeHyphenationPlan?.rows?.some(row => row.track === 2 && row.text.includes("-")) &&
+      exactPlanToDom(reader, passage) && [...passage.querySelectorAll(".english-column .line-body")]
+        .some(body => body.textContent.includes("-"));
+    reader.state.activeRows = [{
+      reference: "Markup Fixture 1:1", hebrew: "<strong>אָב</strong> בֵּן", transliteration: "av ben",
+      transliterationWords: ["av", "ben"], english: "<em>first word</em>"
+    }];
+    reader.renderPassage(false, 439);
+    const safeEmphasisMapped = Boolean(passage.querySelector(".hebrew-column .line-body strong")) &&
+      Boolean(passage.querySelector(".english-column .line-body em")) && exactPlanToDom(reader, passage);
+    reader.state.settings.englishHyphenation = previousEnglishHyphenation;
+    reader.state.settings.transliterationCompressionLimit = previousTransliterationLimit;
+    reader.state.settings.transliterationCompressionEnabled = previousTransliterationLimitEnabled;
+    reader.state.activeRows = rows;
+    reader.state.settings.columnMask = 7;
     reader.renderPassage();
 
     const notes = rows.map(row => ({
@@ -472,6 +638,10 @@ async function run() {
 
     const result = {
       ok: responsiveReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
+        missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping &&
+        unsupportedHebrewChoicesDisabled && staleHebrewChoiceRemapped && selectedEmptyTrackFallsBackToAvailable &&
+        unavailableLatinFallbackWithheld && printColumnGapUsesPoints &&
+        printFontPlannerMapping &&
         screenLinePairsExact &&
         lineSpacingRangeMatchesAndroid && lineSpacingHundredthPersists &&
         printPaperOptionsMatchAndroid && printPaperDimensionsMatchAndroid && printPaperSelectionPersists &&
@@ -479,15 +649,21 @@ async function run() {
         gutterAbove254Rejected && printSettingsClampAt254 && printGeometryStillFailsClosed &&
         hebrewCompressionControlsPresent && hebrewCompressionZeroLimitNoSqueeze &&
         hebrewCompressionMaximum65Capped && hebrewCompressionUncheckedUnlimited && hebrewCompressionChangesPersist &&
+        hebrewCompressionDoesNotChangeRustBreakpoints &&
+        transliterationCompressionWarningVisible && nativeHyphenationMapped &&
+        safeEmphasisMapped &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
         serviceWorkerCacheRevised && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
-      reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize: win.scrollY, currentAnchor: reader.getReflowAnchor(), responsiveReflow, anchorPreserved },
+      reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, responsiveReflow, anchorPreserved },
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
+      sharedLayout: { missingPlanFailsClosed, malformedWasmFailsClosed, sharedPlanToDomExact, planDomFailureReason: sharedPlanToDomFailureReason, sharedRequestMapping, unsupportedHebrewChoicesDisabled, staleHebrewChoiceRemapped, selectedEmptyTrackFallsBackToAvailable, unavailableLatinFallbackWithheld, printColumnGapUsesPoints, printFontPlannerMapping },
+      resizeLayoutDebug,
+      plannerLimits: { transliterationEmergencyScale, transliterationCompressionWarningVisible, nativeHyphenationMapped, safeEmphasisMapped },
       controlParity: {
         lineSpacingRangeMatchesAndroid,
         lineSpacingHundredthPersists,
@@ -510,6 +686,7 @@ async function run() {
         maximum65Scale: maximumLimitScale,
         maximum65Capped: hebrewCompressionMaximum65Capped,
         maximum65Persisted: hebrewCompressionMaximum65Persisted,
+        sameRustBreakpointsAcrossLimits: hebrewCompressionDoesNotChangeRustBreakpoints,
         uncheckedUnlimitedScale: unlimitedScale,
         uncheckedUnlimited: hebrewCompressionUncheckedUnlimited,
         uncheckedPersisted: hebrewCompressionUncheckedPersisted,
@@ -527,7 +704,7 @@ async function run() {
     output.textContent = JSON.stringify(result, null, 2);
     document.body.dataset.result = result.ok ? "pass" : "fail";
   } catch (error) {
-    output.textContent = JSON.stringify({ ok: false, error: String(error), stack: error.stack }, null, 2);
+    output.textContent = JSON.stringify({ ok: false, error: String(error), cause: error.cause ? String(error.cause) : "", stack: error.stack }, null, 2);
     document.body.dataset.result = "fail";
   }
 }
@@ -555,17 +732,42 @@ class ReusableServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def verify_shared_font_inputs() -> None:
+    pairs = {
+        "fonts/ezra-sil-sr.ttf": "assets/fonts/ezra-sil-sr.ttf",
+        "fonts/ezra-sil.ttf": "assets/fonts/hebrew.ttf",
+        "fonts/regular.ttf": "assets/fonts/regular.ttf",
+        "fonts/latin-serif.ttf": "assets/fonts/latin-serif.ttf",
+        "fonts/trope-sans.ttf": "assets/fonts/trope-sans.ttf",
+        "fonts/trope-serif.ttf": "assets/fonts/trope-serif.ttf",
+    }
+    checksums = {}
+    for line in (PWA / "fonts" / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, name = line.split(maxsplit=1)
+        checksums[name] = digest
+    for browser_name, planner_name in pairs.items():
+        browser_path = PWA / browser_name
+        planner_path = ROOT / planner_name
+        browser_digest = hashlib.sha256(browser_path.read_bytes()).hexdigest()
+        planner_digest = hashlib.sha256(planner_path.read_bytes()).hexdigest()
+        if browser_digest != planner_digest:
+            raise SystemExit(f"PWA font does not match Rust planner input: {browser_name} != {planner_name}")
+        if checksums.get(browser_name) != browser_digest:
+            raise SystemExit(f"PWA font checksum is stale: {browser_name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome", help="Chrome/Chromium executable")
     args = parser.parse_args()
+    verify_shared_font_inputs()
     chrome = find_chrome(args.chrome)
     with tempfile.TemporaryDirectory(prefix="reader-pwa-reflow-print-") as temporary:
         temp = Path(temporary)
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:
@@ -575,10 +777,20 @@ def main() -> int:
             command = [
                 chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                 "--disable-background-networking", "--disable-default-apps", "--no-first-run", "--no-default-browser-check",
-                f"--user-data-dir={temp / 'chrome-profile'}", "--virtual-time-budget=15000", "--dump-dom", url
+                f"--user-data-dir={temp / 'chrome-profile'}", "--virtual-time-budget=60000", "--dump-dom", url
             ]
             try:
-                completed = subprocess.run(command, capture_output=True, text=True, timeout=45, check=False)
+                completed = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
+            except subprocess.TimeoutExpired as error:
+                def partial(value: str | bytes | None) -> str:
+                    if isinstance(value, bytes):
+                        return value.decode("utf-8", errors="replace")
+                    return value or ""
+
+                print("Browser fixture timed out; partial browser output follows:")
+                print(partial(error.stdout)[-6000:])
+                print(partial(error.stderr)[-4000:])
+                return 124
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
