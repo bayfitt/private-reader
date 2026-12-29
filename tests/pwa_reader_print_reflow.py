@@ -163,8 +163,33 @@ async function run() {
     const reader = app();
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
+    await wait(150);
+    const originalFetch = win.fetch;
+    const invitationCode = doc.getElementById("invitationCode");
+    invitationCode.value = "fixture-invitation";
+    win.fetch = async () => new win.Response(null, { status: 403 });
+    await reader.redeemInvitation(invitationCode.value);
+    const invite403RemainsRetryable = reader.state.pendingBrowserExchange?.invitation === "fixture-invitation" &&
+      invitationCode.value === "fixture-invitation" &&
+      doc.getElementById("inviteStatus").textContent.includes("Reader HTTPS address");
+
+    reader.state.browserSessionActive = true;
+    doc.body.dataset.auth = "connected";
+    const csrfSettingsDialog = doc.getElementById("settingsDialog");
+    csrfSettingsDialog.showModal();
+    await reader.signOutBrowser();
+    const logout403DoesNotSignOutLocally = reader.state.browserSessionActive &&
+      doc.body.dataset.auth === "connected" && csrfSettingsDialog.open &&
+      doc.getElementById("settingsResult").textContent.includes("Reader HTTPS address");
+    csrfSettingsDialog.close();
+    reader.state.browserSessionActive = false;
+    reader.state.pendingBrowserExchange = null;
+    invitationCode.value = "";
+    win.fetch = originalFetch;
+    const sessionCsrfUiErrorsPreserveState = invite403RemainsRetryable && logout403DoesNotSignOutLocally;
+
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v19-immersive-reading";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v20-session-csrf";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
     let serviceWorkerActivate;
@@ -179,6 +204,7 @@ async function run() {
       keys: () => Promise.resolve([
         "private-reader-shell-v18-menu-size",
         "private-reader-shell-v19-immersive-reading",
+        "private-reader-shell-v20-session-csrf",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -190,8 +216,10 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 1 &&
-      deletedWorkerCaches[0] === "private-reader-shell-v18-menu-size" &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 2 &&
+      deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
+      deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -844,6 +872,7 @@ async function run() {
         hebrewCompressionDoesNotChangeRustBreakpoints &&
         transliterationCompressionWarningVisible && nativeHyphenationMapped &&
         safeEmphasisMapped &&
+        sessionCsrfUiErrorsPreserveState &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
@@ -865,6 +894,7 @@ async function run() {
         passagePaddingLeft: passageDefaultStyle.paddingLeft,
         passagePaddingRight: passageDefaultStyle.paddingRight
       },
+      sessionCsrf: { invite403RemainsRetryable, logout403DoesNotSignOutLocally },
       orientation: {
         landscapeViewport,
         landscapeFillsViewport,
@@ -945,7 +975,9 @@ async function run() {
   }
 }
 
-frame.addEventListener("load", () => setTimeout(run, 100));
+const scheduleRun = () => setTimeout(run, 100);
+if (frame.contentDocument?.readyState === "complete") scheduleRun();
+else frame.addEventListener("load", scheduleRun, { once: true });
 </script></body></html>'''
 
 
@@ -1003,7 +1035,7 @@ def main() -> int:
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

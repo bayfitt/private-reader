@@ -1484,7 +1484,11 @@ async function redeemInvitation(value) {
     const exchange = state.pendingBrowserExchange;
     const response = await sessionFetch(WEB_SESSION_URL, {
       method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Private-Reader-Request": "same-origin"
+      },
       body: JSON.stringify({
         invitation,
         session_id: exchange.sessionId,
@@ -1492,7 +1496,10 @@ async function redeemInvitation(value) {
       })
     });
     if (response.status !== 204) {
-      if ([400, 401, 403, 409].includes(response.status)) {
+      if (response.status === 403) {
+        throw new ReaderError("The Reader could not verify this browser request. Open this page at its Reader HTTPS address and try again.", undefined, "session-origin-rejected");
+      }
+      if ([400, 401, 409].includes(response.status)) {
         throw new ReaderError("This invitation can’t be used. Ask the person who sent it for a new one.", undefined, "invalid-invite");
       }
       if (response.status === 429) throw new ReaderError("Please wait a moment, then try the invitation again.", undefined, "invite-throttled");
@@ -1521,8 +1528,19 @@ async function signOutBrowser() {
   const button = el("signOutButton");
   button.disabled = true;
   try {
-    const response = await sessionFetch(`${WEB_SESSION_URL}/logout`, { method: "POST", headers: { Accept: "application/json" } });
-    if (![204, 401, 403].includes(response.status)) throw new ReaderError("Could not sign out. Try again.");
+    const response = await sessionFetch(`${WEB_SESSION_URL}/logout`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Private-Reader-Request": "same-origin"
+      },
+      body: "{}"
+    });
+    if (response.status === 403) {
+      throw new ReaderError("The Reader could not verify this browser request. Open this page at its Reader HTTPS address and try again.", undefined, "session-origin-rejected");
+    }
+    if (response.status !== 204) throw new ReaderError("Could not sign out. Try again.");
     el("settingsDialog").close();
     showInvitation("You have signed out of this browser.");
   } catch (error) {

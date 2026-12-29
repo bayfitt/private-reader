@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v19-immersive-reading";
+const CACHE = "private-reader-shell-v20-session-csrf";
 const SHELL = [
   "./",
   "./index.html",

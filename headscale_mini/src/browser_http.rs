@@ -3,7 +3,7 @@
 //! Browser access is checked here before any private snapshot object is read.
 
 use crate::state;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use reader_hub::catalog::{self, Snapshot};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,8 @@ const SESSION_ROUTE: &str = "/api/private-reader/web/session";
 const LOGOUT_ROUTE: &str = "/api/private-reader/web/session/logout";
 const PRINT_ROUTE: &str = "/api/print/v1/render";
 const COOKIE_NAME: &str = "private_reader_session";
+const SAME_ORIGIN_HEADER: &str = "x-private-reader-request";
+const SAME_ORIGIN_VALUE: &str = "same-origin";
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 20 * 1024;
 const MAX_SESSION_BODY_BYTES: usize = 4 * 1024;
@@ -42,6 +44,9 @@ struct Request {
     target: String,
     content_type: Option<String>,
     cookie: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    same_origin_marker: Option<String>,
     body: Vec<u8>,
 }
 
@@ -113,16 +118,12 @@ async fn handle_connection<App: RegistryAccess>(
     if request.target == SESSION_ROUTE {
         return match request.method.as_str() {
             "GET" => session_status(&mut stream, &controller, request.cookie.as_deref()).await,
-            "POST" => redeem_session(&mut stream, controller, request).await,
+            "POST" => handle_session_post(&mut stream, controller, request).await,
             _ => method_not_allowed(&mut stream, "GET, POST").await,
         };
     }
     if request.target == LOGOUT_ROUTE {
-        return if request.method == "POST" {
-            logout(&mut stream, controller, request.cookie.as_deref()).await
-        } else {
-            method_not_allowed(&mut stream, "POST").await
-        };
+        return handle_logout_post(&mut stream, controller, request).await;
     }
     if request.target == PRINT_ROUTE {
         if request.method != "POST" {
@@ -182,6 +183,40 @@ async fn handle_connection<App: RegistryAccess>(
         }
     }
     write_response(&mut stream, 404, "text/plain", b"", "").await
+}
+
+async fn handle_session_post<App: RegistryAccess>(
+    stream: &mut TcpStream,
+    controller: Arc<App>,
+    request: Request,
+) -> Result<()> {
+    if !has_same_origin_browser_provenance(&request) {
+        return write_response(stream, 403, "text/plain", b"", "").await;
+    }
+    redeem_session(stream, controller, request).await
+}
+
+async fn handle_logout_post<App: RegistryAccess>(
+    stream: &mut TcpStream,
+    controller: Arc<App>,
+    request: Request,
+) -> Result<()> {
+    if request.method != "POST" {
+        return method_not_allowed(stream, "POST").await;
+    }
+    if !has_same_origin_browser_provenance(&request) {
+        return write_response(stream, 403, "text/plain", b"", "").await;
+    }
+    if request.body.len() > MAX_SESSION_BODY_BYTES {
+        return write_response(stream, 413, "text/plain", b"", "").await;
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        return write_response(stream, 415, "text/plain", b"", "").await;
+    }
+    if !is_empty_json_object(&request.body) {
+        return write_response(stream, 400, "text/plain", b"", "").await;
+    }
+    logout(stream, controller, request.cookie.as_deref()).await
 }
 
 fn is_private_path(path: &str) -> bool {
@@ -311,6 +346,74 @@ fn is_json_content_type(content_type: Option<&str>) -> bool {
     })
 }
 
+/// State-changing browser routes require request provenance that ordinary
+/// cross-origin forms cannot supply. The Origin must be an HTTPS origin and
+/// the custom header forces browsers to perform a CORS preflight for a
+/// cross-origin fetch. This guest deliberately enables no CORS policy. When
+/// Fetch Metadata is available, only an exact same-origin request is accepted;
+/// `same-site` is insufficient for sibling tailnet devices.
+fn has_same_origin_browser_provenance(request: &Request) -> bool {
+    request.origin.as_deref().is_some_and(is_https_origin)
+        && request.same_origin_marker.as_deref() == Some(SAME_ORIGIN_VALUE)
+        && request
+            .sec_fetch_site
+            .as_deref()
+            .is_none_or(|site| site == "same-origin")
+}
+
+fn is_https_origin(value: &str) -> bool {
+    let Some(authority) = value.strip_prefix("https://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || authority.contains(['/', '\\', '?', '#', '@'])
+    {
+        return false;
+    }
+
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port);
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) if !port.contains(':') => (host, Some(port)),
+        Some(_) => return false,
+        None => (authority, None),
+    };
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let valid_ip = host.parse::<std::net::Ipv4Addr>().is_ok();
+    let valid_dns = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    (valid_ip || valid_dns) && port.is_none_or(valid_port)
+}
+
+fn is_empty_json_object(body: &[u8]) -> bool {
+    matches!(serde_json::from_slice::<serde_json::Value>(body), Ok(serde_json::Value::Object(map)) if map.is_empty())
+}
+
 async fn logout<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: Arc<App>,
@@ -400,6 +503,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     );
     let mut content_type = None;
     let mut cookie_header = None;
+    let mut origin = None;
+    let mut sec_fetch_site = None;
+    let mut same_origin_marker = None;
     let mut content_length = None;
     let mut host_seen = false;
     for line in lines {
@@ -428,6 +534,18 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
         } else if name.eq_ignore_ascii_case("cookie") {
             ensure!(cookie_header.is_none(), "duplicate Cookie header");
             cookie_header = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("origin") {
+            ensure!(origin.is_none(), "duplicate Origin header");
+            origin = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            ensure!(sec_fetch_site.is_none(), "duplicate Sec-Fetch-Site header");
+            sec_fetch_site = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case(SAME_ORIGIN_HEADER) {
+            ensure!(
+                same_origin_marker.is_none(),
+                "duplicate same-origin request header"
+            );
+            same_origin_marker = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("host") {
             ensure!(!host_seen && !value.is_empty(), "invalid Host header");
             host_seen = true;
@@ -455,6 +573,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
         target: target.to_owned(),
         content_type,
         cookie: cookie_header,
+        origin,
+        sec_fetch_site,
+        same_origin_marker,
         body,
     })
 }
@@ -543,13 +664,73 @@ async fn write_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        PRINT_ROUTE, derived_session_token, is_json_content_type, is_private_path, read_request,
-        session_cookie, valid_hex, valid_session_token,
+        derived_session_token, handle_logout_post, handle_session_post,
+        has_same_origin_browser_provenance, is_empty_json_object, is_json_content_type,
+        is_private_path, read_request, session_cookie, session_status_code, valid_hex,
+        valid_session_token, RegistryAccess, Request, PRINT_ROUTE,
+    };
+    use crate::state;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{SystemTime, UNIX_EPOCH},
     };
     use tokio::{
-        io::AsyncWriteExt,
+        io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    struct TestApp(Mutex<state::Registry>);
+
+    impl RegistryAccess for TestApp {
+        fn registry(&self) -> &Mutex<state::Registry> {
+            &self.0
+        }
+    }
+
+    fn test_registry() -> (Arc<TestApp>, PathBuf) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "reader-hermit-browser-http-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = state::Registry::open(&path, true).unwrap();
+        (Arc::new(TestApp(Mutex::new(registry))), path)
+    }
+
+    async fn invoke_session_post(app: Arc<TestApp>, request: Request) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        handle_session_post(&mut server, app, request)
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut client = client;
+        client.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    async fn invoke_logout_post(app: Arc<TestApp>, request: Request) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        handle_logout_post(&mut server, app, request).await.unwrap();
+        let mut response = Vec::new();
+        let mut client = client;
+        client.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
 
     #[test]
     fn browser_private_paths_are_gated_but_shell_is_public() {
@@ -587,6 +768,27 @@ mod tests {
         assert!(request.body.is_empty());
     }
 
+    #[tokio::test]
+    async fn browser_http_parser_rejects_duplicate_security_headers() {
+        for duplicate in [
+            "Origin: https://reader.tailnet.ts.net\r\nOrigin: https://other.tailnet.ts.net\r\n",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-site\r\n",
+            "X-Private-Reader-Request: same-origin\r\nX-Private-Reader-Request: same-origin\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = TcpStream::connect(address).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let writer = tokio::spawn(async move {
+                let mut client = client;
+                let request = format!("POST / HTTP/1.1\r\nHost: reader.test\r\n{duplicate}\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+            });
+            assert!(read_request(&mut server).await.is_err());
+            writer.await.unwrap();
+        }
+    }
+
     #[test]
     fn browser_cookie_requires_one_canonical_session_bearer() {
         let token = format!("browser-session-{}", "a".repeat(64));
@@ -596,14 +798,12 @@ mod tests {
             Some(token)
         );
         assert!(session_cookie("private_reader_session=bad").is_none());
-        assert!(
-            session_cookie(&format!(
-                "private_reader_session={}; private_reader_session={}",
-                format!("browser-session-{}", "a".repeat(64)),
-                format!("browser-session-{}", "b".repeat(64))
-            ))
-            .is_none()
-        );
+        assert!(session_cookie(&format!(
+            "private_reader_session={}; private_reader_session={}",
+            format!("browser-session-{}", "a".repeat(64)),
+            format!("browser-session-{}", "b".repeat(64))
+        ))
+        .is_none());
         assert!(valid_hex(&"f".repeat(32), 32));
         assert!(!valid_hex(&"F".repeat(32), 32));
     }
@@ -627,5 +827,194 @@ mod tests {
         )));
         assert!(!is_json_content_type(Some("text/plain")));
         assert!(!is_json_content_type(None));
+    }
+
+    fn request_with_provenance(
+        origin: Option<&str>,
+        marker: Option<&str>,
+        site: Option<&str>,
+    ) -> Request {
+        Request {
+            method: "POST".to_owned(),
+            target: "/api/private-reader/web/session/logout".to_owned(),
+            content_type: Some("application/json".to_owned()),
+            cookie: None,
+            origin: origin.map(str::to_owned),
+            sec_fetch_site: site.map(str::to_owned),
+            same_origin_marker: marker.map(str::to_owned),
+            body: b"{}".to_vec(),
+        }
+    }
+
+    fn session_exchange_request(invitation: &str, origin: &str, site: &str) -> Request {
+        let session_id = "a".repeat(32);
+        let session_secret = "b".repeat(64);
+        Request {
+            method: "POST".to_owned(),
+            target: "/api/private-reader/web/session".to_owned(),
+            content_type: Some("application/json".to_owned()),
+            cookie: None,
+            origin: Some(origin.to_owned()),
+            sec_fetch_site: Some(site.to_owned()),
+            same_origin_marker: Some("same-origin".to_owned()),
+            body: serde_json::to_vec(&serde_json::json!({
+                "invitation": invitation,
+                "session_id": session_id,
+                "session_secret": session_secret
+            }))
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn browser_logout_guard_rejects_sibling_same_site_origin() {
+        let sibling = request_with_provenance(
+            Some("https://other-device.tailnet.ts.net"),
+            Some("same-origin"),
+            Some("same-site"),
+        );
+        assert!(!has_same_origin_browser_provenance(&sibling));
+    }
+
+    #[test]
+    fn browser_state_change_guard_rejects_missing_or_malformed_provenance() {
+        for request in [
+            request_with_provenance(None, Some("same-origin"), Some("same-origin")),
+            request_with_provenance(Some("null"), Some("same-origin"), Some("same-origin")),
+            request_with_provenance(
+                Some("http://reader.tailnet.ts.net"),
+                Some("same-origin"),
+                Some("same-origin"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net/path"),
+                Some("same-origin"),
+                Some("same-origin"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net"),
+                None,
+                Some("same-origin"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net"),
+                Some("wrong"),
+                Some("same-origin"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net"),
+                Some("same-origin"),
+                Some("cross-site"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net"),
+                Some("same-origin"),
+                Some("none"),
+            ),
+            request_with_provenance(
+                Some("https://reader.tailnet.ts.net"),
+                Some("same-origin"),
+                Some("invalid"),
+            ),
+        ] {
+            assert!(!has_same_origin_browser_provenance(&request));
+        }
+        assert!(!is_empty_json_object(b"not-json"));
+        assert!(!is_empty_json_object(b"{\"other\":true}"));
+        assert!(is_empty_json_object(b"{}"));
+    }
+
+    #[test]
+    fn browser_logout_guard_accepts_same_origin_https_request() {
+        let legitimate = request_with_provenance(
+            Some("https://reader.tailnet.ts.net"),
+            Some("same-origin"),
+            Some("same-origin"),
+        );
+        assert!(has_same_origin_browser_provenance(&legitimate));
+        assert!(is_empty_json_object(&legitimate.body));
+        let without_fetch_metadata = request_with_provenance(
+            Some("https://reader.tailnet.ts.net"),
+            Some("same-origin"),
+            None,
+        );
+        assert!(has_same_origin_browser_provenance(&without_fetch_metadata));
+    }
+
+    #[tokio::test]
+    async fn browser_session_exchange_rejects_sibling_and_preserves_invite() {
+        let (app, path) = test_registry();
+        let invitation = app
+            .registry()
+            .lock()
+            .unwrap()
+            .issue_browser_invite(600)
+            .unwrap();
+        let denied = invoke_session_post(
+            app.clone(),
+            session_exchange_request(
+                &invitation.token,
+                "https://other-device.tailnet.ts.net",
+                "same-site",
+            ),
+        )
+        .await;
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+
+        let accepted = invoke_session_post(
+            app.clone(),
+            session_exchange_request(
+                &invitation.token,
+                "https://reader.tailnet.ts.net",
+                "same-origin",
+            ),
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 204"), "{accepted}");
+        let token = derived_session_token(&"a".repeat(32), &"b".repeat(64));
+        let cookie = format!("{}={token}", super::COOKIE_NAME);
+        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 204);
+        drop(app);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_logout_rejects_sibling_without_revoking_then_accepts_same_origin() {
+        let (app, path) = test_registry();
+        let invitation = app
+            .registry()
+            .lock()
+            .unwrap()
+            .issue_browser_invite(600)
+            .unwrap();
+        let token = derived_session_token(&"c".repeat(32), &"d".repeat(64));
+        app.registry()
+            .lock()
+            .unwrap()
+            .redeem_browser_invite(&invitation.token, &token, 600)
+            .unwrap();
+        let cookie = format!("{}={token}", super::COOKIE_NAME);
+
+        let mut sibling = request_with_provenance(
+            Some("https://other-device.tailnet.ts.net"),
+            Some("same-origin"),
+            Some("same-site"),
+        );
+        sibling.cookie = Some(cookie.clone());
+        let denied = invoke_logout_post(app.clone(), sibling).await;
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 204);
+
+        let mut same_origin = request_with_provenance(
+            Some("https://reader.tailnet.ts.net"),
+            Some("same-origin"),
+            Some("same-origin"),
+        );
+        same_origin.cookie = Some(cookie.clone());
+        let accepted = invoke_logout_post(app.clone(), same_origin).await;
+        assert!(accepted.starts_with("HTTP/1.1 204"), "{accepted}");
+        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 403);
+        drop(app);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
