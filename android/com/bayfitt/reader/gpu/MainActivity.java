@@ -698,7 +698,9 @@ public final class MainActivity extends Activity {
 
     private void updatePresentation(){
         boolean readerOnly=!libraryShown&&!menuShown;
-        passageHeader.setVisibility(readerOnly&&haveReading?View.VISIBLE:View.GONE);
+        // Keep the reading surface edge-to-edge; Settings stays reachable through
+        // the existing triple-tap reader menu while the passage is visible.
+        passageHeader.setVisibility(View.GONE);
         menuPane.setVisibility(menuShown?View.VISIBLE:View.GONE);
         if(!readerOnly)commentaryBar.setVisibility(View.GONE);
         else if(commentaryLoad!=null)revealCommentary.run();
