@@ -167,6 +167,11 @@ pub struct Page {
     pub title: String,
     pub text: Vec<Placed>,
 }
+#[derive(Clone, Debug)]
+struct PendingFootnoteLine {
+    placed: Placed,
+    gap_before: f32,
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Snapshot {
     pub settings: Settings,
@@ -285,6 +290,7 @@ fn append_footnotes(
     cancel: &AtomicBool,
     page: &mut Page,
     y: &mut f32,
+    pending: &mut BTreeMap<usize, Vec<PendingFootnoteLine>>,
 ) -> Result<()> {
     let latin_fallback = settings.columns[1]
         && !settings.columns[0]
@@ -292,7 +298,6 @@ fn append_footnotes(
         && verse.display.trim().is_empty()
         && !verse.hebrew.trim().is_empty();
     let visible = [settings.columns[0] || settings.columns[1] || latin_fallback, false, settings.columns[2]];
-    let mut wrote_note = false;
     for track in 0..3 {
         if !visible[track] {
             continue;
@@ -307,7 +312,6 @@ fn append_footnotes(
             } else {
                 format!("{}: {}", note.number, note.text)
             };
-            wrote_note = true;
             let rtl = track == 0;
             let mut offset = 0usize;
             let mut first_line = true;
@@ -324,36 +328,71 @@ fn append_footnotes(
                 let Some(line) = lines.first() else { break; };
                 let line_height = config.size * 1.42;
                 let gap = if first_line { config.size * 0.3 } else { 0. };
-                if *y + gap + line_height > config.height && !page.text.is_empty() {
+                let current_note_height = pending
+                    .get(&page.number)
+                    .map_or(0., |lines| footnote_height(lines));
+                let next_note_height = current_note_height + gap + line_height;
+                if *y > config.height - next_note_height + 0.01
+                    && (!page.text.is_empty() || current_note_height > 0.)
+                {
                     write_page(dir, page)?;
                     *page = new_page(settings, page.number + 1);
                     *y = 0.;
                     continue;
                 }
-                if line_height > config.height {
+                if gap + line_height > config.height {
                     return Err("Footnote row exceeds usable page height".into());
                 }
-                *y += gap;
                 let left = config.margin();
-                page.text.push(Placed {
-                    shape: line.clone(),
-                    x: page.left + if rtl { left + width - line.hi } else { left - line.lo },
-                    baseline: settings.top + *y + config.size * 1.12,
-                    scale_x: 1.,
-                    color: [0., 0., 0., 1.],
-                });
+                pending
+                    .entry(page.number)
+                    .or_default()
+                    .push(PendingFootnoteLine {
+                        placed: Placed {
+                            shape: line.clone(),
+                            x: page.left + if rtl { left + width - line.hi } else { left - line.lo },
+                            baseline: 0.,
+                            scale_x: 1.,
+                            color: [0., 0., 0., 1.],
+                        },
+                        gap_before: gap,
+                    });
                 offset += line.text.len();
-                *y += line_height;
                 first_line = false;
             }
         }
     }
-    if wrote_note {
-        // Leave enough space that the next verse number cannot touch the last
-        // line of a footnote, even when a note ends exactly at a line boundary.
-        *y += (settings.size * 0.25).clamp(2., 6.);
-    }
     Ok(())
+}
+fn footnote_height(lines: &[PendingFootnoteLine]) -> f32 {
+    lines
+        .iter()
+        .map(|line| line.gap_before + line.placed.shape.size * 1.42)
+        .sum()
+}
+fn body_limit(
+    settings: &Settings,
+    page: &Page,
+    pending: &BTreeMap<usize, Vec<PendingFootnoteLine>>,
+) -> f32 {
+    (settings.layout(page.number).height
+        - pending.get(&page.number).map_or(0., |lines| footnote_height(lines)))
+    .max(0.)
+}
+fn place_bottom_footnotes(
+    page: &mut Page,
+    settings: &Settings,
+    lines: Vec<PendingFootnoteLine>,
+) {
+    let layout = settings.layout(page.number);
+    let mut y = layout.height - footnote_height(&lines);
+    for mut line in lines {
+        let line_height = line.placed.shape.size * 1.42;
+        y += line.gap_before;
+        line.placed.baseline = settings.top + y + line.placed.shape.size * 1.12;
+        page.text.push(line.placed);
+        y += line_height;
+    }
 }
 pub fn hebrew_number(mut n: usize) -> String {
     let mut s = String::new();
@@ -486,6 +525,7 @@ pub fn paginate(
     let mut y = 0.;
     let mut verses = 0;
     let notices = Vec::new();
+    let mut pending_footnotes = BTreeMap::<usize, Vec<PendingFootnoteLine>>::new();
     for source in sources {
         check(cancel)?;
         let vv: Vec<Verse> =
@@ -524,8 +564,26 @@ pub fn paginate(
             let mut cursor = 0;
             let mut english_cursor = 0;
             if paired.is_none() || !(settings.columns[0] && settings.columns[1]) {
-                independent_print(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
-                append_footnotes(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
+                independent_print(
+                    &v,
+                    &settings,
+                    dir,
+                    fonts,
+                    cancel,
+                    &mut page,
+                    &mut y,
+                    &pending_footnotes,
+                )?;
+                append_footnotes(
+                    &v,
+                    &settings,
+                    dir,
+                    fonts,
+                    cancel,
+                    &mut page,
+                    &mut y,
+                    &mut pending_footnotes,
+                )?;
                 continue;
             }
             let paired = paired.unwrap();
@@ -566,7 +624,9 @@ pub fn paginate(
                 while !pending_rows.is_empty() {
                     check(cancel)?;
                     let row_height = body_line_height(&settings, c, c.columns);
-                    if y + row_height > c.height && !page.text.is_empty() {
+                    if y + row_height > body_limit(&settings, &page, &pending_footnotes)
+                        && (!page.text.is_empty() || pending_footnotes.contains_key(&page.number))
+                    {
                         break;
                     }
                     if row_height > c.height {
@@ -612,7 +672,9 @@ pub fn paginate(
                     let c = settings.layout(page.number);
                     let row_height = body_line_height(&settings, c, c.columns);
                     let section_size = settings.track_sizes_at(c.size)[0];
-                    if y + row_height * 0.6 > c.height {
+                    if y + row_height * 0.6 > body_limit(&settings, &page, &pending_footnotes)
+                        && (!page.text.is_empty() || pending_footnotes.contains_key(&page.number))
+                    {
                         write_page(dir, &page)?;
                         page = new_page(&settings, page.number + 1);
                         y = 0.;
@@ -628,7 +690,16 @@ pub fn paginate(
                     y += row_height * 0.6;
                 }
             }
-            append_footnotes(&v, &settings, dir, fonts, cancel, &mut page, &mut y)?;
+            append_footnotes(
+                &v,
+                &settings,
+                dir,
+                fonts,
+                cancel,
+                &mut page,
+                &mut y,
+                &mut pending_footnotes,
+            )?;
         }
     }
     if verses == 0 {
@@ -651,6 +722,11 @@ pub fn paginate(
             notices: notices.clone(),
         };
         let mut p = read_page(&snap, n)?;
+        place_bottom_footnotes(
+            &mut p,
+            &settings,
+            pending_footnotes.remove(&n).unwrap_or_default(),
+        );
         let layout = settings.layout(n);
         let hf = layout.hebrew_font;
         let ef = layout.english_font;
@@ -741,6 +817,7 @@ fn independent_print(
     cancel: &AtomicBool,
     page: &mut Page,
     y: &mut f32,
+    pending_footnotes: &BTreeMap<usize, Vec<PendingFootnoteLine>>,
 ) -> Result<()> {
     let latin_fallback = s.columns[1] && !s.columns[0]
         && v.display.trim().is_empty() && v.plain.trim().is_empty() && !v.hebrew.trim().is_empty();
@@ -761,7 +838,9 @@ fn independent_print(
     let mut offsets = [0usize; 3];
     let initial = s.layout(page.number);
     let initial_line_height = body_line_height(s, initial, visible);
-    if *y + initial_line_height * 2. > initial.height && !page.text.is_empty() {
+    if *y + initial_line_height * 2. > body_limit(s, page, pending_footnotes)
+        && (!page.text.is_empty() || pending_footnotes.contains_key(&page.number))
+    {
         write_page(dir, page)?;
         *page = new_page(s, page.number + 1);
         *y = 0.;
@@ -792,7 +871,9 @@ fn independent_print(
         let mut c = s.layout(page.number);
         c.columns = visible;
         let mut row_height = body_line_height(s, c, visible);
-        if *y + row_height > c.height && !page.text.is_empty() {
+        if *y + row_height > body_limit(s, page, pending_footnotes)
+            && (!page.text.is_empty() || pending_footnotes.contains_key(&page.number))
+        {
             write_page(dir, page)?;
             *page = new_page(s, page.number + 1);
             *y = 0.;
@@ -1407,6 +1488,178 @@ mod tests {
         assert_eq!(unlimited.len(), 1, "an overwide solo word fits one line when unlimited");
         assert!(unlimited[0].scale_x < 0.35);
         assert_eq!(unlimited[0].shape.text, latin);
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn source_footnotes_are_grouped_at_the_bottom_after_page_verse_text() {
+        let (first_text, first_bold, notes) = crate::footnotes::parse(
+            "First verse<sup>EN01</sup><i class=\"footnote\">Commentary details that should remain at the bottom of the printed page, after the later verse text.</i>",
+        )
+        .unwrap();
+        let verses = [
+            Verse {
+                reference: "Test 1:1".into(),
+                english: Some(first_text),
+                bold: [vec![], vec![], first_bold],
+                footnotes: [vec![], vec![], notes],
+                ..Verse::default()
+            },
+            Verse {
+                reference: "Test 1:2".into(),
+                english: Some("Second verse body follows the first note source.".into()),
+                ..Verse::default()
+            },
+        ];
+        let source = std::env::temp_dir().join(format!(
+            "reader-print-bottom-footnote-{}.json",
+            std::process::id()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "reader-print-bottom-footnote-pages-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&verses).unwrap()).unwrap();
+        let settings = Settings {
+            width: 240.,
+            height: 260.,
+            top: 8.,
+            bottom: 10.,
+            inside: 12.,
+            outside: 12.,
+            size: 10.,
+            columns: [false, false, true],
+            ..Settings::default()
+        };
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            settings.clone(),
+            &root,
+            fonts(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(snapshot.pages, 1, "the fixture should fit on one page");
+        let page = read_page(&snapshot, 1).unwrap();
+        let body_baseline = page
+            .text
+            .iter()
+            .filter(|placed| placed.shape.size >= settings.size)
+            .map(|placed| placed.baseline)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let notes = page
+            .text
+            .iter()
+            .filter(|placed| placed.shape.size < settings.size * 0.9 && placed.shape.size > 6.)
+            .filter(|placed| placed.shape.text.chars().any(char::is_alphabetic))
+            .collect::<Vec<_>>();
+        assert!(notes.len() >= 2, "the long commentary should wrap across lines");
+        assert!(
+            notes.iter().all(|placed| placed.baseline > body_baseline),
+            "commentary lines belong below all verse text on the page"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|placed| placed.baseline <= page.height - settings.bottom - 12.),
+            "commentary stays above the required page-label footer"
+        );
+        assert!(notes.iter().any(|placed| placed.shape.text.contains("Commentary")));
+
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn source_footnotes_stay_below_body_on_every_page_after_page_breaks() {
+        let mut verses = Vec::new();
+        for number in 1..=18 {
+            let html = format!(
+                "Body verse {number} remains readable above its commentary.<sup>EN{number:02}</sup><i class=\"footnote\">Commentary-{number:02}.</i>"
+            );
+            let (english, bold, footnotes) = crate::footnotes::parse(&html).unwrap();
+            verses.push(Verse {
+                reference: format!("Test 1:{number}"),
+                english: Some(english),
+                bold: [vec![], vec![], bold],
+                footnotes: [vec![], vec![], footnotes],
+                ..Verse::default()
+            });
+        }
+        let source = std::env::temp_dir().join(format!(
+            "reader-print-bottom-footnote-pages-source-{}.json",
+            std::process::id()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "reader-print-bottom-footnote-pages-multi-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::write(&source, serde_json::to_vec(&verses).unwrap()).unwrap();
+        let settings = Settings {
+            width: 240.,
+            height: 220.,
+            top: 8.,
+            bottom: 10.,
+            inside: 12.,
+            outside: 12.,
+            size: 12.,
+            columns: [false, false, true],
+            ..Settings::default()
+        };
+        let snapshot = paginate(
+            std::slice::from_ref(&source),
+            settings.clone(),
+            &root,
+            fonts(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(snapshot.pages > 1, "the fixture must force page breaks");
+
+        for number in 1..=snapshot.pages {
+            let page = read_page(&snapshot, number).unwrap();
+            let body = page
+                .text
+                .iter()
+                .enumerate()
+                .filter(|(_, placed)| placed.shape.size >= settings.size)
+                .collect::<Vec<_>>();
+            let notes = page
+                .text
+                .iter()
+                .enumerate()
+                .filter(|(_, placed)| placed.shape.text.contains("Commentary-"))
+                .collect::<Vec<_>>();
+            assert!(!body.is_empty(), "page {number} should contain verse text");
+            assert!(!notes.is_empty(), "page {number} should contain commentary");
+            let last_body_index = body.last().unwrap().0;
+            let last_body_baseline = body
+                .iter()
+                .map(|(_, placed)| placed.baseline)
+                .fold(f32::NEG_INFINITY, f32::max);
+            for (note_index, note) in &notes {
+                assert!(
+                    *note_index > last_body_index,
+                    "page {number} has verse text after its commentary"
+                );
+                assert!(
+                    note.baseline > last_body_baseline,
+                    "page {number} commentary must be below all verse text"
+                );
+                assert!(
+                    note.baseline >= page.height * 0.6,
+                    "page {number} commentary must be in the footer zone"
+                );
+                assert!(
+                    note.baseline <= page.height - settings.bottom - 12.,
+                    "page {number} commentary must stay above page labels"
+                );
+            }
+        }
+
         let _ = fs::remove_file(source);
         let _ = fs::remove_dir_all(root);
     }
