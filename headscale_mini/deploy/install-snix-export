@@ -7,11 +7,28 @@ rev=2de54893874511d479e671abc31342acb6396b20
 test "$(git rev-parse HEAD)" = "$rev"
 git diff --quiet HEAD --
 example=snix/cli/store/src/bin/reader-snix-export.rs
+hermit_example=snix/cli/store/src/bin/reader-hermit-snapshot-export.rs
 mkdir -p "$(dirname "$example")"
+made_example=0
+made_hermit_example=0
+cleanup() {
+    if [[ $made_example == 1 ]]; then unlink "$example" || true; fi
+    if [[ $made_hermit_example == 1 ]]; then unlink "$hermit_example" || true; fi
+}
+trap cleanup EXIT
 (set -C; cat "$repo/tools/asterinas-image/snix-export.rs" > "$example")
-trap 'unlink "$example"' EXIT
+made_example=1
+(set -C; cat "$repo/tools/asterinas-image/hermit-snapshot-export.rs" > "$hermit_example")
+made_hermit_example=1
+grep -Fq "$rev" "$repo/tools/asterinas-image/hermit-snapshot-export.rs"
 export PROTO_ROOT=$PWD
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
-cargo build --manifest-path snix/Cargo.toml --release --locked -p snix-cli-store --no-default-features --features snix-cli-store/fuse --bin reader-snix-export
+cargo build --manifest-path snix/Cargo.toml --release --locked -p snix-cli-store --no-default-features --features snix-cli-store/fuse --bin snix-store --bin reader-snix-export --bin reader-hermit-snapshot-export
+snix_store_sha256=$(sha256sum "$CARGO_TARGET_DIR/release/snix-store" | awk '{print $1}')
+hermit_exporter_sha256=$(sha256sum "$CARGO_TARGET_DIR/release/reader-hermit-snapshot-export" | awk '{print $1}')
+printf '{"source_revision":"%s","binary_sha256":"%s","hermit_exporter_sha256":"%s"}\n' "$rev" "$snix_store_sha256" "$hermit_exporter_sha256" > "$CARGO_TARGET_DIR/release/snix-store.provenance.json"
+install -Dm755 "$CARGO_TARGET_DIR/release/snix-store" "$HOME/.local/bin/snix-store"
+install -Dm644 "$CARGO_TARGET_DIR/release/snix-store.provenance.json" "$HOME/.local/bin/snix-store.provenance.json"
 install -Dm755 "$CARGO_TARGET_DIR/release/reader-snix-export" "$HOME/.local/bin/reader-snix-export"
+install -Dm755 "$CARGO_TARGET_DIR/release/reader-hermit-snapshot-export" "$HOME/.local/bin/reader-hermit-snapshot-export"

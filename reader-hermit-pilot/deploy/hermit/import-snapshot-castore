@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Import and round-trip verify an immutable Hermit snapshot in local Castore."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+PINNED_SNIX_REV = "2de54893874511d479e671abc31342acb6396b20"
+SNIX_CLI_VERSION = "snix-cli-store 0.1.0"
+STORE_PATH = re.compile(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]+\Z")
+MIN_SPACE_MARGIN = 64 * 1024 * 1024
+
+
+class GateError(Exception):
+    pass
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise GateError(message)
+
+
+def private_directory(path: Path, *, create: bool) -> Path:
+    if path.is_symlink():
+        raise GateError("private directory must not be a symlink")
+    if not path.exists():
+        if not create:
+            raise GateError("private directory does not exist")
+        path.parent.resolve(strict=True)
+        path.mkdir(mode=0o700)
+    resolved = path.resolve(strict=True)
+    metadata = resolved.stat()
+    require(stat.S_ISDIR(metadata.st_mode), "private path must be a directory")
+    require(metadata.st_uid == os.geteuid(), "private directory has a different owner")
+    require(stat.S_IMODE(metadata.st_mode) & 0o077 == 0, "private directory is accessible by other users")
+    require(stat.S_IMODE(metadata.st_mode) & 0o700 == 0o700, "private directory must be owner-writable")
+    return resolved
+
+
+def canonical_input(path: Path) -> Path:
+    require(path.is_absolute(), "snapshot path must be absolute")
+    require(not path.is_symlink(), "snapshot root must not be a symlink")
+    resolved = path.resolve(strict=True)
+    require(resolved.is_dir(), "snapshot path must be a directory")
+    return resolved
+
+
+def canonical_new_output(path: Path) -> tuple[Path, Path]:
+    require(path.is_absolute(), "output path must be absolute")
+    require(path.name not in ("", ".", ".."), "output path must name a new directory")
+    parent = private_directory(path.parent, create=False)
+    output = parent / path.name
+    require(not output.exists() and not output.is_symlink(), "output destination already exists")
+    return parent, output
+
+
+def overlaps(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def run_captured(argv: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(argv, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    except OSError as error:
+        raise GateError("required local tool could not be started") from error
+
+
+def validated_tool_path(binary: str, label: str) -> Path:
+    raw_path = Path(binary)
+    try:
+        metadata = raw_path.lstat()
+        path = raw_path.resolve(strict=True)
+    except OSError as error:
+        raise GateError(f"{label} is unavailable") from error
+    require(stat.S_ISREG(metadata.st_mode), f"{label} must be a regular non-symlink file")
+    require(metadata.st_uid == os.geteuid(), f"{label} has a different owner")
+    require(stat.S_IMODE(metadata.st_mode) & 0o022 == 0, f"{label} is group or world writable")
+    return path
+
+
+def binary_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while chunk := file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_snix_store(binary: str) -> tuple[str, dict[str, str]]:
+    path = validated_tool_path(binary, "snix-store")
+    provenance_path = path.with_name("snix-store.provenance.json")
+    try:
+        provenance_meta = provenance_path.lstat()
+        require(stat.S_ISREG(provenance_meta.st_mode), "snix-store provenance is not a regular file")
+        require(provenance_meta.st_uid == os.geteuid(), "snix-store provenance has a different owner")
+        require(stat.S_IMODE(provenance_meta.st_mode) & 0o022 == 0, "snix-store provenance is group or world writable")
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise GateError("snix-store has no valid pinned build provenance") from error
+    store_sha256 = provenance.get("binary_sha256") if isinstance(provenance, dict) else None
+    exporter_sha256 = provenance.get("hermit_exporter_sha256") if isinstance(provenance, dict) else None
+    require(
+        isinstance(provenance, dict)
+        and provenance.get("source_revision") == PINNED_SNIX_REV
+        and isinstance(store_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", store_sha256) is not None
+        and isinstance(exporter_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", exporter_sha256) is not None,
+        "snix-store build provenance does not match the pinned source",
+    )
+    require(binary_sha256(path) == store_sha256, "snix-store binary does not match its pinned build provenance")
+    return str(path), provenance
+
+
+def validate_hermit_exporter(binary: str, provenance: dict[str, str]) -> str:
+    path = validated_tool_path(binary, "Hermit snapshot exporter")
+    expected = provenance.get("hermit_exporter_sha256")
+    require(
+        isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) is not None,
+        "Hermit exporter digest is missing from pinned build provenance",
+    )
+    require(
+        binary_sha256(path) == expected,
+        "Hermit snapshot exporter does not match its pinned build provenance",
+    )
+    return str(path)
+
+
+def verifier_report(verifier: str, snapshot: Path, digest: str, env: dict[str, str]) -> dict[str, int | str]:
+    result = run_captured([verifier, "--manifest-sha256", digest, str(snapshot)], env=env)
+    require(result.returncode == 0, "snapshot preflight or verification failed")
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise GateError("snapshot verifier returned invalid output") from error
+    require(isinstance(report, dict), "snapshot verifier returned invalid output")
+    require(report.get("manifest_sha256") == digest.lower(), "snapshot verifier returned a different manifest pin")
+    for key in ("shards", "files", "bytes"):
+        require(type(report.get(key)) is int and report[key] >= 0, "snapshot verifier returned invalid counts")
+    require(report["shards"] >= 1 and report["files"] == report["shards"] + 1, "snapshot verifier returned inconsistent counts")
+    return report
+
+
+def free_bytes(path: Path) -> tuple[int, int]:
+    stats = os.statvfs(path)
+    return os.stat(path).st_dev, stats.f_bavail * stats.f_frsize
+
+
+def check_capacity(store_base: Path, output_parent: Path, source_bytes: int) -> None:
+    store_device, store_free = free_bytes(store_base)
+    output_device, output_free = free_bytes(output_parent)
+    padding = max(MIN_SPACE_MARGIN, source_bytes // 10)
+    store_needed = 2 * source_bytes + padding
+    output_needed = source_bytes + MIN_SPACE_MARGIN // 4
+    if store_device == output_device:
+        require(store_free >= store_needed + output_needed, "insufficient free space for Castore and export")
+    else:
+        require(store_free >= store_needed, "insufficient free space for Castore import")
+        require(output_free >= output_needed, "insufficient free space for snapshot export")
+
+
+def ensure_private_store(store_root: Path) -> Path:
+    if store_root.is_symlink():
+        raise GateError("Castore root must not be a symlink")
+    if not store_root.exists():
+        private_directory(store_root.parent, create=False)
+        store_root.mkdir(mode=0o700)
+    root = private_directory(store_root, create=False)
+    allowed = {"blobs", "directories.redb", "paths.redb", ".writer.lock"}
+    for child in root.iterdir():
+        require(child.name in allowed, "Castore root contains an unexpected entry")
+        require(not child.is_symlink(), "Castore entries must not be symlinks")
+        mode = child.lstat().st_mode
+        if child.name == "blobs":
+            require(stat.S_ISDIR(mode), "Castore blob path must be a directory")
+            require(child.lstat().st_uid == os.geteuid(), "Castore blob path has a different owner")
+            require(stat.S_IMODE(mode) & 0o077 == 0, "Castore blob path is not private")
+        else:
+            require(stat.S_ISREG(mode), "Castore database and lock paths must be regular files")
+            require(child.lstat().st_uid == os.geteuid(), "Castore file has a different owner")
+            require(stat.S_IMODE(mode) & 0o077 == 0, "Castore file is not private")
+    blob_root = root / "blobs"
+    if not blob_root.exists():
+        blob_root.mkdir(mode=0o700)
+    return root
+
+
+def lock_store(store_root: Path):
+    lock_path = store_root / ".writer.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as error:
+        raise GateError("could not open private Castore writer lock") from error
+    os.fchmod(fd, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        os.close(fd)
+        raise GateError("another Castore writer is active") from error
+    return fd
+
+
+def inventory(root: Path) -> dict[str, tuple[int, str]]:
+    result: dict[str, tuple[int, str]] = {}
+    for entry in os.scandir(root):
+        metadata = entry.stat(follow_symlinks=False)
+        require(stat.S_ISREG(metadata.st_mode) and not entry.is_symlink(), "round-trip tree contains a non-file")
+        require(metadata.st_nlink == 1, "round-trip tree contains a hard-linked file")
+        digest = hashlib.sha256()
+        with open(entry.path, "rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+        result[entry.name] = (metadata.st_size, digest.hexdigest())
+    return result
+
+
+def rename_noreplace(source: Path, destination: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise GateError("atomic no-replace directory rename is unavailable")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+    if result != 0:
+        error = ctypes.get_errno()
+        raise GateError(f"could not publish the verified snapshot (errno {error}: {os.strerror(error)})") from OSError(error, os.strerror(error))
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--castore-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    digest = args.manifest_sha256
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", digest) is not None, "trusted manifest SHA-256 must be 64 hexadecimal characters")
+    digest = digest.lower()
+    snapshot = canonical_input(args.snapshot)
+    output_parent, output = canonical_new_output(args.output)
+
+    require(args.castore_root.is_absolute(), "Castore root must be absolute")
+    raw_store = args.castore_root
+    require(raw_store.name not in ("", ".", ".."), "Castore root must name a directory")
+    if raw_store.exists() or raw_store.is_symlink():
+        require(not raw_store.is_symlink(), "Castore root must not be a symlink")
+        store_root = private_directory(raw_store, create=False)
+    else:
+        store_parent = private_directory(raw_store.parent, create=False)
+        store_root = store_parent / raw_store.name
+    require(not overlaps(snapshot, store_root), "snapshot and Castore paths must be separate")
+    require(not overlaps(output, store_root), "output and Castore paths must be separate")
+    require(not overlaps(snapshot, output), "snapshot and output paths must be separate")
+
+    snix_store = shutil.which("snix-store")
+    exporter = shutil.which("reader-hermit-snapshot-export")
+    verifier = os.environ.get("READER_SNAPSHOT_VERIFY") or shutil.which("reader-snapshot-verify")
+    require(snix_store is not None and exporter is not None and verifier is not None, "pinned Snix tools and snapshot verifier must be installed")
+    snix_store, provenance = validate_snix_store(snix_store)
+    exporter = validate_hermit_exporter(exporter, provenance)
+    verify_pin = run_captured([exporter, "--source-revision"], env=os.environ.copy())
+    require(verify_pin.returncode == 0 and verify_pin.stdout.strip() == PINNED_SNIX_REV, "Hermit exporter is not from the pinned Snix source")
+    version = run_captured([snix_store, "--version"], env=os.environ.copy())
+    require(version.returncode == 0 and version.stdout.strip() == SNIX_CLI_VERSION, "unexpected snix-store package version")
+
+    preflight = verifier_report(verifier, snapshot, digest, os.environ.copy())
+    source_bytes = int(preflight["bytes"])
+    store_root = ensure_private_store(store_root)
+    lock_fd = lock_store(store_root)
+    try:
+        check_capacity(store_root, output_parent, source_bytes)
+        env = os.environ.copy()
+        blob_root = store_root / "blobs"
+        env["BLOB_STORE_ADDR"] = f"objectstore+file:{blob_root}"
+        env["CHUNK_STORE_ADDR"] = f"objectstore+file:{blob_root}"
+        env["DIRECTORY_SERVICE_ADDR"] = f"redb:{store_root / 'directories.redb'}"
+        env["PATH_INFO_SERVICE_ADDR"] = f"redb:{store_root / 'paths.redb'}"
+        env.pop("EXPERIMENTAL_STORE_COMPOSITION", None)
+        imported = run_captured([snix_store, "import-path", str(snapshot)], env=env)
+        require(imported.returncode == 0, "Snix Castore import failed")
+        store_paths = imported.stdout.splitlines()
+        require(len(store_paths) == 1 and STORE_PATH.fullmatch(store_paths[0]) is not None, "Snix import returned an invalid CA path")
+
+        with tempfile.TemporaryDirectory(prefix=".reader-hermit-castore-", dir=output_parent) as temporary:
+            stage = Path(temporary) / "snapshot"
+            stage.mkdir(mode=0o700)
+            exported = run_captured([exporter, store_paths[0], str(stage)], env=env)
+            require(exported.returncode == 0, "Snix Castore export failed")
+            try:
+                export_report = json.loads(exported.stdout)
+            except json.JSONDecodeError as error:
+                raise GateError("Snix exporter returned invalid output") from error
+            require(
+                isinstance(export_report, dict)
+                and export_report.get("files") == preflight["files"]
+                and export_report.get("bytes") == source_bytes,
+                "Snix export inventory differs from preflight",
+            )
+            os.chmod(stage, 0o555)
+            round_trip = verifier_report(verifier, stage, digest, env)
+            require(round_trip == preflight, "round-trip snapshot verification differs from source")
+            require(inventory(snapshot) == inventory(stage), "Snix round-trip bytes differ from source")
+            require(not output.exists() and not output.is_symlink(), "output destination appeared during import")
+            # Some WSL filesystems reject renaming a read-only source directory.
+            # Files remain read-only while the private stage root is briefly writable.
+            os.chmod(stage, 0o700)
+            rename_noreplace(stage, output)
+            os.chmod(output, 0o555)
+
+        final_report = verifier_report(verifier, output, digest, env)
+        require(final_report == preflight, "published snapshot verification differs from source")
+        require(inventory(snapshot) == inventory(output), "published snapshot bytes differ from source")
+        print(f"verified snapshot: files={preflight['files']} bytes={source_bytes}")
+    finally:
+        os.close(lock_fd)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except GateError as error:
+        print(f"import-snapshot-castore: {error}", file=sys.stderr)
+        raise SystemExit(1)

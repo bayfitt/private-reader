@@ -27,3 +27,7 @@ url = { version = "2", optional = true }
 [[bin]]
 name = "reader-snapshot-repack"
 required-features = ["builder"]
+
+[[bin]]
+name = "reader-snapshot-verify"
+path = "src/bin/reader-snapshot-verify.rs"
