@@ -19,7 +19,7 @@ cargo_home="$cache_root/cargo-home"
 	echo "pinned Hermit kernel archive is missing: $kernel_archive" >&2
 	exit 2
 }
-printf '%s  %s\n' f2c7db8e44e17e8977f3531094aad262389161b6bc4b72cfe899e633b7b6ba47 "$kernel_archive" | sha256sum --check --status
+printf '%s  %s\n' c3e79d7aee82834cc2ca06cacb0214d63342180e5ce7c02a69e4e05aa962949e "$kernel_archive" | sha256sum --check --status
 mkdir -p -- "$cache_root" "$target_dir" "$tmp_root"
 mkdir -p -- "$cargo_home/bin"
 for cargo_cache in registry git; do

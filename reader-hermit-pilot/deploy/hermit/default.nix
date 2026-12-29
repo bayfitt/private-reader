@@ -5,9 +5,9 @@ let
   craneLib = crane.mkLib pkgs;
   stdLock = ../rust-std-2026-12-26.Cargo.lock;
   kernelSource = pkgs.fetchzip {
-    url = "https://codeload.github.com/hermit-os/kernel/tar.gz/78b970a3856e4d1cc97f1dc89f66ea33e270e5ca";
+    url = "https://codeload.github.com/hermit-os/kernel/tar.gz/daa8920808653073809bca0b9155853dcd97252e";
     extension = "tar.gz";
-    hash = "sha256-ZyF2ex9ktIWQ6fREQH8WWnZ+ytmrJcPo7Cy/J0sI72o=";
+    hash = "sha256-zXQPz15Buu6DqSZW2f+udyKuhYuVKY6mGgTq7oVjfgA=";
   };
   kernelVendor = craneLib.vendorMultipleCargoDeps {
     cargoLockList = [
@@ -31,7 +31,7 @@ let
   '';
   kernel = pkgs.stdenv.mkDerivation {
     pname = "reader-hermit-kernel";
-    version = "0.14.0-78b970a";
+    version = "0.14.0-daa8920";
     src = kernelSource;
     patches = [
       ./reader-lan-multicast.patch
@@ -52,7 +52,7 @@ let
     '';
     installPhase = ''
       install -Dm444 finished/libhermit.a "$out/lib/libhermit.a"
-      printf '%s\n' 78b970a3856e4d1cc97f1dc89f66ea33e270e5ca > "$out/kernel-revision"
+      printf '%s\n' daa8920808653073809bca0b9155853dcd97252e > "$out/kernel-revision"
     '';
     dontStrip = true;
   };

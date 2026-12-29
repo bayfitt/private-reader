@@ -13,15 +13,15 @@ persistent service.
 The build expects the `nightly-2026-12-26-x86_64-unknown-linux-gnu` toolchain
 with `rust-src` under `reader-hermit-pilot/target/hermit-toolchain/toolchains`
 and populated Cargo caches. The kernel input is
-[hermit-os/kernel at 78b970a](https://github.com/hermit-os/kernel/tree/78b970a3856e4d1cc97f1dc89f66ea33e270e5ca).
+[hermit-os/kernel at daa8920](https://github.com/hermit-os/kernel/tree/daa8920808653073809bca0b9155853dcd97252e).
 The wrapper checks the archive digest before extracting it. A changed upstream
 tarball requires a fresh review. Run from the root of this checkout.
 
 ```sh
 mkdir -p reader-hermit-pilot/target
 curl -fLSs -o reader-hermit-pilot/target/hermit-kernel.tar.gz \
-    https://codeload.github.com/hermit-os/kernel/tar.gz/78b970a3856e4d1cc97f1dc89f66ea33e270e5ca
-printf '%s  %s\n' f2c7db8e44e17e8977f3531094aad262389161b6bc4b72cfe899e633b7b6ba47 \
+    https://codeload.github.com/hermit-os/kernel/tar.gz/daa8920808653073809bca0b9155853dcd97252e
+printf '%s  %s\n' c3e79d7aee82834cc2ca06cacb0214d63342180e5ce7c02a69e4e05aa962949e \
     reader-hermit-pilot/target/hermit-kernel.tar.gz | sha256sum -c -
 export READER_HERMIT_BUILD_ROOT=/path/to/private/cache/reader-hermit
 export CARGO_TARGET_DIR="$READER_HERMIT_BUILD_ROOT/target"
