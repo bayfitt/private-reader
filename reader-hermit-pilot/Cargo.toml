@@ -22,3 +22,7 @@ incremental = false
 [patch.crates-io]
 boringtun = { path = "patches/boringtun-hermit/boringtun-0.7.1" }
 ring = { path = "patches/ring-hermit/ring-0.17.14" }
+socket2 = { path = "../headscale_mini/vendor/socket2" }
+tokio = { path = "../headscale_mini/vendor/tokio" }
+ts_tls_util = { path = "../headscale_mini/vendor/ts_tls_util" }
+krilla = { path = "../vendor/krilla" }

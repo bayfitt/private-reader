@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 pilot_root=$(cd -- "$script_dir/../.." && pwd)
 workspace_root=$(cd -- "$pilot_root/.." && pwd)
-toolchain="$pilot_root/target/hermit-toolchain/toolchains/nightly-2026-12-01-x86_64-unknown-linux-gnu"
+toolchain="$pilot_root/target/hermit-toolchain/toolchains/nightly-2026-12-26-x86_64-unknown-linux-gnu"
 kernel_archive="$pilot_root/target/hermit-kernel.tar.gz"
 cache_root=${READER_HERMIT_BUILD_ROOT:-$HOME/.cache/reader-hermit}
 target_dir=${CARGO_TARGET_DIR:-$cache_root/target}
@@ -19,7 +19,7 @@ cargo_home="$cache_root/cargo-home"
 	echo "pinned Hermit kernel archive is missing: $kernel_archive" >&2
 	exit 2
 }
-printf '%s  %s\n' e80c439d40d6b7e24a39ca52d0c13a9946a5c24cc313ffbb346013d5d72aee3a "$kernel_archive" | sha256sum --check --status
+printf '%s  %s\n' f2c7db8e44e17e8977f3531094aad262389161b6bc4b72cfe899e633b7b6ba47 "$kernel_archive" | sha256sum --check --status
 mkdir -p -- "$cache_root" "$target_dir" "$tmp_root"
 mkdir -p -- "$cargo_home/bin"
 for cargo_cache in registry git; do
