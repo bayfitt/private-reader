@@ -189,7 +189,7 @@ async function run() {
     const sessionCsrfUiErrorsPreserveState = invite403RemainsRetryable && logout403DoesNotSignOutLocally;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v20-session-csrf";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v20-layout-995c62fb";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
     let serviceWorkerActivate;
@@ -205,6 +205,7 @@ async function run() {
         "private-reader-shell-v18-menu-size",
         "private-reader-shell-v19-immersive-reading",
         "private-reader-shell-v20-session-csrf",
+        "private-reader-shell-v20-layout-995c62fb",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -216,10 +217,11 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 2 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 3 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
+      deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
