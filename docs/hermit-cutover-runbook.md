@@ -43,24 +43,29 @@ separate PWA browser print path or a real Android print preview.
 
 ## Current evidence and open gates
 
-The current-source v20b guest has passed an isolated test with fresh disposable
-state. It covered the browser-session contract, invitation replay rejection,
-authenticated catalog/library/passage reads, Secure/HttpOnly cookie behavior,
-and guest-process restart recovery. The separate v20b HTTPS canary also passed
-30 health checks at 60-second intervals. These results do not establish
+The guest built from source `fa645926` passed an isolated test with fresh
+disposable state. It covered the browser-session contract, invitation replay
+rejection, authenticated catalog/library/passage reads, Secure/HttpOnly cookie
+behavior, and guest-process restart recovery. That guest also passed 30
+canary health checks at 60-second intervals. These results do not establish
 production-state recovery, host reboot recovery, Android reading, or real
 print preview.
 
-The v20b candidate runs on a separate tailnet-only HTTPS canary route. The
-default `/reader/` route remains on the earlier v19 pilot, and the existing
-Asterinas production route remains unchanged. The current source has the
-same-origin session guard. A live canary proxy probe with an unissued
-invitation reached invite validation when sent with the expected HTTPS Origin,
-Fetch Metadata, and custom header (401); omitting the custom header was denied
-(403). This verifies the guard's required provenance headers through the
-proxy, but not a successful authenticated exchange, cookie, read, or print
-through the live route. Do not treat either pilot route as the production
-endpoint.
+The later `cf62827` update adds the 512×512 PWA icon to the guest's exact route
+allowlist. Its exporter and guest API tests passed (15 and 6 tests), and the
+synthetic PWA fixture passed. The matching guest and read-only shell-refreshed
+snapshot now run on the separate tailnet-only v20b HTTPS canary. Certificate-
+checked requests returned the PWA page, manifest, service worker, and both
+declared PNG icon sizes; an unauthenticated print request was denied with 401.
+The default `/reader/` route remains on the earlier v19 pilot, and the existing
+Asterinas production route remains unchanged. The new guest has not passed a
+fresh authenticated end-to-end read, physical-device install, real print
+preview, or a new health soak. A prior proxy provenance probe reached invite
+validation with an unissued invitation and the expected HTTPS Origin, Fetch
+Metadata, and custom header (401); omitting the custom header was denied
+(403). This does not establish a successful authenticated exchange, cookie,
+read, or print through the live route. Do not treat either pilot route as the
+production endpoint.
 
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
