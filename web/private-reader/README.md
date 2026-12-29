@@ -2,6 +2,8 @@
 
 This browser reader is a cross-platform companion to the Android Private Reader. It uses the same pinned catalog, per-work metadata, and exact-edition text API. The PWA shell is installable and caches only its own static files. Passage text is fetched on demand and is not written to browser storage.
 
+The web manifest declares 192×192 and 512×512 PNGs derived from the Android launcher artwork, and the service worker precaches both. The PWA regression checks the declared dimensions and cached icon paths; a real Android home-screen install still needs device verification.
+
 The original PWA code is dual-licensed under MIT OR Apache-2.0. The licenses in this directory apply only to that code; the Android project keeps its existing license. The embedded CIE colour-matching data is separately licensed under CC BY-SA 4.0 and attributed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). The private pin manifest and work metadata remain deployment data and are not part of this directory.
 
 ## Required routes

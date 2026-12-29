@@ -1,7 +1,7 @@
 //! Target matching from the MIT-licensed released Private Reader transport.
 
 const MAX_PATH: usize = 16_384;
-const READER_SHELL_OBJECTS: [&str; 16] = [
+const READER_SHELL_OBJECTS: [&str; 17] = [
     "/reader/index.html",
     "/reader/styles.css",
     "/reader/app.js",
@@ -10,6 +10,7 @@ const READER_SHELL_OBJECTS: [&str; 16] = [
     "/reader/transliteration.wasm",
     "/reader/layout-wasm/reader_layout_wasm.wasm",
     "/reader/icons/reader-native.png",
+    "/reader/icons/reader-native-512.png",
     "/reader/fonts/hebrew.ttf",
     "/reader/fonts/hebrew-serif.ttf",
     "/reader/fonts/ezra-sil-sr.ttf",

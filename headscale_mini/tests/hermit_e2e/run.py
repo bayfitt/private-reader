@@ -53,6 +53,7 @@ PWA_SHELL_PATHS = (
     "/reader/manifest.webmanifest",
     "/reader/transliteration.wasm",
     "/reader/icons/reader-native.png",
+    "/reader/icons/reader-native-512.png",
     "/reader/fonts/hebrew.ttf",
     "/reader/fonts/hebrew-serif.ttf",
     "/reader/fonts/ezra-sil-sr.ttf",

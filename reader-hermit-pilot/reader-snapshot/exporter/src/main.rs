@@ -16,7 +16,7 @@ const MAX_PWA_JSON_BYTES: u64 = 8_000_000;
 const MAX_PWA_METADATA_BYTES: u64 = 12_000_000;
 const MAX_PWA_CATALOG_BYTES: u64 = 3_000_000;
 const MAX_PWA_WEB_FILE_BYTES: u64 = 12_000_000;
-const PWA_SHELL_OBJECTS: [(&str, &str); 16] = [
+const PWA_SHELL_OBJECTS: [(&str, &str); 17] = [
     ("index.html", "/reader/index.html"),
     ("styles.css", "/reader/styles.css"),
     ("app.js", "/reader/app.js"),
@@ -28,6 +28,10 @@ const PWA_SHELL_OBJECTS: [(&str, &str); 16] = [
         "/reader/layout-wasm/reader_layout_wasm.wasm",
     ),
     ("icons/reader-native.png", "/reader/icons/reader-native.png"),
+    (
+        "icons/reader-native-512.png",
+        "/reader/icons/reader-native-512.png",
+    ),
     ("fonts/hebrew.ttf", "/reader/fonts/hebrew.ttf"),
     ("fonts/hebrew-serif.ttf", "/reader/fonts/hebrew-serif.ttf"),
     ("fonts/ezra-sil.ttf", "/reader/fonts/ezra-sil.ttf"),
@@ -2013,7 +2017,7 @@ mod tests {
         std::fs::write(root.join("icons/orange.svg"), b"excluded")?;
 
         let entries = load_pwa_shell_objects(&root)?;
-        assert_eq!(PWA_SHELL_OBJECTS.len(), 16);
+        assert_eq!(PWA_SHELL_OBJECTS.len(), 17);
         assert_eq!(entries.len(), PWA_SHELL_OBJECTS.len());
         for (relative, route) in PWA_SHELL_OBJECTS {
             let entry = entries
@@ -2733,7 +2737,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_shell_refresh_adds_layout_wasm_to_v15_shell() -> Result<()> {
+    fn snapshot_shell_refresh_adds_layout_wasm_and_install_icon_to_v15_shell() -> Result<()> {
         let root = test_path("refresh-pwa-shell-v15-to-v16");
         let source_path = root.join("source");
         let output_path = root.join("output");
@@ -2747,6 +2751,7 @@ mod tests {
         std::fs::create_dir_all(&root)?;
 
         const LAYOUT_WASM_ROUTE: &str = "/reader/layout-wasm/reader_layout_wasm.wasm";
+        const INSTALL_ICON_ROUTE: &str = "/reader/icons/reader-native-512.png";
         let existing_key = "0123456789abcdef01234567";
         let old_pwa = test_pwa_entries("v15", &[existing_key]);
         let current_pwa = test_pwa_entries("v16", &[existing_key]);
@@ -2755,6 +2760,7 @@ mod tests {
             .filter(|entry| {
                 is_pwa_shell_path(&entry.key)
                     && entry.key.as_slice() != LAYOUT_WASM_ROUTE.as_bytes()
+                    && entry.key.as_slice() != INSTALL_ICON_ROUTE.as_bytes()
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -2775,7 +2781,7 @@ mod tests {
             )))
             .collect::<Vec<_>>();
         assert_eq!(old_shell.len(), 15);
-        assert_eq!(current_shell.len(), 16);
+        assert_eq!(current_shell.len(), 17);
 
         let mut source_objects = old_shell.clone();
         source_objects.extend(retained.iter().cloned());
@@ -2783,6 +2789,7 @@ mod tests {
 
         let source = Snapshot::open(&source_path)?;
         assert!(source.object(LAYOUT_WASM_ROUTE)?.is_none());
+        assert!(source.object(INSTALL_ICON_ROUTE)?.is_none());
         let source_manifest_before = std::fs::read(source_path.join("manifest.bin"))?;
         let source_object_count = snapshot_map_count(&source, MapId::Objects)?;
         let output = refresh_snapshot_shell_with_pwa(
@@ -2795,12 +2802,12 @@ mod tests {
         assert_eq!(
             std::fs::read(source_path.join("manifest.bin"))?,
             source_manifest_before,
-            "shell refresh must leave the v15 source snapshot unchanged"
+            "shell refresh must leave the old source snapshot unchanged"
         );
         assert_eq!(
             snapshot_map_count(&output, MapId::Objects)?,
-            source_object_count + 1,
-            "adding the new shell asset must increase object count from 15 to 16"
+            source_object_count + 2,
+            "adding the layout WASM and install icon must add exactly two shell objects"
         );
         for object in retained {
             let path = std::str::from_utf8(&object.key)?;
@@ -2828,6 +2835,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(output_shell_keys, expected_shell_keys);
         assert!(output.object(LAYOUT_WASM_ROUTE)?.is_some());
+        assert!(output.object(INSTALL_ICON_ROUTE)?.is_some());
         for map in MapId::ALL {
             if map != MapId::Objects {
                 verify_map_rows_equal(&source, &output, map)?;

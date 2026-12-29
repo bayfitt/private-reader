@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v20-layout-995c62fb";
+const CACHE = "private-reader-shell-v21-installable-512-icon";
 const SHELL = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const SHELL = [
   "./layout-wasm/reader_layout_wasm.wasm",
   "./manifest.webmanifest",
   "./icons/reader-native.png",
+  "./icons/reader-native-512.png",
   "./fonts/hebrew.ttf",
   "./fonts/hebrew-serif.ttf",
   "./fonts/ezra-sil-sr.ttf",

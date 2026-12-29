@@ -24,8 +24,10 @@ candidate.
 
 The PWA regression fixture covers continuous layout, Hebrew/transliteration
 pairing, English fitting, print controls, and page-bottom commentary layout
-using synthetic data. It stubs the browser print call and creates no PDF. A
-real authenticated browser preview and print acceptance are still required.
+using synthetic data. It also verifies that the web manifest declares real
+192×192 and 512×512 PNG icons and that the service worker precaches both. It
+stubs the browser print call and creates no PDF. A real authenticated Android
+install, browser preview, and print acceptance are still required.
 
 The shared screen planner keeps Hebrew and transliteration rows paired and
 applies the selected transliteration compression limit to grouped rows. If a

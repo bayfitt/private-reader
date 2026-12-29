@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run focused Private Reader PWA reflow and print checks in local Chrome.
+"""Run focused Private Reader PWA installability, reflow, and print checks.
 
 Usage: python3 tests/pwa_reader_print_reflow.py [--chrome /path/to/chrome]
 The harness copies the PWA into a temporary directory and never writes a PDF.
@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import json
 import os
 from pathlib import Path
 import shutil
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -189,8 +191,9 @@ async function run() {
     const sessionCsrfUiErrorsPreserveState = invite403RemainsRetryable && logout403DoesNotSignOutLocally;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v20-layout-995c62fb";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v21-installable-512-icon";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
+      /\.\/icons\/reader-native-512\.png/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
     let serviceWorkerActivate;
     const deletedWorkerCaches = [];
@@ -206,6 +209,7 @@ async function run() {
         "private-reader-shell-v19-immersive-reading",
         "private-reader-shell-v20-session-csrf",
         "private-reader-shell-v20-layout-995c62fb",
+        "private-reader-shell-v21-installable-512-icon",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -217,11 +221,12 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 3 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 4 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
+      deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -527,13 +532,25 @@ async function run() {
 
     frame.style.width = "860px";
     win.dispatchEvent(new Event("resize"));
-    await wait(300);
-    const wideWidth = passage.clientWidth;
-    const anchorAfterRow = [...passage.querySelectorAll(".verse-row")].find(row => row.dataset.reference === anchorReference);
-    const anchorTopAfter = anchorAfterRow?.getBoundingClientRect().top ?? null;
-    const wideLines = anchorAfterRow?.querySelectorAll(".verse-line").length || 0;
-    const scrollAfterResize = win.scrollY;
-    const currentAnchorAfterResize = reader.getReflowAnchor();
+    const reflowStartedAt = Date.now();
+    let wideWidth = passage.clientWidth;
+    let anchorAfterRow;
+    let anchorTopAfter = null;
+    let wideLines = 0;
+    let scrollAfterResize = win.scrollY;
+    let currentAnchorAfterResize = reader.getReflowAnchor();
+    while (Date.now() - reflowStartedAt < 1200) {
+      await wait(25);
+      wideWidth = passage.clientWidth;
+      anchorAfterRow = [...passage.querySelectorAll(".verse-row")].find(row => row.dataset.reference === anchorReference);
+      anchorTopAfter = anchorAfterRow?.getBoundingClientRect().top ?? null;
+      wideLines = anchorAfterRow?.querySelectorAll(".verse-line").length || 0;
+      scrollAfterResize = win.scrollY;
+      currentAnchorAfterResize = reader.getReflowAnchor();
+      if (anchorAfterRow && wideLines > 0 && wideLines !== narrowLines &&
+          Math.abs(anchorTopAfter - anchorTopBefore) <= 2) break;
+    }
+    const reflowWaitMs = Date.now() - reflowStartedAt;
     const resizeLayoutDebug = {
       planHeight: reader.getLastLayoutPlan()?.height,
       scrollY: win.scrollY,
@@ -880,7 +897,7 @@ async function run() {
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
         serviceWorkerCacheRevised && foreignSameOriginCachePreserved && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         screenAlignmentRejected && printAlignmentRejected,
-      reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, responsiveReflow, anchorPreserved },
+      reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, reflowWaitMs, responsiveReflow, anchorPreserved },
       readingChrome: {
         initiallyHidden: readingChromeInitiallyHidden,
         launcherFocusReveals,
@@ -1026,11 +1043,52 @@ def verify_shared_font_inputs() -> None:
             raise SystemExit(f"PWA font checksum is stale: {browser_name}")
 
 
+def verify_installable_manifest() -> None:
+    manifest_path = PWA / "manifest.webmanifest"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not (manifest.get("name") or manifest.get("short_name")):
+        raise SystemExit("PWA manifest must provide a name or short_name")
+    if not manifest.get("start_url") or not manifest.get("scope"):
+        raise SystemExit("PWA manifest must provide start_url and scope")
+    if manifest.get("display") not in {"fullscreen", "standalone", "minimal-ui", "window-controls-overlay"}:
+        raise SystemExit("PWA manifest display mode is not installable")
+    if manifest.get("prefer_related_applications") is True:
+        raise SystemExit("PWA manifest must not prefer a related native application")
+
+    declared_sizes = set()
+    icon_sources = []
+    for icon in manifest.get("icons", []):
+        source = icon.get("src", "")
+        if not source or source.startswith(("/", "\\")) or ":" in source:
+            raise SystemExit(f"PWA icon must be a local relative asset: {source!r}")
+        asset = (PWA / source).resolve()
+        if PWA.resolve() not in asset.parents or not asset.is_file():
+            raise SystemExit(f"PWA icon is missing or escapes the app directory: {source!r}")
+        payload = asset.read_bytes()
+        if payload[:8] != b"\x89PNG\r\n\x1a\n" or len(payload) < 24:
+            raise SystemExit(f"PWA icon is not a valid PNG: {source!r}")
+        width, height = struct.unpack(">II", payload[16:24])
+        actual_size = f"{width}x{height}"
+        if icon.get("sizes") != actual_size:
+            raise SystemExit(f"PWA icon size metadata mismatch: {source!r} declares {icon.get('sizes')!r}, file is {actual_size}")
+        declared_sizes.add(actual_size)
+        icon_sources.append(source.removeprefix("./"))
+
+    missing_sizes = {"192x192", "512x512"} - declared_sizes
+    if missing_sizes:
+        raise SystemExit(f"PWA manifest is missing required Chromium icon sizes: {', '.join(sorted(missing_sizes))}")
+    service_worker = (PWA / "sw.js").read_text(encoding="utf-8")
+    missing_cached_icons = [source for source in icon_sources if f'"./{source}"' not in service_worker]
+    if missing_cached_icons:
+        raise SystemExit(f"PWA service worker does not precache every manifest icon: {', '.join(missing_cached_icons)}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome", help="Chrome/Chromium executable")
     args = parser.parse_args()
     verify_shared_font_inputs()
+    verify_installable_manifest()
     chrome = find_chrome(args.chrome)
     with tempfile.TemporaryDirectory(prefix="reader-pwa-reflow-print-") as temporary:
         temp = Path(temporary)

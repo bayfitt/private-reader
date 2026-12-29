@@ -79,7 +79,9 @@ fn object_content_type(path: &str) -> &'static str {
         "/reader/transliteration.wasm" | "/reader/layout-wasm/reader_layout_wasm.wasm" => {
             "application/wasm"
         }
-        "/reader/icons/reader-native.png" => "image/png",
+        "/reader/icons/reader-native.png" | "/reader/icons/reader-native-512.png" => {
+            "image/png"
+        }
         "/reader/fonts/hebrew.ttf"
         | "/reader/fonts/hebrew-serif.ttf"
         | "/reader/fonts/ezra-sil-sr.ttf"
@@ -130,6 +132,7 @@ mod tests {
                 "application/wasm",
             ),
             ("/reader/icons/reader-native.png", "image/png"),
+            ("/reader/icons/reader-native-512.png", "image/png"),
             ("/reader/fonts/hebrew.ttf", "font/ttf"),
             ("/reader/fonts/hebrew-serif.ttf", "font/ttf"),
             ("/reader/fonts/ezra-sil-sr.ttf", "font/ttf"),
