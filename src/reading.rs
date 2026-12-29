@@ -614,7 +614,19 @@ pub(crate) fn build_slice_from(
             doc.joined_head = flow.joined;
         }
         doc.starts[verse] = row;
+        let first_item = doc.items.len();
         flow.place(verse, row, gap, c, fonts, color, &mut doc.items)?;
+        let compression_floor = options.minimum_transliteration_scale();
+        if doc.items[first_item..].iter().any(|item| {
+            item.track == 1
+                && item.ink == ItemInk::Body
+                && item.placed.scale_x + 0.0001 < compression_floor
+        }) {
+            let warning = "A long transliteration word exceeded its selected compression limit so it could stay paired with the Hebrew row.";
+            if !doc.notices.iter().any(|notice| notice == warning) {
+                doc.notices.push(warning.into());
+            }
+        }
         row += flow.len() as f32;
         doc.ends[verse] = row;
         tail = flow.tail;

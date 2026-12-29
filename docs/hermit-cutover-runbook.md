@@ -27,6 +27,13 @@ pairing, English fitting, print controls, and page-bottom commentary layout
 using synthetic data. It stubs the browser print call and creates no PDF. A
 real authenticated browser preview and print acceptance are still required.
 
+The shared screen planner keeps Hebrew and transliteration rows paired and
+applies the selected transliteration compression limit to grouped rows. If a
+single indivisible transliteration word cannot fit, it may use an emergency
+scale down to 35% to stay paired; the native layout notice and PWA warning
+report that exception. The checked-in PWA WASM planner is rebuilt from the
+same Rust source.
+
 The native Reader Rust PDF paginator now reserves footer space and places
 source footnotes below the verse text on one-page and multi-page layouts. The
 host regressions and print integration tests pass. This does not verify the

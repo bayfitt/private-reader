@@ -39,11 +39,29 @@ fn inline_numerals_narrow_fourteen_fifteen_sixteen_and_continuous_runs(){
     assert!(h.placed.scale_x > 0. && h.placed.scale_x <= 1.);
     for latin in d.items.iter().filter(|x| x.verse == h.verse && x.track == 1
         && (x.placed.baseline - h.placed.baseline).abs() < 0.01) {
-        // Baselines stay paired. A wide Hebrew numeral can fit itself
-        // without overriding the transliteration's separate 0% limit.
-        assert_eq!(latin.placed.scale_x, 1.);
+        // Baselines stay paired. Reference labels can shrink independently;
+        // a single body word may use the documented emergency floor when it
+        // cannot fit naturally in the narrow lane.
+        if latin.placed.color == layout.ink() {
+            assert!(latin.placed.scale_x >= 0.35);
+            if latin.placed.scale_x < 0.999 {
+                assert_eq!(latin.placed.shape.text.split_whitespace().count(), 1);
+            }
+        }
     }
-}}
+}
+ for item in d.items.iter().filter(|item| item.track == 1) {
+    let lane_right = layout.margin() + d.local_widths[item.verse][0]
+        + layout.gap() + d.local_widths[item.verse][1];
+    let ink_right = item.placed.x + item.placed.shape.hi * item.placed.scale_x;
+    assert!(
+        ink_right <= lane_right + 0.5,
+        "transliteration marker/body geometry overflowed verse {}: {:?}, right {ink_right:.2}, lane {lane_right:.2}",
+        item.verse,
+        item.placed.shape.text
+    );
+ }
+ }
  let mut small=ch.clone();for v in &mut small.verses{v.hebrew="אָב".into();v.h_words=vec!["אָב".into()];v.plain="av".into();v.display="av".into();v.l_display=vec!["av".into()];v.l_plain=vec!["av".into()];v.english=Some("father".into());v.unavailable=None;}
  layout.width=1000.;let d=reading::build(&small,layout,&reading::Options{..Default::default()},fonts()).unwrap();assert_eq!(d.starts[0],d.starts[1]);assert!(d.items.iter().all(|i|i.track!=3));
 }
@@ -250,6 +268,45 @@ fn translations_start_with_their_own_verse_and_hebrew_meets_its_right_edge() {
 
 
 #[test]
+fn emergency_transliteration_stays_paired_and_reports_selected_cap() {
+    let mut ch = chapter();
+    ch.verses.truncate(1);
+    {
+        let verse = &mut ch.verses[0];
+        verse.hebrew = "אָב־בֵּן".into();
+        verse.h_words = vec!["אָב־בֵּן".into()];
+        verse.plain = "extraordinaryreadingword".into();
+        verse.display = verse.plain.clone();
+        verse.l_plain = vec![verse.plain.clone()];
+        verse.l_display = vec![verse.display.clone()];
+        verse.english = Some("and".into());
+        verse.unavailable = None;
+    }
+    let expected_display = ch.verses[0].display.clone();
+
+    let mut layout = c();
+    layout.width = 320.;
+    layout.columns = [true, true, false];
+    let doc = reading::build(&ch, layout, &reading::Options::default(), fonts()).unwrap();
+    let hebrew = doc
+        .items
+        .iter()
+        .find(|item| item.verse == 0 && item.track == 0 && item.placed.color == layout.ink())
+        .unwrap();
+    let latin = doc
+        .items
+        .iter()
+        .find(|item| item.verse == 0 && item.track == 1 && item.placed.color == layout.ink())
+        .unwrap();
+    assert!((hebrew.placed.baseline - latin.placed.baseline).abs() < 0.01);
+    assert!(latin.placed.scale_x >= 0.35 && latin.placed.scale_x < 1.);
+    assert_eq!(latin.placed.shape.text.trim(), expected_display);
+    assert!(doc.notices.iter().any(|notice| {
+        notice == "A long transliteration word exceeded its selected compression limit so it could stay paired with the Hebrew row."
+    }));
+}
+
+#[test]
 fn independent_latin_compression_preserves_pointed_text_and_respects_each_limit() {
     let mut ch = chapter();
     ch.verses.truncate(5);
@@ -262,8 +319,9 @@ fn independent_latin_compression_preserves_pointed_text_and_respects_each_limit(
         .collect::<String>();
     for columns in [[true; 3], [false, true, true], [false, true, false]] {
         layout.columns = columns;
-        let mut observed_compression = false;
         for limit in [Some(0_u8), Some(17), Some(65), None] {
+            let mut observed_compression = false;
+            let mut observed_emergency_scale = false;
             let options: reading::Options = serde_json::from_value(serde_json::json!({
                 "compression_limit": 35, "transliteration_compression_limit": limit
             })).unwrap();
@@ -276,16 +334,34 @@ fn independent_latin_compression_preserves_pointed_text_and_respects_each_limit(
                 for item in doc.items.iter().filter(|i| i.verse == n && i.track == 1) {
                     let line = &item.placed;
                     assert!(line.scale_x > 0. && line.scale_x <= 1.);
-                    assert!(line.scale_x + 0.0001 >= min);
-                    observed_compression |= line.scale_x < 0.999;
                     if line.color == layout.ink() {
+                        if line.scale_x + 0.0001 < min {
+                            assert!(line.scale_x + 0.0001 >= 0.35);
+                            assert_eq!(
+                                line.shape.text.split_whitespace().count(),
+                                1,
+                                "only one indivisible transliteration word may use the emergency scale"
+                            );
+                            observed_emergency_scale = true;
+                        } else {
+                            observed_compression |= line.scale_x < 0.999;
+                        }
                         text.push_str(&line.shape.text);
                     }
                 }
                 assert_eq!(compact(&text), compact(&verse.display), "section {n}, limit {limit:?}");
             }
+            if limit == Some(0) {
+                assert!(!observed_compression, "the 0% cap should keep body text natural");
+            } else {
+                assert!(observed_compression, "no body line compressed with {columns:?}");
+            }
+            if observed_emergency_scale {
+                assert!(doc.notices.iter().any(|notice| {
+                    notice == "A long transliteration word exceeded its selected compression limit so it could stay paired with the Hebrew row."
+                }));
+            }
         }
-        assert!(observed_compression, "no line compressed with {columns:?}");
     }
 }
 

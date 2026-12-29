@@ -35,7 +35,10 @@ impl Lane {
         // Spreadsheet cells can contain tabs or manual line breaks. No
         // outline is needed for them. Keep offsets stable for footnotes,
         // selection and emphasis, and keep the original copy text intact.
-        text.extend(body.chars().map(|ch| if ch.is_ascii_control() { ' ' } else { ch }));
+        text.extend(
+            body.chars()
+                .map(|ch| if ch.is_ascii_control() { ' ' } else { ch }),
+        );
         for span in &verse.bold[track] {
             if span.start < span.end
                 && body.is_char_boundary(span.start)
@@ -235,22 +238,33 @@ fn transliteration_scale(
     }
 }
 
-/// Keep a mapped transliteration word on its matching Hebrew row. If the
-/// selected compression limit cannot fit that indivisible word, permit an
-/// emergency scale down to 35% of its natural width. `Flow::place` preserves
-/// that effective scale in `Placed::scale_x`; callers can compare it with
-/// `Options::minimum_transliteration_scale` and warn when the selected cap was
-/// exceeded. A word that needs more compression returns a layout error rather
-/// than creating an unmatched transliteration continuation row.
+/// Keep a mapped transliteration word on its matching Hebrew row while
+/// honoring the selected compression limit. An indivisible word that cannot
+/// fit at that limit gets the existing emergency scale, down to 35%, so it
+/// stays paired and the client can show its selected-cap warning.
 fn paired_transliteration_scale(
     width: f32,
     available: f32,
     options: &Options,
     hebrew_fallback: bool,
+    words: usize,
 ) -> Option<f32> {
-    let selected = transliteration_scale(width, available, options, hebrew_fallback, true, 1);
-    let scale = selected.unwrap_or_else(|| (available / width.max(0.01)).min(1.));
+    let selected = transliteration_scale(width, available, options, hebrew_fallback, true, words);
+    let scale = match selected {
+        Some(scale) => scale,
+        None if words == 1 => (available / width.max(0.01)).min(1.),
+        None => return None,
+    };
     (scale.is_finite() && scale + 0.0001 >= MIN_PAIRED_TRANSLITERATION_SCALE).then_some(scale)
+}
+
+fn line_word_count(lane: &Lane, line: &Line) -> usize {
+    let end = line.offset + line.shape.text.len();
+    lane.words
+        .iter()
+        .filter(|word| word.start >= line.offset && word.end <= end)
+        .count()
+        .max(1)
 }
 
 fn wrap_uncompressed(
@@ -261,7 +275,10 @@ fn wrap_uncompressed(
     c: Layout,
     width: f32,
 ) -> Result<Vec<Line>> {
-    let c = Layout { size: line.shape.size, ..c };
+    let c = Layout {
+        size: line.shape.size,
+        ..c
+    };
     let fragments = wrap(&line.shape.text, font, rtl, f, c, width, None)?;
     let mut offset = line.offset;
     let mut rows = Vec::with_capacity(fragments.len().max(1));
@@ -290,18 +307,25 @@ fn wrap_uncompressed(
 // Keep short final lines ragged and do not perturb mixed-direction quotations.
 pub(crate) fn fill_hebrew_line(shape: &Shape, width: f32) -> Option<Shape> {
     let slack = width - shape.width();
-    if slack < 0.5 || !shape.text.chars().any(|c| ('א'..='ת').contains(&c))
-        || shape.text.chars().any(|c| c.is_alphabetic() && !('\u{0590}'..='\u{05ff}').contains(&c))
+    if slack < 0.5
+        || !shape.text.chars().any(|c| ('א'..='ת').contains(&c))
+        || shape
+            .text
+            .chars()
+            .any(|c| c.is_alphabetic() && !('\u{0590}'..='\u{05ff}').contains(&c))
     {
         return None;
     }
     // Wrapped runs can end with a separator. Stretch internal word gaps only.
     let text = shape.text.trim_end();
     let leading = text.len() - text.trim_start().len();
-    let spaces: Vec<usize> = text.match_indices(' ')
+    let spaces: Vec<usize> = text
+        .match_indices(' ')
         .filter_map(|(i, _)| (i > leading).then_some(i))
         .collect();
-    if spaces.is_empty() { return None; }
+    if spaces.is_empty() {
+        return None;
+    }
     let per_gap = (slack / spaces.len() as f32).min(0.32 * shape.size);
     let mut line = shape.clone();
     for g in &mut line.glyphs {
@@ -386,7 +410,9 @@ impl Flow {
             Lane::new(
                 body,
                 words,
-                marker_style.filter(|_| !body.trim().is_empty()).map(|style| (labels[track].as_str(), style)),
+                marker_style
+                    .filter(|_| !body.trim().is_empty())
+                    .map(|style| (labels[track].as_str(), style)),
                 v,
                 track,
             )
@@ -459,7 +485,11 @@ impl Flow {
                     let shaped = Rc::new(shape(
                         f,
                         &shown,
-                        if latin_fallback { c.hebrew_font } else { font(c, track) },
+                        if latin_fallback {
+                            c.hebrew_font
+                        } else {
+                            font(c, track)
+                        },
                         sizes[track],
                         track == 0 || latin_fallback,
                     )?);
@@ -469,12 +499,20 @@ impl Flow {
                     shaped
                 }
             };
-            Ok(Line { offset: range.start, shape: shaped, scale: 1. })
+            Ok(Line {
+                offset: range.start,
+                shape: shaped,
+                scale: 1.,
+            })
         };
         let mut joined = prior.open && prior.widths == widths;
         let mut inset = std::array::from_fn(|track| {
             let used = prior.used[track];
-            if used > 0. { used + sizes[track] * 0.38 } else { 0. }
+            if used > 0. {
+                used + sizes[track] * 0.38
+            } else {
+                0.
+            }
         });
         if joined {
             for (track, width) in widths.into_iter().enumerate().filter(|(_, w)| *w > 0.) {
@@ -583,6 +621,7 @@ impl Flow {
                                     capacity(track, r),
                                     options,
                                     latin_fallback,
+                                    end - first,
                                 )
                                 .is_some()
                             } else {
@@ -624,11 +663,14 @@ impl Flow {
                     capacity(1, r),
                     options,
                     latin_fallback,
+                    line_word_count(&lanes[1], &line),
                 ) else {
-                    return Err(
-                        "A paired transliteration word cannot fit at the minimum readable scale"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "A paired transliteration word {:?} cannot fit at the minimum readable scale (width {:.2}, available {:.2})",
+                        line.shape.text,
+                        line.width(),
+                        capacity(1, r),
+                    ));
                 };
                 line.scale = scale;
                 row[1] = Some(line);
@@ -721,7 +763,9 @@ impl Flow {
                     continue;
                 }
             }
-            let scale = rows.iter().filter_map(|row| row[2].as_ref())
+            let scale = rows
+                .iter()
+                .filter_map(|row| row[2].as_ref())
                 .fold(1.0, |scale, line| f32::min(scale, line.scale));
             for line in rows.iter_mut().filter_map(|row| row[2].as_mut()) {
                 line.scale = scale;
@@ -769,7 +813,15 @@ impl Flow {
                         ]);
                     }
                 }
-                for shaped in wrap(&en.text[offset..], font(c, 2), false, f, c, widths[2] / scale, None)? {
+                for shaped in wrap(
+                    &en.text[offset..],
+                    font(c, 2),
+                    false,
+                    f,
+                    c,
+                    widths[2] / scale,
+                    None,
+                )? {
                     let len = shaped.text.len();
                     rows.push([
                         None,
@@ -804,7 +856,10 @@ impl Flow {
             // A Latin continuation occupies its own line. The next paired
             // verse must not start beside the preceding verse's last word.
             open: (shared == 0 || shared == rows.len())
-                && (!paired_lanes || rows.last().is_some_and(|r| r[0].is_some() && r[1].is_some())),
+                && (!paired_lanes
+                    || rows
+                        .last()
+                        .is_some_and(|r| r[0].is_some() && r[1].is_some())),
         };
         Ok(Self {
             lanes,
@@ -864,8 +919,10 @@ impl Flow {
                     })
                     .collect::<Vec<_>>();
                 let before = items.len();
-                let filled = if track == 0 && line.scale >= 1.
-                    && self.rows.get(i + 1).is_some_and(|next| next[0].is_some()) {
+                let filled = if track == 0
+                    && line.scale >= 1.
+                    && self.rows.get(i + 1).is_some_and(|next| next[0].is_some())
+                {
                     fill_hebrew_line(&line.shape, width)
                 } else {
                     None
@@ -1018,18 +1075,38 @@ mod tests {
     fn trailing_latin_continuation_closes_the_line_for_the_next_verse() {
         let fonts = Fonts::load().unwrap();
         let c = Layout {
-            width: 320., height: 480., size: 20., density: 1.,
-            face: 0, trope: false, hebrew_font: 0, english_font: 1,
-            columns: [true, true, false], theme: 0,
+            width: 320.,
+            height: 480.,
+            size: 20.,
+            density: 1.,
+            face: 0,
+            trope: false,
+            hebrew_font: 0,
+            english_font: 1,
+            columns: [true, true, false],
+            theme: 0,
         };
         let word = "thisisalongwordneedinganotherline";
         let v = Verse {
-            reference: "Book 1:1".into(), hebrew: "א".into(), h_words: vec!["א".into()],
-            plain: word.into(), l_plain: vec![word.into()], ..Verse::default()
+            reference: "Book 1:1".into(),
+            hebrew: "א".into(),
+            h_words: vec!["א".into()],
+            plain: word.into(),
+            l_plain: vec![word.into()],
+            ..Verse::default()
         };
-        let flow = Flow::new(&v, 0, c, &fonts, [140.,140.,0.], Tail::default(),
-            &Options::default(), None).unwrap();
-        assert!(flow.len()>1 && flow.rows.last().unwrap()[0].is_none());
+        let flow = Flow::new(
+            &v,
+            0,
+            c,
+            &fonts,
+            [140., 140., 0.],
+            Tail::default(),
+            &Options::default(),
+            None,
+        )
+        .unwrap();
+        assert!(flow.len() > 1 && flow.rows.last().unwrap()[0].is_none());
         assert!(!flow.tail.open);
     }
 
