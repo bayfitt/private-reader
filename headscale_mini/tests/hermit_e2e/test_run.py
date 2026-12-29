@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import ipaddress
 import os
 from pathlib import Path
 import tempfile
@@ -27,6 +28,58 @@ def snapshot_tree(root: Path) -> tuple[Path, str]:
 
 
 class HarnessSafetyTests(unittest.TestCase):
+    def test_browser_session_post_sends_same_origin_provenance(self) -> None:
+        recorded: dict[str, object] = {}
+
+        class Response:
+            status = 204
+
+            def read(self, _limit: int) -> bytes:
+                return b""
+
+            def getheader(self, _name: str) -> None:
+                return None
+
+        class Connection:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def request(self, method: str, target: str, **kwargs: object) -> None:
+                recorded.update(method=method, target=target, **kwargs)
+
+            def getresponse(self) -> Response:
+                return Response()
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(run.http.client, "HTTPConnection", Connection):
+            status, _cookie = run.browser_session_post(b"{}")
+
+        self.assertEqual(status, 204)
+        self.assertEqual(recorded["method"], "POST")
+        self.assertEqual(recorded["target"], "/api/private-reader/web/session")
+        headers = recorded["headers"]
+        self.assertIsInstance(headers, dict)
+        self.assertEqual(headers["Origin"], "https://reader.test")
+        self.assertEqual(headers["X-Private-Reader-Request"], "same-origin")
+        self.assertEqual(headers["Sec-Fetch-Site"], "same-origin")
+
+    def test_secure_cookie_browser_probe_sends_custom_provenance_marker(self) -> None:
+        probe = run.browser_probe_html("invite", "session-id", "session-secret")
+        self.assertIn(b'"X-Private-Reader-Request": "same-origin"', probe)
+
+    def test_guest_addresses_are_private_ipv4_addresses_on_the_same_lab_subnet(self) -> None:
+        guest = ipaddress.ip_address(run.GUEST_IP)
+        gateway = ipaddress.ip_address(run.GATEWAY_IP)
+        subnet = ipaddress.ip_network(f"{run.GATEWAY_IP}/30", strict=False)
+
+        self.assertTrue(guest.is_private)
+        self.assertTrue(gateway.is_private)
+        self.assertNotEqual(guest, gateway)
+        self.assertIn(guest, subnet)
+        self.assertIn(gateway, subnet)
+
     def test_missing_and_wrong_acknowledgement_are_refused(self) -> None:
         for value in ("", "yes", run.ACK.lower(), "I_CONFIRM_PRODUCTION"):
             with self.subTest(value=value), self.assertRaises(run.HarnessError):

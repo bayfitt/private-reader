@@ -35,8 +35,13 @@ from typing import Iterable
 
 
 ACK = "I_CONFIRM_DISPOSABLE_ISOLATED_LAB"
-GUEST_IP = "192.0.2.2"
-GATEWAY_IP = "192.0.2.1"
+GUEST_IP = "10.254.253.2"
+GATEWAY_IP = "10.254.253.1"
+BROWSER_PROVENANCE_HEADERS = {
+    "Origin": "https://reader.test",
+    "X-Private-Reader-Request": "same-origin",
+    "Sec-Fetch-Site": "same-origin",
+}
 READY_MARKERS = (
     b"reader-hermit: private browser HTTP ready at ",
 )
@@ -370,7 +375,11 @@ def browser_probe_html(invitation: str, session_id: str, session_secret: str) ->
       const exchange = await fetch("/api/private-reader/web/session", {{
         method: "POST",
         credentials: "same-origin",
-        headers: {{"Content-Type": "application/json", "Accept": "application/json"}},
+        headers: {{
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-Private-Reader-Request": "same-origin"
+        }},
         body: {body_literal}
       }});
       result.exchange_status = exchange.status;
@@ -857,12 +866,7 @@ def read_private_browser_invite(path: Path) -> str:
     return value
 
 
-def browser_session_exchange(invitation: str, session_id: str, session_secret: str) -> str:
-    body = json.dumps({
-        "invitation": invitation,
-        "session_id": session_id,
-        "session_secret": session_secret,
-    }, separators=(",", ":")).encode("ascii")
+def browser_session_post(body: bytes) -> tuple[int, str | None]:
     connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=5)
     try:
         connection.request(
@@ -873,21 +877,31 @@ def browser_session_exchange(invitation: str, session_id: str, session_secret: s
                 "Host": "reader.test",
                 "Accept": "application/json",
                 "Content-Type": "application/json",
+                **BROWSER_PROVENANCE_HEADERS,
             },
         )
         response = connection.getresponse()
         response.read(1)
-        cookie = response.getheader("Set-Cookie")
-        require(response.status == 204,
-                f"browser session exchange returned {response.status}, expected 204")
-        token = parse_browser_session_cookie(cookie)
-        require(token is not None,
-                "browser session cookie is missing its required security attributes")
-        return token
+        return response.status, response.getheader("Set-Cookie")
     except (OSError, http.client.HTTPException) as error:
-        raise HarnessError("could not redeem disposable browser invitation") from error
+        raise HarnessError("could not POST a same-origin browser session request") from error
     finally:
         connection.close()
+
+
+def browser_session_exchange(invitation: str, session_id: str, session_secret: str) -> str:
+    body = json.dumps({
+        "invitation": invitation,
+        "session_id": session_id,
+        "session_secret": session_secret,
+    }, separators=(",", ":")).encode("ascii")
+    status, cookie = browser_session_post(body)
+    require(status == 204,
+            f"browser session exchange returned {status}, expected 204")
+    token = parse_browser_session_cookie(cookie)
+    require(token is not None,
+            "browser session cookie is missing its required security attributes")
+    return token
 
 
 def parse_browser_session_cookie(cookie: str | None) -> str | None:
@@ -1055,22 +1069,9 @@ def verify_authenticated_browser_routes(
         "session_id": replay_id,
         "session_secret": replay_secret,
     }, separators=(",", ":")).encode("ascii")
-    connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=5)
-    try:
-        connection.request(
-            "POST",
-            "/api/private-reader/web/session",
-            body=replay_body,
-            headers={"Host": "reader.test", "Content-Type": "application/json"},
-        )
-        response = connection.getresponse()
-        response.read(1)
-        require(response.status == 401,
-                f"browser invite replay returned {response.status}, expected 401")
-    except (OSError, http.client.HTTPException) as error:
-        raise HarnessError("could not verify browser invite replay rejection") from error
-    finally:
-        connection.close()
+    replay_status, _unused_cookie = browser_session_post(replay_body)
+    require(replay_status == 401,
+            f"browser invite replay returned {replay_status}, expected 401")
     require(browser_session_status(cookie) == 204,
             "browser invite replay changed the original session")
     return ([
