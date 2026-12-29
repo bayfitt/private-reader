@@ -40,11 +40,11 @@ Keep the build cache outside the library snapshot. The script uses
 The guest command is:
 
 ```text
-serve /root /root MANIFEST_SHA256 10.0.4.2 10.0.4.1:51820 PUBLIC_V6_OR_DASH STUN_ADDRESSES_OR_DASH
+serve /root /root MANIFEST_SHA256 GUEST_TAP_IPV4 HOST_RELAY_TAP_IPV4:51820 PUBLIC_V6_OR_DASH STUN_ADDRESSES_OR_DASH
 ```
 
-Use `reader-hermit-pilot/deploy/uhyve/run.sh` with a private TAP and the
-matching `/30` endpoints (`10.0.4.1` host, `10.0.4.2` guest), one vCPU, and
+Use `reader-hermit-pilot/deploy/uhyve/run.sh` with an isolated private TAP and
+matching `/30` endpoints (host `.1`, guest `.2`), one vCPU, and
 512 MiB. `PUBLIC_V6_OR_DASH` is `[IPv6]:51820` or `-`. The STUN argument is a
 comma-separated list with at most one IPv4 and one IPv6 reflector, or `-`.
 Only the host relay binds the public v4/v6 UDP sockets. It records the true
@@ -68,8 +68,8 @@ Uhyve strict file isolation then exposes the snapshot and keys read-only to the
 guest. The guest pins the manifest hash and verifies every shard before it
 opens the WGH1 adapter.
 
-The private print worker uses TCP `10.0.4.1:51821`. The guest worker stream
-connects with a three-second timeout, switches to nonblocking mode, and
+The private print worker uses TCP port `51821` on the host TAP address. The
+guest worker stream connects with a three-second timeout, switches to nonblocking mode, and
 enforces a shared 90-second I/O deadline while retrying `WouldBlock` with a
 short sleep; Hermit TCP does not support `SO_RCVTIMEO` or `SO_SNDTIMEO`.
 

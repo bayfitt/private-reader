@@ -46,14 +46,7 @@ Use the locked Cargo manifests and [build guide](build.md). Suite counts describ
 
 ## Pinned guests and upstream patches
 
-The [Asterinas patch series](../reader-control-hardening/README.md) applied in order to commit `44ea402b8c98b9845f7ff6250aed00d5ab7a3565`. Compared the patched files against the integrated source tree. The release run used an existing pinned kernel and packer with the rebuilt broker. Repeated Snix export and PuzzleFS packaging with the [public candidate runner](../headscale_mini/tests/asterinas/candidate.sh) produced a byte-identical root image. The runner rejected a deliberately wrong kernel digest.
-
-| Input or artifact | SHA-256 |
-| --- | --- |
-| Asterinas ELF | `9baa368b9d545b5c83c323993060d5c4aaf88e4e78f7a4121f6d2d0c00ecb4c1` |
-| PuzzleFS packer | `5e8fdf4a1d5c2a5cc764612f2f3f16cbef67edfdd30f03c81776777bb9eaa7b5` |
-| Root image | `0dd2210754aefbfc0ba269d0b77ca469974245ba57917b9498ee657aa6fa5a99` |
-| Manifest passed as `puzzlefs_sha256` | `2f365f3e7dace4013a3720d79ef2b017da0874ce6bdf81a2b2f33c781829b5db` |
+The [Asterinas patch series](../reader-control-hardening/README.md) applied in order to commit `44ea402b8c98b9845f7ff6250aed00d5ab7a3565`. Compared the patched files against the integrated source tree. The release run used an existing pinned kernel and packer with the rebuilt broker. Repeated Snix export and PuzzleFS packaging with the [public candidate runner](../headscale_mini/tests/asterinas/candidate.sh) produced a byte-identical root image. The runner rejected a deliberately wrong kernel digest. Exact digests from that deployment-specific image and snapshot are kept out of this public report; the runner prints and checks the artifact digests for each local reproduction.
 
 Seven offline Firecracker boots exercised the pinned root, replacement and manifest tampering, seccomp enforcement and state recovery. Snapshot preservation and the ext2 filesystem check passed. Two further offline Arti boots retained the restricted service identity and reopened the redb cache.
 

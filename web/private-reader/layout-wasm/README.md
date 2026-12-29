@@ -7,31 +7,15 @@ claim parity with the separate native print planner.
 
 ## Build
 
-The build target is `wasm32-unknown-unknown`. This release artifact was built on
-Doran with rustc 1.99.1 (`58cf8f9c3`, 2026-10-13) and Cargo 1.99.1
-(`5f94df478`, 2026-08-27). Build from the repository root with:
+The build target is wasm32-unknown-unknown. Cargo.lock pins the crate
+dependencies; it does not select a Rust compiler. Use a Rust toolchain with
+the wasm32-unknown-unknown target installed:
 
-```sh
-cargo build --offline --locked --release --target wasm32-unknown-unknown \
-  --manifest-path web/private-reader/layout-wasm/Cargo.toml
-```
+    cargo build --offline --locked --release --target wasm32-unknown-unknown --manifest-path web/private-reader/layout-wasm/Cargo.toml
 
 This crate disables the root crate's default `gpu` feature. The selected build
-toolchain must have the `wasm32-unknown-unknown` target installed.
-
-The verified release artifact is 10,375,336 bytes (9.90 MiB), with SHA-256
-`a28e6557cde30f24d0d84e2493da25b4905f3559d6f5db2fe657049b67584e70`.
-Source evidence for that build:
-
-- Wrapper `src/lib.rs`: `eee6387afa27eb6659171e10fbba28aa92f2ddf73ab246bfa2fe8f51dec0a305`.
-- Wrapper `Cargo.toml`: `356b6952a505abce13b7339f1b0595b9b8b0d99222bc56dd8e5d64a10352d3a7`.
-- Wrapper `Cargo.lock`: `a3d922d3e2b06e7461b78d5929dcebf6d4c5f24e3cc1408ea5d7050747fb4f82`.
-- Shared planner `../../../src/reading/flow.rs`:
-  `20821a030e94eb7dece0dc50a575aa62db11d70f0fa31da015ef5e39f26c7b5c`.
-
-The artifact is the output of the command above using the recorded Doran
-toolchain; changing the wrapper or planner source requires rebuilding and
-updating this size and digest.
+toolchain must have the `wasm32-unknown-unknown` target installed. Rebuild the
+WASM asset whenever the wrapper or shared planner changes.
 
 ## C ABI
 
@@ -51,20 +35,17 @@ comment verses in aggregate. The request object accepts `layout`, `options`,
 `reading::Options` JSON shape. `verses` uses the native `Verse` JSON shape. A
 comment has `anchor`, optional `label`, and a `verses` array.
 
-The response has `schema: 1`, the document `height`, and `rows`. Each row has a
+The response has `schema: 1`, document `height`, and `rows`. Each row has a
 zero-based top-level verse index, its reference, track number, row ordinal,
 logical text, `x`, `baseline`, and horizontal `scale`. Rows are grouped by exact
 `(verse, track, baseline)`; row ordinals are ordered by baseline within each
-verse and track. Track 4 contains comment placements. Emphasis-split placements
-are restored to logical source order by sorting their minimum Rustybuzz glyph
-cluster byte offset; Hebrew text is not reversed according to visual glyph
-order.
+verse and track. Track 4 contains comment placements. Emphasis-split
+placements are restored to logical source order by sorting their minimum
+Rustybuzz glyph cluster byte offset; Hebrew text is not reversed according
+to visual glyph order.
 
 The screen planner loads the root crate's pinned font table through
-`Fonts::load()`. The 18 root TTF assets total 9,301,540 raw bytes (8.87 MiB),
-including 11 source fallback fonts totaling 6,893,144 bytes. The PWA's current
-font files total 2,320,136 bytes (2.21 MiB). The linked artifact size above is
-the measured result; link-time deduplication and generated code are included.
+Fonts::load(). The linked artifact includes the planner and generated code.
 Using a smaller caller-supplied font set would require a root API change and
 would need to preserve the Android planner's font coverage and digests.
 

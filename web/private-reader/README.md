@@ -49,7 +49,7 @@ The scoped browser regression fixture (`python3 -B tests/pwa_reader_print_reflow
 
 The PWA verifies native per-word transliteration proof records against pinned edition metadata and record hashes. If a verified record is unavailable, it generates transliteration locally once per Hebrew source word and keeps that one-to-one word map for line pairing. Printing stops if any requested Hebrew/transliteration pair is incomplete.
 
-The app uses the HTTPS origin it was opened from; readers do not enter a server address. The operator's chosen endpoint determines whether the device must be on a tailnet or can use a public HTTPS service.
+The app uses the HTTPS origin it was opened from; readers do not enter a server address. The current Hermit pilot is tailnet-only. A public HTTPS endpoint would be a separate future deployment and is not configured by this project today.
 
 ## Everyday use
 

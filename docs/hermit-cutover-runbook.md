@@ -15,10 +15,12 @@ private services.
 The current source requires browser invitation redemption and logout to carry
 an HTTPS Origin and the header
 X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must
-be same-origin. Logout also requires a JSON empty object. The backend does not
-allow cross-origin requests. Verify the custom header and preflight behavior
-through the exact HTTPS proxy before treating a deployed candidate as
-accepted.
+be same-origin. Logout also requires a JSON empty object. The guest returns no
+CORS allow headers, so a browser cross-origin fetch using the required custom
+header fails preflight. The HTTPS proxy must preserve the Origin, Fetch
+Metadata, and custom request headers and must not add CORS allow headers.
+Verify this behavior through the exact proxy before accepting a deployed
+candidate.
 
 The PWA regression fixture covers continuous layout, Hebrew/transliteration
 pairing, English fitting, print controls, and page-bottom commentary layout

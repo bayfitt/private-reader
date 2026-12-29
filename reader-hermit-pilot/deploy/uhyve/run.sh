@@ -57,10 +57,10 @@ shift
 storage_dir=
 state_dir=
 manifest_sha256=
-tap=${HERMIT_TAP:-prh1212}
-ip_address=${HERMIT_IP:-10.0.5.3}
+tap=${HERMIT_TAP:-reader-hermit0}
+ip_address=${HERMIT_IP:-192.0.2.2}
 ip_prefix=${HERMIT_PREFIX:-24}
-gateway=${HERMIT_GATEWAY:-10.0.5.1}
+gateway=${HERMIT_GATEWAY:-192.0.2.1}
 ipv4_mode=static
 ipv6_address=
 ipv6_prefix=64
