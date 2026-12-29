@@ -27,6 +27,11 @@ pairing, English fitting, print controls, and page-bottom commentary layout
 using synthetic data. It stubs the browser print call and creates no PDF. A
 real authenticated browser preview and print acceptance are still required.
 
+The native Reader Rust PDF paginator now reserves footer space and places
+source footnotes below the verse text on one-page and multi-page layouts. The
+host regressions and print integration tests pass. This does not verify the
+separate PWA browser print path or a real Android print preview.
+
 ## Current evidence and open gates
 
 Previously recorded isolated guest tests used disposable state. They covered
