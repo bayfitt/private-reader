@@ -52,9 +52,12 @@ print preview.
 The v20b candidate runs on a separate tailnet-only HTTPS canary route. The
 default `/reader/` route remains on the earlier v19 pilot, and the existing
 Asterinas production route remains unchanged. The current source has the
-same-origin session guard, but authenticated request-header forwarding through
-the deployed HTTPS proxy has not been verified. An anonymous denial does not
-prove this contract. Do not treat either pilot route as the production
+same-origin session guard. A live canary proxy probe with an unissued
+invitation reached invite validation when sent with the expected HTTPS Origin,
+Fetch Metadata, and custom header (401); omitting the custom header was denied
+(403). This verifies the guard's required provenance headers through the
+proxy, but not a successful authenticated exchange, cookie, read, or print
+through the live route. Do not treat either pilot route as the production
 endpoint.
 
 Production identity and state inventory, encrypted backup and restore,
