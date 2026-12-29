@@ -101,7 +101,7 @@ class HarnessSafetyTests(unittest.TestCase):
             "--ack-lab", run.ACK,
         ]
         self.assertEqual(run.parser().parse_args(argv).temp_root, Path("/tmp"))
-        override = Path("/srv/netac/Offloaded/Development/reader-hermit-e2e")
+        override = Path("/var/tmp/reader-hermit-e2e")
         self.assertEqual(
             run.parser().parse_args(argv + ["--temp-root", str(override)]).temp_root,
             override,

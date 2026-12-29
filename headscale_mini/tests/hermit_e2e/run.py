@@ -35,8 +35,8 @@ from typing import Iterable
 
 
 ACK = "I_CONFIRM_DISPOSABLE_ISOLATED_LAB"
-GUEST_IP = "10.254.254.2"
-GATEWAY_IP = "10.254.254.1"
+GUEST_IP = "192.0.2.2"
+GATEWAY_IP = "192.0.2.1"
 READY_MARKERS = (
     b"reader-hermit: private browser HTTP ready at ",
 )

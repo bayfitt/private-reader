@@ -47,9 +47,9 @@ The scoped browser regression fixture (`python3 -B tests/pwa_reader_print_reflow
 
 `transliteration.wasm` is built from the small Rust wrapper in [`transliteration-wasm`](./transliteration-wasm/README.md). It uses the vendored `sefaria-transliteration` crate, the checked-in variant table, and the native source-syllable cantillation rules. The browser loads this local asset when a passage opens; no external transliteration request is made.
 
-The WASM build and its three unit tests passed on Modal with Rust 1.100.1 (LLVM 23.1.5). The checked artifact SHA-256 is `9fa46b39fbaad866c46d8c7738ed772c3f46d422287fd9892a911541c50d32ec`. The PWA verifies native per-word transliteration proof records against pinned edition metadata and record hashes. If a verified record is unavailable, it generates transliteration locally once per Hebrew source word and keeps that one-to-one word map for line pairing. Printing stops if any requested Hebrew/transliteration pair is incomplete.
+The PWA verifies native per-word transliteration proof records against pinned edition metadata and record hashes. If a verified record is unavailable, it generates transliteration locally once per Hebrew source word and keeps that one-to-one word map for line pairing. Printing stops if any requested Hebrew/transliteration pair is incomplete.
 
-The app uses the HTTPS origin it was opened from by default, so an ordinary reader should not need to install Tailscale or enter a server address. A different API origin is an advanced support setting.
+The app uses the HTTPS origin it was opened from; readers do not enter a server address. The operator's chosen endpoint determines whether the device must be on a tailnet or can use a public HTTPS service.
 
 ## Everyday use
 
@@ -57,21 +57,21 @@ The first-use experience is one HTTPS link from the person who invited the reade
 
 The PWA client uses this browser-session API contract:
 
-- `GET /api/private-reader/web/session` returns `204` for an active browser or `401` when an invitation is needed.
-- `POST /api/private-reader/web/session` accepts `{ invitation, session_id, session_secret }`. The browser creates a random 128-bit session ID and 256-bit secret in memory, sends them with the one-time invitation, and expects a `204` response that sets a secure, HttpOnly, same-origin cookie.
-- `POST /api/private-reader/web/session/logout` revokes the current browser and clears its cookie.
+- GET /api/private-reader/web/session returns 204 for an active browser or 401 when an invitation is needed.
+- POST /api/private-reader/web/session accepts an invitation and a random browser session ID and secret. A successful response sets a Secure, HttpOnly, same-origin cookie.
+- POST /api/private-reader/web/session/logout revokes the current browser and clears its cookie. It requires a JSON empty object.
 
-The PWA client implements the invitation form, fragment cleanup, same-origin cookie requests, recovery copy, and sign-out. The Hermit backend in this repository implements the matching invitation/session routes and private-route gate. The isolated v14 smoke covers session exchange, invite replay rejection, authenticated pinned-library reads, and the same synthetic browser session surviving a guest stop/start with authenticated catalog, library, and passage reads afterward. An opt-in Chrome probe confirmed that the backend's session cookie is stored and sent on an authenticated follow-up request while remaining hidden from page JavaScript. That probe used synthetic state, a loopback HTTPS proxy, and a test certificate accepted by a disposable Chrome profile; it does not validate the live Tailscale certificate chain or the PWA's authenticated screens. Host reboot and volume restore, revocation, Android enrollment, and production-state recovery still need their own acceptance evidence; see the [Hermit backend guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md).
+Invitation redemption and logout require an HTTPS Origin and the request header X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must equal same-origin. The backend does not enable cross-origin CORS. A 403 from these routes is a retryable origin-verification error; the client preserves the invitation attempt and does not claim a logout succeeded.
 
-## Tailnet access gate
+The session client and Hermit backend implement these routes in source. The isolated guest tests have exercised invitation replay rejection, authenticated pinned-library reads, secure cookie handling, and process-restart recovery with synthetic state. These tests do not establish live HTTPS proxy forwarding, production-state recovery, phone reading, or real print output.
 
-For current phone testing, the HTTPS front end is Tailscale Serve on Debian, outside the Hermit guest. The v20 pilot route has been verified over HTTPS through the host-to-guest Unix-socket proxy, and the normal HTTPS `/reader/` path forwards to the same pilot while leaving the root and `:28443` route on v9. It serves the current shell, while unauthenticated browser-session and PDF requests return 401. The Hermit service gates private routes, including config, pins, metadata, catalog, passages, route profile, and PDF rendering, behind its browser session. The OnePlus is currently offline from Debian and no authenticated live browser session is available, so authenticated reading, real print preview, and phone installation remain unverified. The earlier Android 16 emulator install exercised the anonymous v14 route; it is historical evidence only. The isolated Chrome cookie probe uses loopback TLS and synthetic state, so it does not test the live route's certificate chain or authenticated screens. A same-cookie guest-process restart passed in the isolated lab; host reboot and production-state recovery remain open. Keep the invitation and administration site and APK downloads on their private host. Treat any later public Funnel as a separate deployment gate; it must expose only the reader service.
+## Tailnet and production status
 
-The PWA implements browser invitation exchange and the same-origin cookie session contract above. The current tailnet pilot proves anonymous denial on the session and PDF routes; authenticated browser sessions and guest-process restart were exercised only against synthetic state in the isolated lab. Revocation, host reboot, and production-state recovery remain unverified. Keep private routes behind the gate and require the real-browser, restart, revocation, and denial checks described in the backend guide before public deployment.
+Tailscale Serve can provide a tailnet-only HTTPS route to an isolated Hermit pilot. The currently running pilot has not been refreshed with the source-level same-origin guard, and the request headers have not yet been verified through the live HTTPS proxy. Keep operator pages and APK downloads on their existing private services. Do not expose Funnel or public ingress as part of a Tailscale-only rollout.
 
-The catalog and text API should share the PWA origin. If the API uses a separate HTTPS origin, set it in Reader settings and enable CORS for that origin.
+The PWA's browser print path lays selected commentary at the bottom of each page and hides screen controls. The synthetic regression fixture validates that layout but stubs the browser print call and creates no PDF. Real authenticated print preview and pagination remain open. The separate server print endpoint does not currently carry the PWA-selected commentary.
 
-The matching service is in this repository's Hermit backend. The exporter packages `web/private-reader` into the immutable snapshot along with pins and work metadata from its operator-configured asset directory; follow the [backend build and snapshot guide](../../reader-hermit-pilot/deploy/hermit/reader-backend.md). The PWA source subtree contains no deployment credentials or private pin/work metadata. Tailnet HTTPS currently terminates at Tailscale Serve on Debian, outside the Hermit guest.
+The repository includes a Hermit backend guide and a cutover runbook. A build or pilot shell response alone is not production acceptance; confirm the production route and state owner, complete backup and restore, and rehearse the single-writer and rollback steps before any production route change.
 
 ## Local preview
 

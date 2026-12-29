@@ -2,7 +2,7 @@
 Description=Private Reader Hermit pilot guest under Uhyve
 Requires=reader-hermit-pilot-netns.service
 After=local-fs.target reader-hermit-pilot-netns.service
-RequiresMountsFor=/nix/store /srv/netac /tmp
+RequiresMountsFor=/nix/store /srv/reader-hermit-pilot /tmp
 StartLimitIntervalSec=5min
 StartLimitBurst=5
 

@@ -1,98 +1,165 @@
 # Hermit Reader cutover runbook (draft)
 
-**Status: review draft; not an authorization to cut over. The current production endpoint and state owner are unverified; the Asterinas-to-Hermit scenario in this draft must be reconciled with the live operator inventory.** The steps below become executable only after every operator-supplied value is recorded, all blocking gates are closed, and the change is explicitly approved. If a required value or procedure is blank, stop before changing a route or writer.
+**Status: review draft; this is not approval to change a production route.** The
+current production endpoint, active writer, and authoritative state owner must
+be confirmed privately before a cutover is planned. Keep the verified
+production service and route unchanged while the Hermit candidate is tested.
 
-This plan targets a **Tailscale-only HTTPS** service. It does not configure Tailscale Funnel or a public internet endpoint. In the Hermit pilot, TLS terminates at Tailscale Serve on Debian; the guest serves HTTP behind a Unix-socket proxy. Tailscale Serve maps to the host-side socket listener, and socket activation starts the upstream proxy in the isolated `reader-hermit-pilot` namespace. The full Hermit image includes the Reader broker, browser HTTP service and in-process PDF renderer. The current v20 `:29443` route is a separate pilot route. A tailnet-only HTTPS 443 route now forwards `/reader/` and its API/data paths to that pilot; the default `/` handler and `:28443` route remain on the older Reader service. The pilot must not be treated as production.
+This runbook covers a Tailscale-only HTTPS Reader PWA route. It does not
+configure Funnel or public internet ingress. Tailscale Serve terminates HTTPS
+on the host and forwards approved Reader paths to the Hermit guest through a
+private proxy. The guest includes the browser API and PDF renderer. Keep the
+operator console, invitation management, and APK downloads on their existing
+private services.
+
+The current source requires browser invitation redemption and logout to carry
+an HTTPS Origin and the header
+X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must
+be same-origin. Logout also requires a JSON empty object. The backend does not
+allow cross-origin requests. Verify the custom header and preflight behavior
+through the exact HTTPS proxy before treating a deployed candidate as
+accepted.
+
+The PWA regression fixture covers continuous layout, Hebrew/transliteration
+pairing, English fitting, print controls, and page-bottom commentary layout
+using synthetic data. It stubs the browser print call and creates no PDF. A
+real authenticated browser preview and print acceptance are still required.
 
 ## Current evidence and open gates
 
-The v19 pilot refresh and v18 rollback recorded below are historical. The pilot was subsequently refreshed to v20 from the v19 snapshot. The v20 manifest SHA-256 is `267c5754bb58fc345c61ecf3c876029d9bf0c1021ae185bc70186fbb16356d04`; the retained v19 rollback manifest is `2c1f260c5b24cf20e7832b8222b7df3ee59f8a8f6f5cbe9dd67b473ee86bb71a`, with the v18 rollback manifest `382e1b4fc72ec48b243a6decc1476c347f870d7ebe9472ef8d3f47bc6f3c1c3b`. The v20 snapshot is read-only and contains 3,783 shards. Certificate-verified HTTPS returns 200 for `/reader/`; `app.js`, `styles.css`, `sw.js`, the manifest, and layout WASM match the current source. Its worker marker is `private-reader-shell-v19-immersive-reading`. The 443 path mounts for the Reader shell, data and APIs now target the pilot HTTPS origin with their matching base paths. The default `/` route and `:28443` route remain on v9. The Tailscale Serve route is tailnet-only; no Funnel or public internet listener was added.
+Previously recorded isolated guest tests used disposable state. They covered
+the browser-session contract, invitation replay rejection, authenticated
+catalog/library/passage reads, secure cookie handling, and guest-process
+restart recovery. Those results do not establish production-state recovery,
+host reboot recovery, or acceptance of the current candidate.
 
-The v18 guest/snapshot isolated HTTP and Chrome secure-cookie E2E passed five of twenty backend release gates: fresh disposable invite state, replay rejection, authenticated catalog/library/passage reads, Secure/HttpOnly cookie handling, and the same browser session surviving guest restart. It used no default route or public egress. The v19 and v20 changes refresh the PWA shell and preserve backend maps, but the v20 snapshot has not been through a new authenticated E2E or physical-phone test. The OnePlus is currently offline from Debian and ADB has no device.
+The current PWA source has the same-origin session guard. The live pilot has
+not been refreshed with that source, and live proxy forwarding for its request
+headers has not been verified. The current HTTPS pilot is tailnet-only. Do not
+treat the pilot route as the production endpoint.
 
-The isolated harness safety suite passed all 30 tests with `python3 -B -m unittest -v test_run.py` from `headscale_mini/tests/hermit_e2e`. These tests cover disposable-state and refusal behavior; they do not boot the guest or close backend acceptance gates.
+Production identity and state inventory, encrypted backup and restore,
+single-writer transfer, host reboot and volume-unlock recovery, authenticated
+phone reading, real print preview, and route rollback remain open. The PWA
+print path uses the browser print dialog. The separate server PDF endpoint
+does not currently carry the PWA-selected commentary contract.
 
-A read-only Debian runtime inventory on 2026-12-28 found active released Hermit bridge and Iroh relay workloads, alongside separate v9 and v20 PWA routes. This confirms Hermit services are running on that host but does not establish whether Asterinas still serves production on another host, which route carries production traffic, or which service owns the authoritative state. Resolve those identities before treating the following Asterinas references as current-state facts or changing any route.
+## Private change record
 
-The latest `python3 -B tests/pwa_reader_print_reflow.py` run passed against source commit `91dfbd13c5d3b2653c1f2e08fb8f7c94252754c1`. It checked Hebrew/transliteration pairing, English fitting, responsive anchor preservation, portrait/landscape full-viewport reading, print-control suppression, page-bottom commentary and overflow continuation, line and column spacing, appearance profile/color target behavior, Android-matched print settings, and service-worker cleanup that preserves unrelated same-origin caches. The v20 pilot and its 443 `/reader/` route serve these exact shell assets; the browser confirms a secure origin, manifest and activated service worker. The fixture stubs `window.print` and reports `pdfCreated: false`. The live browser is at the invitation screen, so authenticated reading and real print preview, pagination and printer/PDF output remain unverified. The PWA-selected commentary is not carried by the server `/api/print/v1/render` request, so that server PDF path does not yet establish the requested commentary-footer contract.
+Keep this record in the operator's private change ticket. Do not put
+credentials, private hostnames, private state paths, invitation codes, or
+deployment hashes in this repository.
 
-The authoritative production identity/state inventory, backup and restore, stale-credential reconciliation, single-writer transfer, host reboot and encrypted-volume unlock recovery, authenticated phone reading, and real print preview remain open. The local Restic stage has failed three nights because an SSHFS source cannot be read; partial snapshots do not count as complete. Verification and cloud stage receipts are stale. The owner must confirm whether that source belongs in the backup before access is repaired or an exclusion is reviewed. For a Tailscale-only PWA rollout, keep the other Reader transports on the verified current production service and healthy there; the full transport matrix is required before moving those services to Hermit. Keep the pilot and production services separate throughout rehearsal.
-
-## Required change record
-
-Fill this record in a private change ticket. Do not put credentials, private keys, invitation codes, private hostnames or private state paths in this public file.
-
-| Required value or control | Operator-supplied record |
+| Required value or control | Operator record |
 | --- | --- |
-| Approved change window, decision owner and on-call operator | `[OPERATOR-SUPPLIED]` |
-| Existing production HTTPS/Tailscale route and its verified route-control procedure | `[OPERATOR-SUPPLIED]` |
-| Hermit production service identity, unit/control procedure and host-side deployment location | `[OPERATOR-SUPPLIED]` |
-| Tailscale HTTPS hostname/port and exact Serve-to-proxy mapping | `[OPERATOR-SUPPLIED]` |
-| Exact guest artifact digest and read-only snapshot manifest digest | `[OPERATOR-SUPPLIED]` |
-| Inventory of broker state, Arti identity, WireGuard identities, operator database/vault, pending operations and snapshot inputs | `[OPERATOR-SUPPLIED]` |
-| Encrypted backup destination, backup digest, restore rehearsal receipt and retention owner | `[OPERATOR-SUPPLIED]` |
-| Tested write-freeze and stop controls for the current production service and Hermit | `[OPERATOR-SUPPLIED]` |
-| Named canary account/device and the approved test passages and print case | `[OPERATOR-SUPPLIED]` |
-| Health observation window and service-specific numeric thresholds | `[OPERATOR-SUPPLIED]` |
-| Tested route rollback controls and credential reconciliation owner | `[OPERATOR-SUPPLIED]` |
-
-The candidate pilot uses a private host environment file and host-specific paths that are intentionally outside the repository. Do not infer production values from pilot defaults, the current pilot route, lab subnets or example paths.
+| Approved change window, decision owner, and on-call operator | [fill privately] |
+| Existing production endpoint, writer, state owner, and verified controls | [fill privately] |
+| Candidate guest and snapshot artifact digests | [fill privately] |
+| Inventory of broker, Arti, WireGuard, operator database/vault, and pending state | [fill privately] |
+| Encrypted backup destination, digest, restore receipt, and retention owner | [fill privately] |
+| Writer freeze and stop controls for both services | [fill privately] |
+| Tailnet HTTPS route and proxy mapping | [fill privately] |
+| Canary device, account, passage, and print case | [fill privately] |
+| Health window and numeric resource thresholds | [fill privately] |
+| Tested rollback controls and credential-reconciliation owner | [fill privately] |
 
 ## 1. Preflight and rehearsal
 
-1. Keep the verified existing production route and writer unchanged. Confirm that the Hermit rehearsal uses disposable state and different onion and WireGuard identities. Never run two guests with the same live state or service identity.
-2. Build and record the exact candidate guest digest and the immutable snapshot manifest digest. Before launch, make every regular snapshot file mode `0400` and the snapshot root directory mode `0500`; the Uhyve runner rejects writable snapshot inputs. Verify the manifest after setting permissions. Keep site keys, operator database and vault, private library inputs, signing material and state outside the checkout and Nix store.
-3. Define the exact route and service scope. For a Tailscale HTTPS/PWA-only first rollout, complete the browser session, pinned catalog and passage, PWA layout/print, fault-recovery, reboot, and restore gates that cover that path. Leave the current production enrollment, direct WireGuard, Tor, Nostr, and DERP routes in service and unchanged; do not claim those services moved to Hermit. If the change also moves any of those services or a shared broker/identity writer, include their Android enrollment/revocation, IPv4/IPv6 WireGuard, Nostr/DERP/Tor recovery, and performance gates before proceeding. Record actual results against the exact guest and snapshot; do not mark a gate passed from an anonymous shell response.
-4. Rehearse consistent backup and restore/import using a disposable clone. Demonstrate a single writer and reconcile invitation issuance, spent serials, revocations, enrollments and route-profile changes. An older registry backup can revive spent credentials. Do not resume writes from a stale copy.
-5. Rehearse host startup and recovery with the encrypted volume. The pilot’s LUKS mount requires an operator unlock; no key file is configured. Define who unlocks it and how service health is confirmed after reboot.
-6. Test the tailnet route from an authorized device with certificate verification enabled. Confirm that no public Funnel or public listener is added. Verify the PWA shell hashes and service-worker version against the recorded snapshot.
-7. Complete print acceptance with the real browser print dialog and a saved PDF in the private rehearsal. Verify continuous layout, selected columns, font and size controls, Hebrew/transliteration one-to-one alignment and line starts, commentary at the bottom of each page, and that controls are absent from print. If the server PDF endpoint is part of the intended path, first resolve and verify its commentary contract.
+1. Confirm the production endpoint and active writer from the operator
+   inventory. Keep both unchanged. Use disposable candidate state and distinct
+   service identities.
+2. Build and record the exact candidate guest and immutable snapshot digests.
+   Verify every snapshot member and mount the snapshot read-only. Keep site
+   keys, private library inputs, operator data, and service identities outside
+   the checkout and build store.
+3. Define the rollout scope. For a PWA-only Tailscale rollout, keep the other
+   Reader transports on their verified production service. Do not claim that
+   WireGuard, Tor, Nostr, or DERP moved to Hermit. Add their full transport
+   gates before moving them.
+4. Rehearse consistent backup and restore with a disposable clone. Prove one
+   writer and reconcile invitation issuance, spent serials, revocations,
+   enrollments, and route-profile changes. An older registry can revive spent
+   credentials.
+5. Rehearse host startup with the encrypted volume. Name the operator who
+   unlocks it and define the post-boot health checks.
+6. Test the tailnet HTTPS route from an authorized device with certificate
+   verification enabled. Confirm that no public Funnel or public listener was
+   added. Verify the served shell and service-worker assets against the
+   candidate.
+7. Use an authorized browser to redeem one disposable invitation, reject its
+   replay, read a pinned passage, and verify the same-origin request contract.
+   Verify that a sibling tailnet origin cannot redeem an invite or revoke a
+   session.
+8. Open real print preview for a representative passage and selected
+   commentary. Check continuous layout, font and size controls, columns,
+   Hebrew/transliteration alignment and line starts, English fit, commentary
+   at each page bottom, and controls hidden from print. Save a test PDF only
+   inside the private rehearsal.
 
-**Preflight decision:** proceed to the canary only when every required change-record field is populated, every production blocker above has evidence, restore and rollback have been rehearsed, and the change owner approves. Otherwise leave the verified existing production service and route untouched.
+**Preflight decision:** proceed only when all private change-record fields are
+filled, required gates have evidence, backup/restore and rollback have been
+rehearsed, and the change owner approves. Otherwise leave production unchanged.
 
 ## 2. Tailnet canary
 
-1. Deploy the candidate to an isolated canary using its own state, distinct service identities and the verified read-only snapshot. Do not connect the canary to production state or accept production invitations.
-2. Expose only the approved Tailscale HTTPS canary route. Keep TLS termination and proxy targets equal to the values in the change record. Keep the verified existing production route and other routes unchanged.
-3. Check, in order: certificate-verified HTTPS; `/reader/` returns 200; served PWA and service-worker hashes match the recorded build; anonymous session and print requests are rejected; a designated canary enrollment succeeds once and rejects replay; authenticated catalog and passage reads succeed; Android and PWA reading work; print preview and saved output meet the print criteria; logs and resource/disk observations remain within the approved thresholds.
-4. Observe through the full approved health window. Record timestamps, artifact and snapshot digests, the exact checks, and any failures. The successful anonymous `200` at `/reader/` alone is a shell check, not a reader acceptance result.
+1. Deploy the candidate with its own disposable state, distinct service
+   identities, and verified read-only snapshot.
+2. Expose only the approved Tailscale HTTPS canary route. Keep the established
+   production route and other transports unchanged.
+3. Verify certificate-checked HTTPS, PWA shell and service-worker hashes,
+   anonymous session and print denial, successful one-time canary enrollment,
+   replay rejection, authenticated catalog and passage reads, Android/PWA
+   reading, and real print preview.
+4. Observe the service through the approved health window. Record the exact
+   tested artifacts, checks, timestamps, and failures in the private change
+   record.
 
-**Canary decision:** any TLS, authentication, read, print, integrity, resource or stability failure is a no-go. Stop canary writes, preserve its logs and state for investigation, and keep production traffic on the previously verified service. Do not use a pilot-only proxy recovery step as a production repair procedure without validating it against the production unit and route.
+**Canary decision:** any TLS, authentication, read, print, integrity, resource,
+or stability failure is a no-go. Preserve canary logs and state for
+investigation. Keep production traffic on the previous verified service.
 
-## 3. Production switch window
+## 3. Production switch
 
-These actions require the approved, operator-supplied service and route controls in the change record. This repository does not specify the stop command, production state paths or production Tailscale mapping for the current service.
+These steps require the operator-supplied controls in the private change
+record. Do not infer commands, state paths, or route targets from the pilot.
 
-1. Reconfirm the approved artifact digests, backup digest, tested rollback method, change owner and operator availability. If any differ from the rehearsed values, stop.
-2. Freeze invitation, revocation and other identity-changing operations using the rehearsed control. Record the last accepted operation/generation and confirm writes are blocked.
-3. Stop the verified existing production writer using the operator-supplied, rehearsed control. Confirm it has stopped and no second writer can access the state. If that cannot be proven, abort; do not start Hermit against the same state.
-4. Create and verify the final consistent backup. Transfer or restore only the inventoried state using the rehearsed process. Verify ownership, permissions, hashes and identity continuity. Keep the previous writer stopped and its old state preserved. Never edit a live guest’s disk from the host.
-5. Start the Hermit production writer with the verified state and snapshot. Confirm there is exactly one writer and that the guest, proxy and durable mounts are healthy.
-6. Change only the approved Tailscale HTTPS route to the verified Hermit proxy. Keep it tailnet-only. Do not add Funnel, public DNS, router forwarding or public ingress as part of this runbook.
-7. Run the full health checks from the canary section against the production route using the designated canary account. The change owner makes the go/no-go decision against the preapproved thresholds.
-
-**Switch decision:** if any check fails, use the rollback section. Do not reopen identity-changing operations until the go decision and writer state are confirmed. Keep the previous deployment intact for rollback until the change owner closes the observation window.
+1. Reconfirm the artifact and backup digests, rollback method, owner, and
+   operator availability.
+2. Freeze identity-changing operations and record the last accepted state
+   generation.
+3. Stop the verified production writer and prove it cannot mutate the state.
+   If that cannot be proven, abort.
+4. Create and verify the final consistent backup. Transfer only inventoried
+   state using the rehearsed process. Verify ownership, permissions, hashes,
+   and identity continuity.
+5. Start Hermit and confirm exactly one writer, a healthy guest and proxy, and
+   durable mounts.
+6. Change only the approved tailnet HTTPS route. Keep it tailnet-only; do not
+   add Funnel, public DNS, router forwarding, or public ingress.
+7. Run the canary health checks against the production route. The change owner
+   makes the go/no-go decision against the recorded thresholds.
 
 ## 4. Rollback
 
-Rollback must preserve the single-writer rule and every accepted credential change.
+### Before Hermit accepts a state-changing operation
 
-### Before Hermit accepts any state-changing operation
-
-1. Freeze Hermit writes and stop its writer using the rehearsed control. Confirm it is stopped.
-2. Restore the Tailscale route to the recorded previous production target using the rehearsed route-control procedure.
-3. Confirm the previous service still has its original state, start it only after confirming Hermit is stopped, and repeat certificate, shell, authentication and read health checks.
-4. Keep enrollment and revocation frozen until the change owner confirms the active writer and route.
+Freeze Hermit writes and stop its writer. Confirm it is stopped before
+restoring the previous route. Start the previous service only after proving
+Hermit cannot write. Verify TLS, authentication, and reads before unfreezing
+operations.
 
 ### After Hermit accepts a state-changing operation
 
-1. Freeze all identity-changing operations and preserve the Hermit state and event history.
-2. Reconcile every invitation, spent serial, revocation, device enrollment and route-profile update accepted after the backup point into the rollback state. Do not restore an old registry and resume writes until that reconciliation is verified.
-3. If reconciliation cannot be proven complete, keep enrollment and administrative writes frozen. Do not start a stale previous writer or route readers to a state that can reactivate spent credentials. Escalate to the named change owner and identity-state operator.
-4. After reconciliation, stop Hermit, restore the route and start the reconciled previous writer using only the rehearsed controls. Verify route, authentication and reads before unfreezing operations.
-
-The documented PWA-only rollback pair (previous snapshot plus manifest digest) is separate from a full backend or identity rollback. A shell rollback does not authorize reverting state or credentials.
+Freeze identity changes and preserve Hermit state and event history. Reconcile
+every later invitation, spent serial, revocation, enrollment, and route-profile
+update into the rollback state. Never resume writes from a stale registry.
+If reconciliation cannot be proven complete, keep administrative writes
+frozen and escalate to the named change owner and identity-state operator.
 
 ## 5. Closeout
 
-Record the final route, active writer, artifact and snapshot digests, health results, backup/restore references, accepted state changes and any incident. Keep the previous deployment and verified backup until the approved retention period ends. Update the operator documentation only after the actual deployment and rollback evidence have been reviewed. A successful canary or guest-process restart does not by itself complete production acceptance.
+Record the active route and writer, tested artifact digests, health results,
+backup and restore references, accepted state changes, and any incident in the
+private change record. Keep the previous deployment and verified backup until
+the approved retention window ends. A guest restart or successful shell
+response alone does not complete production acceptance.

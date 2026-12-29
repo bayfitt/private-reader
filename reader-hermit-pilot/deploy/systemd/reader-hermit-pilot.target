@@ -1,8 +1,8 @@
 [Unit]
-Description=Private Reader Hermit pilot after the encrypted Netac mount is active
-Requires=srv-netac.mount
+Description=Private Reader Hermit pilot after its encrypted data mount is active
+RequiresMountsFor=/srv/reader-hermit-pilot
 Requires=reader-hermit-pilot-netns.service reader-hermit-pilot-guest.service reader-hermit-pilot-proxy.service
-After=srv-netac.mount reader-hermit-pilot-netns.service reader-hermit-pilot-guest.service reader-hermit-pilot-proxy.service
+After=local-fs.target reader-hermit-pilot-netns.service reader-hermit-pilot-guest.service reader-hermit-pilot-proxy.service
 
 [Install]
-WantedBy=srv-netac.mount
+WantedBy=multi-user.target
