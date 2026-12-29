@@ -80,6 +80,12 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertIn(guest, subnet)
         self.assertIn(gateway, subnet)
 
+    def test_hermit_guest_seccomp_is_not_applicable_and_host_filter_is_pending(self) -> None:
+        gates = {item["id"]: item for item in run.result_gates()}
+        self.assertEqual(gates["guest-seccomp"]["status"], "not_applicable")
+        self.assertIn("Hermit is a unikernel", gates["guest-seccomp"]["reason"])
+        self.assertEqual(gates["uhyve-host-syscall-filter"]["status"], "not_run")
+
     def test_missing_and_wrong_acknowledgement_are_refused(self) -> None:
         for value in ("", "yes", run.ACK.lower(), "I_CONFIRM_PRODUCTION"):
             with self.subTest(value=value), self.assertRaises(run.HarnessError):
@@ -328,7 +334,9 @@ class HarnessSafetyTests(unittest.TestCase):
                 self.assertEqual(gates[gate], "not_run")
         self.assertEqual(
             run.unrun_gate_count(run.VERIFIED_HTTP_GATES),
-            len(run.GATE_REASONS) - len(run.VERIFIED_HTTP_GATES),
+            len(run.GATE_REASONS)
+            - len(run.VERIFIED_HTTP_GATES)
+            - len(run.NOT_APPLICABLE_GATES),
         )
 
     def test_secure_cookie_probe_is_opt_in(self) -> None:
@@ -438,7 +446,10 @@ class HarnessSafetyTests(unittest.TestCase):
         )
         self.assertEqual(
             run.unrun_gate_count(run.VERIFIED_HTTP_GATES | run.VERIFIED_BROWSER_GATES),
-            len(run.GATE_REASONS) - len(run.VERIFIED_HTTP_GATES) - len(run.VERIFIED_BROWSER_GATES),
+            len(run.GATE_REASONS)
+            - len(run.VERIFIED_HTTP_GATES)
+            - len(run.VERIFIED_BROWSER_GATES)
+            - len(run.NOT_APPLICABLE_GATES),
         )
 
     def test_restart_gate_passes_only_after_explicit_verification(self) -> None:
@@ -454,7 +465,7 @@ class HarnessSafetyTests(unittest.TestCase):
         )
         self.assertEqual(
             run.unrun_gate_count(recovered_gates),
-            len(run.GATE_REASONS) - len(recovered_gates),
+            len(run.GATE_REASONS) - len(recovered_gates) - len(run.NOT_APPLICABLE_GATES),
         )
 
     def test_restart_probe_reuses_session_for_library_and_passage_reads(self) -> None:

@@ -73,7 +73,8 @@ GATE_REASONS = (
     ("browser-invite-replay", "No browser invitation replay has been attempted."),
     ("authenticated-pinned-library-read", "No private catalog or passage has been fetched."),
     ("browser-secure-cookie", "No HTTPS browser has exercised the Secure cookie."),
-    ("guest-seccomp", "The one-image entrypoint has no seccomp-ready marker; audit/install it before security acceptance."),
+    ("guest-seccomp", "Hermit is a unikernel; guest Linux seccomp is not applicable."),
+    ("uhyve-host-syscall-filter", "The root-running Uhyve host process has no verified syscall filter in this test tier."),
     ("android-enrollment", "The HTTP smoke does not run an Android Reader client."),
     ("android-invite-replay", "The HTTP smoke does not submit a WireGuard enrollment invite."),
     ("revocation", "No enrolled test device is available in this tier."),
@@ -97,6 +98,7 @@ VERIFIED_HTTP_GATES = frozenset({
 })
 VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
 VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
+NOT_APPLICABLE_GATES = frozenset({"guest-seccomp"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 
 
@@ -1108,13 +1110,19 @@ def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
     return [
         {
             "id": gate,
-            "status": "passed" if gate in passed_ids else "not_run",
+            "status": (
+                "passed" if gate in passed_ids
+                else "not_applicable" if gate in NOT_APPLICABLE_GATES
+                else "not_run"
+            ),
             "reason": (
                 "verified by the isolated HTTPS Chrome probe"
                 if gate in VERIFIED_BROWSER_GATES and gate in passed_ids
                 else "verified after guest stop/start with the same browser session"
                 if gate in VERIFIED_RESTART_GATES and gate in passed_ids
-                else "verified by the isolated HTTP smoke" if gate in passed_ids else why
+                else "verified by the isolated HTTP smoke" if gate in passed_ids
+                else "Hermit is a unikernel; guest Linux seccomp is not applicable."
+                if gate in NOT_APPLICABLE_GATES else why
             ),
         }
         for gate, why in GATE_REASONS
