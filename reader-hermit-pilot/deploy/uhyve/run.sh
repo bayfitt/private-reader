@@ -57,6 +57,7 @@ shift
 storage_dir=
 state_dir=
 manifest_sha256=
+# Documentation-only addresses; pass the real TAP configuration for a deployment.
 tap=${HERMIT_TAP:-reader-hermit0}
 ip_address=${HERMIT_IP:-192.0.2.2}
 ip_prefix=${HERMIT_PREFIX:-24}

@@ -47,6 +47,8 @@ Use `reader-hermit-pilot/deploy/uhyve/run.sh` with an isolated private TAP and
 matching `/30` endpoints (host `.1`, guest `.2`), one vCPU, and
 512 MiB. `PUBLIC_V6_OR_DASH` is `[IPv6]:51820` or `-`. The STUN argument is a
 comma-separated list with at most one IPv4 and one IPv6 reflector, or `-`.
+Pass the TAP name, address, prefix, and gateway explicitly; the generic runner
+defaults are documentation-only and do not configure the host-side TAP.
 Only the host relay binds the public v4/v6 UDP sockets. It records the true
 remote source in an ingress WGH1 frame and uses the remote destination from an
 egress frame; no address translation or host route is required. WGH1 has an
