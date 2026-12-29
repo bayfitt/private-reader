@@ -63,11 +63,11 @@ The PWA client uses this browser-session API contract:
 
 Invitation redemption and logout require an HTTPS Origin and the request header X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must equal same-origin. The backend does not enable cross-origin CORS. A 403 from these routes is a retryable origin-verification error; the client preserves the invitation attempt and does not claim a logout succeeded.
 
-The session client and Hermit backend implement these routes in source. The isolated guest tests have exercised invitation replay rejection, authenticated pinned-library reads, secure cookie handling, and process-restart recovery with synthetic state. These tests do not establish live HTTPS proxy forwarding, production-state recovery, phone reading, or real print output.
+The session client and Hermit backend implement these routes in source. A current-source isolated guest test with disposable state passed invitation replay rejection, authenticated pinned-library and passage reads, secure cookie handling, and process-restart recovery. This verifies guest behavior, not live HTTPS proxy forwarding, production-state recovery, phone reading, or real print output.
 
 ## Tailnet and production status
 
-Tailscale Serve can provide a tailnet-only HTTPS route to an isolated Hermit pilot. The currently running pilot has not been refreshed with the source-level same-origin guard, and the request headers have not yet been verified through the live HTTPS proxy. Keep operator pages and APK downloads on their existing private services. Do not expose Funnel or public ingress as part of a Tailscale-only rollout.
+The current-source v20b candidate runs on a separate tailnet-only HTTPS canary route; the default `/reader/` route remains on the earlier v19 pilot while production gates are open. The v20b canary passed a 30-check health soak at 60-second intervals. Its isolated current-source guest test also passed the browser-session, replay, authenticated library and passage, Secure/HttpOnly cookie, and restart-recovery checks. Authenticated request-header forwarding through the deployed HTTPS proxy remains unverified. Keep operator pages and APK downloads on their existing private services. Do not expose Funnel or public ingress as part of a Tailscale-only rollout.
 
 The PWA's browser print path lays selected commentary at the bottom of each page and hides screen controls. The synthetic regression fixture validates that layout but stubs the browser print call and creates no PDF. Real authenticated print preview and pagination remain open. The separate server print endpoint does not currently carry the PWA-selected commentary.
 

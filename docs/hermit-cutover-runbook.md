@@ -41,16 +41,21 @@ separate PWA browser print path or a real Android print preview.
 
 ## Current evidence and open gates
 
-Previously recorded isolated guest tests used disposable state. They covered
-the browser-session contract, invitation replay rejection, authenticated
-catalog/library/passage reads, secure cookie handling, and guest-process
-restart recovery. Those results do not establish production-state recovery,
-host reboot recovery, or acceptance of the current candidate.
+The current-source v20b guest has passed an isolated test with fresh disposable
+state. It covered the browser-session contract, invitation replay rejection,
+authenticated catalog/library/passage reads, Secure/HttpOnly cookie behavior,
+and guest-process restart recovery. The separate v20b HTTPS canary also passed
+30 health checks at 60-second intervals. These results do not establish
+production-state recovery, host reboot recovery, Android reading, or real
+print preview.
 
-The current PWA source has the same-origin session guard. The live pilot has
-not been refreshed with that source, and live proxy forwarding for its request
-headers has not been verified. The current HTTPS pilot is tailnet-only. Do not
-treat the pilot route as the production endpoint.
+The v20b candidate runs on a separate tailnet-only HTTPS canary route. The
+default `/reader/` route remains on the earlier v19 pilot, and the existing
+Asterinas production route remains unchanged. The current source has the
+same-origin session guard, but authenticated request-header forwarding through
+the deployed HTTPS proxy has not been verified. An anonymous denial does not
+prove this contract. Do not treat either pilot route as the production
+endpoint.
 
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
