@@ -38,12 +38,17 @@ resuming from a restored state. If reconciliation is uncertain, keep
 administrative writes frozen.
 
 The Hermit pilot uses a separate state directory and service identities. Its
-Tailscale-only HTTPS route is a canary path. The current pilot has not been
-refreshed with the source-level browser same-origin guard, and the live proxy
-has not been checked for forwarding those request headers. The PWA layout
-fixture passed with synthetic rows and commentary; it stubs the browser print
-call and creates no PDF. There is no verified authenticated phone read or
-real print preview yet. Do not use pilot evidence as production approval.
+Tailscale-only HTTPS route is a canary path. The v21 shell passed a 30-sample
+health soak, and an isolated current-source guest test passed authenticated
+catalog and passage reads, Secure/HttpOnly cookie behavior, and restart
+recovery with disposable state. Through the live HTTPS proxy, missing
+same-origin provenance returned 403 and the correct headers with a
+nonexistent invitation returned 401. This confirms proxy forwarding and the
+request guard, but not a successful authenticated exchange through the live
+route. The PWA fixture uses synthetic rows and commentary and stubs the
+browser print call; it creates no PDF. There is no verified authenticated
+phone read or real print preview yet. Do not use pilot evidence as production
+approval.
 
 The same-origin session routes require HTTPS Origin and
 X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must
