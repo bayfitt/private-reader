@@ -100,6 +100,23 @@ VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
 VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
 NOT_APPLICABLE_GATES = frozenset({"guest-seccomp"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
+DEFAULT_SESSION_COOKIE_NAME = "private_reader_session"
+
+
+def valid_session_cookie_name(value: str) -> bool:
+    allowed = "!#$%&'*+-.^_`|~"
+    return (
+        bool(value)
+        and len(value) <= 128
+        and value.isascii()
+        and all(character.isalnum() or character in allowed for character in value)
+    )
+
+
+def guest_cookie_arguments(cookie_name: str) -> list[str]:
+    if cookie_name == DEFAULT_SESSION_COOKIE_NAME:
+        return []
+    return ["--", "--session-cookie-name", cookie_name]
 
 
 class HarnessError(RuntimeError):
@@ -350,7 +367,12 @@ def create_fresh_state(work: Path, admin: Path, mint: Path) -> tuple[Path, Path]
     return state, browser_invite
 
 
-def browser_probe_html(invitation: str, session_id: str, session_secret: str) -> bytes:
+def browser_probe_html(
+    invitation: str,
+    session_id: str,
+    session_secret: str,
+    cookie_name: str = DEFAULT_SESSION_COOKIE_NAME,
+) -> bytes:
     """Build a one-shot page whose rendered result contains no secret material."""
     body = json.dumps({
         "invitation": invitation,
@@ -358,6 +380,7 @@ def browser_probe_html(invitation: str, session_id: str, session_secret: str) ->
         "session_secret": session_secret,
     }, separators=(",", ":"))
     body_literal = json.dumps(body)
+    cookie_name_literal = json.dumps(cookie_name)
     document = f"""<!doctype html>
 <meta charset="utf-8">
 <title>Reader secure-cookie probe</title>
@@ -385,8 +408,9 @@ def browser_probe_html(invitation: str, session_id: str, session_secret: str) ->
         body: {body_literal}
       }});
       result.exchange_status = exchange.status;
+      const cookieName = {cookie_name_literal};
       result.cookie_visible_to_document = document.cookie.split(";").some(
-        value => value.trim().startsWith("private_reader_session=")
+        value => value.trim().startsWith(cookieName + "=")
       );
       const status = await fetch("/api/private-reader/web/session", {{
         method: "GET",
@@ -663,11 +687,12 @@ def chrome_probe_command(chrome: Path, profile: Path, origin: str) -> list[str]:
 def verify_secure_cookie_browser(session_material: BrowserSessionMaterial, work: Path,
                                  chrome: Path, openssl: Path,
                                  browser_uid: int, browser_gid: int,
-                                 sensitive_values: list[str]) -> list[str]:
+                                 sensitive_values: list[str],
+                                 cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> list[str]:
     invitation = session_material.invitation
     session_id = session_material.session_id
     session_secret = session_material.session_secret
-    probe_html = browser_probe_html(invitation, session_id, session_secret)
+    probe_html = browser_probe_html(invitation, session_id, session_secret, cookie_name)
     certificate = work / "browser-probe-cert.pem"
     private_key = work / "browser-probe-key.pem"
     run_private(
@@ -891,7 +916,8 @@ def browser_session_post(body: bytes) -> tuple[int, str | None]:
         connection.close()
 
 
-def browser_session_exchange(invitation: str, session_id: str, session_secret: str) -> str:
+def browser_session_exchange(invitation: str, session_id: str, session_secret: str,
+                             cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> str:
     body = json.dumps({
         "invitation": invitation,
         "session_id": session_id,
@@ -900,19 +926,24 @@ def browser_session_exchange(invitation: str, session_id: str, session_secret: s
     status, cookie = browser_session_post(body)
     require(status == 204,
             f"browser session exchange returned {status}, expected 204")
-    token = parse_browser_session_cookie(cookie)
+    token = parse_browser_session_cookie(cookie, cookie_name)
     require(token is not None,
             "browser session cookie is missing its required security attributes")
     return token
 
 
-def parse_browser_session_cookie(cookie: str | None) -> str | None:
+def parse_browser_session_cookie(
+    cookie: str | None,
+    cookie_name: str = DEFAULT_SESSION_COOKIE_NAME,
+) -> str | None:
     """Return the session token only when exact Set-Cookie attributes are present."""
     if cookie is None:
         return None
+    if not valid_session_cookie_name(cookie_name):
+        return None
     parts = cookie.split(";")
     match = re.fullmatch(
-        r"private_reader_session=(browser-session-[0-9a-f]{64})",
+        rf"{re.escape(cookie_name)}=(browser-session-[0-9a-f]{{64}})",
         parts[0].strip(),
     )
     if match is None:
@@ -940,7 +971,8 @@ def parse_browser_session_cookie(cookie: str | None) -> str | None:
 
 
 def authenticated_get(path: str, cookie: str, label: str,
-                      content_type: str, body_limit: int = 16 * 1024 * 1024) -> bytes:
+                      content_type: str, body_limit: int = 16 * 1024 * 1024,
+                      *, cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> bytes:
     connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=10)
     try:
         connection.request(
@@ -949,7 +981,7 @@ def authenticated_get(path: str, cookie: str, label: str,
             headers={
                 "Host": "reader.test",
                 "Accept": content_type,
-                "Cookie": f"private_reader_session={cookie}",
+                "Cookie": f"{cookie_name}={cookie}",
             },
         )
         response = connection.getresponse()
@@ -967,13 +999,14 @@ def authenticated_get(path: str, cookie: str, label: str,
         connection.close()
 
 
-def browser_session_status(cookie: str) -> int:
+def browser_session_status(cookie: str, *,
+                           cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> int:
     connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=5)
     try:
         connection.request(
             "GET",
             "/api/private-reader/web/session",
-            headers={"Host": "reader.test", "Cookie": f"private_reader_session={cookie}"},
+            headers={"Host": "reader.test", "Cookie": f"{cookie_name}={cookie}"},
         )
         response = connection.getresponse()
         response.read(1)
@@ -984,10 +1017,12 @@ def browser_session_status(cookie: str) -> int:
         connection.close()
 
 
-def verify_authenticated_reader_data(cookie: str, stage: str = "") -> list[str]:
+def verify_authenticated_reader_data(cookie: str, stage: str = "", *,
+                                      cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> list[str]:
     prefix = f"{stage} " if stage else ""
     catalog = authenticated_get(
-        "/api/catalog.json", cookie, f"{prefix}pinned catalog", "application/json")
+        "/api/catalog.json", cookie, f"{prefix}pinned catalog", "application/json",
+        cookie_name=cookie_name)
     try:
         catalog_root = json.loads(catalog)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -1000,7 +1035,8 @@ def verify_authenticated_reader_data(cookie: str, stage: str = "") -> list[str]:
     )
 
     library = authenticated_get(
-        "/library-data.js", cookie, f"{prefix}PWA library", "application/javascript")
+        "/library-data.js", cookie, f"{prefix}PWA library", "application/javascript",
+        cookie_name=cookie_name)
     require(library.startswith(b"var DJANGO_DATA_VARS = ") and library.rstrip().endswith(b";"),
             f"{prefix}authenticated PWA library response has an invalid shape")
 
@@ -1010,6 +1046,7 @@ def verify_authenticated_reader_data(cookie: str, stage: str = "") -> list[str]:
         f"{prefix}real passage",
         "application/json",
         body_limit=2 * 1024 * 1024,
+        cookie_name=cookie_name,
     )
     try:
         passage_value = json.loads(passage)
@@ -1028,18 +1065,24 @@ def verify_authenticated_reader_data(cookie: str, stage: str = "") -> list[str]:
     ]
 
 
-def verify_restarted_browser_session(cookie: str) -> list[str]:
-    require(browser_session_status(cookie) == 204,
+def verify_restarted_browser_session(
+    cookie: str,
+    *,
+    cookie_name: str = DEFAULT_SESSION_COOKIE_NAME,
+) -> list[str]:
+    require(browser_session_status(cookie, cookie_name=cookie_name) == 204,
             "redeemed browser session did not survive the guest restart")
     return [
         "post-restart browser session status: 204",
-        *verify_authenticated_reader_data(cookie, stage="post-restart"),
+        *verify_authenticated_reader_data(cookie, stage="post-restart", cookie_name=cookie_name),
     ]
 
 
 def verify_authenticated_browser_routes(
     invite_path: Path,
     sensitive_values: list[str] | None = None,
+    *,
+    cookie_name: str = DEFAULT_SESSION_COOKIE_NAME,
 ) -> tuple[list[str], BrowserSessionMaterial]:
     invitation = read_private_browser_invite(invite_path)
     session_id = secrets.token_hex(16)
@@ -1051,12 +1094,12 @@ def verify_authenticated_browser_routes(
             session_secret,
             derived_session_token_for_redaction(session_id, session_secret),
         ))
-    cookie = browser_session_exchange(invitation, session_id, session_secret)
+    cookie = browser_session_exchange(invitation, session_id, session_secret, cookie_name)
     if sensitive_values is not None:
         sensitive_values.append(cookie)
-    require(browser_session_status(cookie) == 204,
+    require(browser_session_status(cookie, cookie_name=cookie_name) == 204,
             "redeemed browser session did not return 204")
-    read_checks = verify_authenticated_reader_data(cookie)
+    read_checks = verify_authenticated_reader_data(cookie, cookie_name=cookie_name)
 
     replay_id = secrets.token_hex(16)
     replay_secret = secrets.token_hex(32)
@@ -1074,7 +1117,7 @@ def verify_authenticated_browser_routes(
     replay_status, _unused_cookie = browser_session_post(replay_body)
     require(replay_status == 401,
             f"browser invite replay returned {replay_status}, expected 401")
-    require(browser_session_status(cookie) == 204,
+    require(browser_session_status(cookie, cookie_name=cookie_name) == 204,
             "browser invite replay changed the original session")
     return ([
         "browser session POST/GET contract: 204",
@@ -1192,6 +1235,7 @@ def run_boot(args: argparse.Namespace) -> int:
     mint = regular_file(args.mint, "host Reader mint binary", executable=True)
     uhyve = regular_file(args.uhyve, "Uhyve executable", executable=True)
     snapshot, shard_count = validate_snapshot(args.snapshot, args.manifest_sha256)
+    cookie_name = args.session_cookie_name or DEFAULT_SESSION_COOKIE_NAME
 
     if os.environ.get("READER_HERMIT_E2E_NETNS") != "1":
         unshare = shutil.which("unshare")
@@ -1254,13 +1298,14 @@ def run_boot(args: argparse.Namespace) -> int:
             "--memory", args.memory,
             "--cpus", str(args.cpus),
         ]
+        command.extend(guest_cookie_arguments(cookie_name))
         process: subprocess.Popen[bytes] | None = None
         try:
             process = launch_guest(command, uhyve, serial, temp_root=work)
             wait_for_boot(process, serial, args.timeout)
             http_checks = verify_http_routes()
             browser_checks, browser_session_material = verify_authenticated_browser_routes(
-                browser_invite, sensitive_values)
+                browser_invite, sensitive_values, cookie_name=cookie_name)
             http_checks.extend(browser_checks)
             passed_gates = set(VERIFIED_HTTP_GATES)
             if args.browser_secure_cookie:
@@ -1269,7 +1314,7 @@ def run_boot(args: argparse.Namespace) -> int:
                         "secure-cookie probe inputs were not initialized")
                 http_checks.extend(verify_secure_cookie_browser(
                     browser_session_material, work, chrome, openssl,
-                    browser_uid, browser_gid, sensitive_values))
+                    browser_uid, browser_gid, sensitive_values, cookie_name))
                 passed_gates.update(VERIFIED_BROWSER_GATES)
             time.sleep(args.stability_seconds)
             require(process.poll() is None,
@@ -1280,7 +1325,8 @@ def run_boot(args: argparse.Namespace) -> int:
             restart_log_offset = serial.stat().st_size
             process = launch_guest(command, uhyve, serial, temp_root=work, append_serial=True)
             wait_for_boot(process, serial, args.timeout, restart_log_offset)
-            restart_checks = verify_restarted_browser_session(browser_session_material.cookie)
+            restart_checks = verify_restarted_browser_session(
+                browser_session_material.cookie, cookie_name=cookie_name)
             http_checks.extend(restart_checks)
             time.sleep(args.stability_seconds)
             require(process.poll() is None,
@@ -1303,6 +1349,7 @@ def run_boot(args: argparse.Namespace) -> int:
         "uhyve_sha256": sha256(uhyve),
         "snapshot_manifest_sha256": args.manifest_sha256,
         "snapshot_shards": shard_count,
+        "session_cookie_name": cookie_name,
         "network_isolation": {
             "private_network_namespace": True,
             "default_route": False,
@@ -1357,6 +1404,8 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--uhyve", type=Path, required=True, help="Uhyve executable")
     command.add_argument("--snapshot", type=Path, required=True, help="read-only Reader snapshot")
     command.add_argument("--manifest-sha256", required=True, help="lowercase SHA-256 pin")
+    command.add_argument("--session-cookie-name",
+                         help="custom guest cookie name for same-host parallel canaries")
     command.add_argument("--result-dir", type=Path, required=True,
                          help="new private directory for serial.log and result.json")
     command.add_argument("--temp-root", type=Path, default=Path("/tmp"),
@@ -1382,6 +1431,9 @@ def main() -> int:
         require(args.timeout > 0 and args.stability_seconds >= 0,
                 "timeout must be positive and stability interval nonnegative")
         require(args.cpus > 0, "CPU count must be positive")
+        require(args.session_cookie_name is None
+                or valid_session_cookie_name(args.session_cookie_name),
+                "session cookie name is not a valid HTTP cookie token")
         require(args.chrome_bin is None or args.browser_secure_cookie,
                 "--chrome-bin requires --browser-secure-cookie")
         return run_boot(args)

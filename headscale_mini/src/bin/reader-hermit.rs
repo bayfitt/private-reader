@@ -27,9 +27,9 @@ mod sync;
 #[path = "../tor_relay.rs"]
 mod tor_relay;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use control::Controller;
-use state::{Config, Registry, read_key};
+use state::{read_key, Config, Registry};
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
@@ -54,6 +54,7 @@ async fn run_broker(
     dir: &Path,
     mut db: Registry,
     snapshot: Arc<reader_hub::catalog::Snapshot>,
+    cookie_name: String,
     config: Config,
     keys: sync::Keys,
     secret: state::Key,
@@ -87,7 +88,7 @@ async fn run_broker(
         result = sync::run_with_jobs(socket, keys, peers, jobs) => result,
         result = management::run(dir, app.clone(), authorized) => result,
         result = onion::run(dir, app.clone(), subscriptions) => result,
-        result = browser_http::run(web_address, app.clone(), snapshot) => result,
+        result = browser_http::run(web_address, app.clone(), snapshot, &cookie_name) => result,
         result = nostr::run_with_binding(dir, app, nostr_binding, route_ready) => result,
     }
 }
@@ -100,23 +101,9 @@ async fn supervise_hub(exit: tokio::sync::oneshot::Receiver<Result<()>>) -> Resu
     anyhow::bail!("Reader hub stopped unexpectedly")
 }
 
-fn read_manifest_pin() -> Result<String> {
-    let mut args = std::env::args().skip(1);
-    let pin = args
-        .next()
-        .context("manifest SHA-256 argument is required")?;
-    ensure!(
-        args.next().is_none()
-            && pin.len() == 64
-            && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "expected one 64-character snapshot manifest SHA-256"
-    );
-    Ok(pin.to_ascii_lowercase())
-}
-
 #[cfg(target_os = "hermit")]
 fn main() -> Result<()> {
-    let pin = read_manifest_pin()?;
+    let (pin, cookie_name) = browser_http::parse_startup_args(std::env::args().skip(1))?;
     let state_root = Path::new("/state");
     let reader = state_root.join("reader");
     raw::attach("/state/reader.slots", false).context("attach private durable state")?;
@@ -173,7 +160,7 @@ fn main() -> Result<()> {
         .build()?;
     runtime.block_on(async {
         tokio::select! {
-            result = run_broker(&reader, broker, snapshot.clone(), config, keys, secret, nostr_binding_tx, route_ready_tx) => result,
+            result = run_broker(&reader, broker, snapshot.clone(), cookie_name, config, keys, secret, nostr_binding_tx, route_ready_tx) => result,
             result = supervise_hub(hub_done) => result,
         }
     })

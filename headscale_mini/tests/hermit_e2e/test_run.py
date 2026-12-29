@@ -7,6 +7,7 @@ import io
 import ipaddress
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -28,6 +29,78 @@ def snapshot_tree(root: Path) -> tuple[Path, str]:
 
 
 class HarnessSafetyTests(unittest.TestCase):
+    def test_guest_startup_keeps_manifest_pin_before_explicit_cookie_argument(self) -> None:
+        if os.geteuid() != 0 or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            self.skipTest("safe Uhyve argument capture requires root KVM access")
+        repository = Path(run.__file__).resolve().parents[3]
+        runner = repository / "reader-hermit-pilot" / "deploy" / "uhyve" / "run.sh"
+        with tempfile.TemporaryDirectory(prefix="reader-uhyve-args-") as directory:
+            root = Path(directory)
+            state = root / "state"
+            reader = state / "reader"
+            reader.mkdir(parents=True, mode=0o700)
+            state.chmod(0o700)
+            (state / "reader.slots").write_bytes(b"")
+            guest = root / "guest.elf"
+            guest.write_bytes(b"test-only guest placeholder")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_ip = fake_bin / "ip"
+            fake_ip.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_ip.chmod(0o755)
+            capture = root / "uhyve-args.txt"
+            fake_uhyve = root / "uhyve"
+            fake_uhyve.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n",
+                encoding="utf-8",
+            )
+            fake_uhyve.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                PATH=f"{fake_bin}:{environment.get('PATH', '')}",
+                TMPDIR=directory,
+                UHYVE_BIN=str(fake_uhyve),
+                CAPTURE=str(capture),
+            )
+            pin = "a" * 64
+            completed = subprocess.run(
+                [
+                    str(runner),
+                    str(guest),
+                    "--state-dir",
+                    str(state),
+                    "--manifest-sha256",
+                    pin,
+                    "--tap",
+                    "reader-canary",
+                    "--ip",
+                    "10.254.250.2",
+                    "--prefix",
+                    "30",
+                    "--gateway",
+                    "10.254.250.1",
+                    "--memory",
+                    "512MiB",
+                    "--cpus",
+                    "1",
+                    "--",
+                    "--session-cookie-name",
+                    "private_reader_session_v20",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=environment,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            arguments = capture.read_text(encoding="utf-8").splitlines()
+            application_separator = len(arguments) - 1 - arguments[::-1].index("--")
+            application_arguments = arguments[application_separator + 1 :]
+            self.assertEqual(
+                application_arguments,
+                [pin, "--session-cookie-name", "private_reader_session_v20"],
+            )
+
     def test_browser_session_post_sends_same_origin_provenance(self) -> None:
         recorded: dict[str, object] = {}
 
@@ -356,6 +429,45 @@ class HarnessSafetyTests(unittest.TestCase):
             run.parser().parse_args(argv + ["--browser-secure-cookie"]).browser_secure_cookie
         )
 
+    def test_parallel_canary_cookie_name_is_validated_and_forwarded(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        default_args = run.parser().parse_args(argv)
+        self.assertIsNone(default_args.session_cookie_name)
+        self.assertEqual(run.guest_cookie_arguments(run.DEFAULT_SESSION_COOKIE_NAME), [])
+
+        cookie_name = "private_reader_session_v20"
+        canary_args = run.parser().parse_args(argv + ["--session-cookie-name", cookie_name])
+        self.assertEqual(canary_args.session_cookie_name, cookie_name)
+        self.assertTrue(run.valid_session_cookie_name(cookie_name))
+        self.assertEqual(
+            run.guest_cookie_arguments(cookie_name),
+            ["--", "--session-cookie-name", cookie_name],
+        )
+        for invalid in ("", "reader; Path=/", "a" * 129, "עברית-cookie"):
+            with self.subTest(cookie_name=invalid):
+                self.assertFalse(run.valid_session_cookie_name(invalid))
+
+    def test_browser_probe_uses_the_selected_cookie_name_without_exposing_it(self) -> None:
+        document = run.browser_probe_html(
+            "browser-invite-" + "a" * 64,
+            "b" * 32,
+            "c" * 64,
+            "private_reader_session_v20",
+        ).decode("utf-8")
+        self.assertIn('startsWith(cookieName + "=")', document)
+        self.assertIn('const cookieName = "private_reader_session_v20";', document)
+        self.assertNotIn('startsWith("private_reader_session=")', document)
+
     def test_chrome_probe_runs_sandboxed_as_an_unprivileged_user(self) -> None:
         with self.assertRaises(run.HarnessError):
             run.browser_process_options(0, 0)
@@ -375,6 +487,13 @@ class HarnessSafetyTests(unittest.TestCase):
         token = "browser-session-" + "a" * 64
         good = f"private_reader_session={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
         self.assertEqual(run.parse_browser_session_cookie(good), token)
+        canary = (
+            f"private_reader_session_v20={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
+        )
+        self.assertEqual(
+            run.parse_browser_session_cookie(canary, "private_reader_session_v20"), token
+        )
+        self.assertIsNone(run.parse_browser_session_cookie(canary))
         self.assertEqual(
             run.parse_browser_session_cookie(
                 f"private_reader_session={token}; path=/; secure; httponly; samesite=strict"
@@ -470,11 +589,13 @@ class HarnessSafetyTests(unittest.TestCase):
 
     def test_restart_probe_reuses_session_for_library_and_passage_reads(self) -> None:
         cookie = "browser-session-" + "c" * 64
-        requests: list[tuple[str, str, str, str]] = []
+        cookie_name = "private_reader_session_v20"
+        requests: list[tuple[str, str, str, str, str]] = []
 
         def authenticated_get(path: str, passed_cookie: str, label: str,
-                              content_type: str, body_limit: int = 16 * 1024 * 1024) -> bytes:
-            requests.append((path, passed_cookie, label, content_type))
+                              content_type: str, body_limit: int = 16 * 1024 * 1024,
+                              *, cookie_name: str = run.DEFAULT_SESSION_COOKIE_NAME) -> bytes:
+            requests.append((path, passed_cookie, label, content_type, cookie_name))
             if path == "/api/catalog.json":
                 return b'{"schema":1,"kind":"root"}'
             if path == "/library-data.js":
@@ -487,15 +608,16 @@ class HarnessSafetyTests(unittest.TestCase):
             mock.patch.object(run, "browser_session_status", return_value=204) as status,
             mock.patch.object(run, "authenticated_get", side_effect=authenticated_get),
         ):
-            checks = run.verify_restarted_browser_session(cookie)
+            checks = run.verify_restarted_browser_session(cookie, cookie_name=cookie_name)
 
-        status.assert_called_once_with(cookie)
+        status.assert_called_once_with(cookie, cookie_name=cookie_name)
         self.assertEqual([request[0] for request in requests], [
             "/api/catalog.json",
             "/library-data.js",
             "/api/v3/texts/Genesis%201%3A1?version=hebrew&version=english",
         ])
         self.assertTrue(all(request[1] == cookie for request in requests))
+        self.assertTrue(all(request[4] == cookie_name for request in requests))
         self.assertIn("post-restart browser session status: 204", checks)
         self.assertIn("post-restart authenticated PWA library: 200 application/javascript", checks)
         self.assertIn("post-restart authenticated real passage: 200 application/json", checks)

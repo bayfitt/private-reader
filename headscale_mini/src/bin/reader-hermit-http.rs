@@ -10,7 +10,7 @@ mod slots;
 #[path = "../state.rs"]
 mod state;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use state::{Config, Registry};
 use std::{
     net::SocketAddr,
@@ -28,23 +28,9 @@ impl browser_http::RegistryAccess for HttpApp {
     }
 }
 
-fn read_manifest_pin() -> Result<String> {
-    let mut args = std::env::args().skip(1);
-    let pin = args
-        .next()
-        .context("manifest SHA-256 argument is required")?;
-    ensure!(
-        args.next().is_none()
-            && pin.len() == 64
-            && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "expected one 64-character snapshot manifest SHA-256"
-    );
-    Ok(pin.to_ascii_lowercase())
-}
-
 #[cfg(target_os = "hermit")]
 fn main() -> Result<()> {
-    let pin = read_manifest_pin()?;
+    let (pin, cookie_name) = browser_http::parse_startup_args(std::env::args().skip(1))?;
     let state_root = Path::new("/state");
     let reader = state_root.join("reader");
     raw::attach("/state/reader.slots", false).context("attach private durable state")?;
@@ -70,7 +56,7 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         tokio::select! {
             _ = recovery => anyhow::bail!("registry checkpoint unconfirmed, reopen durable state"),
-            result = browser_http::run(address, app, snapshot) => result,
+            result = browser_http::run(address, app, snapshot, &cookie_name) => result,
         }
     })
 }

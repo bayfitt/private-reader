@@ -247,7 +247,7 @@ if [[ -n $state_dir ]]; then
 	flock -n "$state_lock_fd" || fail "state directory is already attached by another Uhyve process"
 	if [[ -n $manifest_sha256 ]]; then
 		[[ $manifest_sha256 =~ ^[[:xdigit:]]{64}$ ]] || fail "invalid snapshot manifest SHA-256"
-		guest_args+=("$manifest_sha256")
+		guest_args=("$manifest_sha256" "${guest_args[@]}")
 	fi
 	maps+=(--file-mapping "$state_dir:/state")
 elif [[ -n $manifest_sha256 ]]; then

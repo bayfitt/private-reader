@@ -22,7 +22,7 @@ use tokio::{
 const SESSION_ROUTE: &str = "/api/private-reader/web/session";
 const LOGOUT_ROUTE: &str = "/api/private-reader/web/session/logout";
 const PRINT_ROUTE: &str = "/api/print/v1/render";
-const COOKIE_NAME: &str = "private_reader_session";
+pub(crate) const DEFAULT_COOKIE_NAME: &str = "private_reader_session";
 const SAME_ORIGIN_HEADER: &str = "x-private-reader-request";
 const SAME_ORIGIN_VALUE: &str = "same-origin";
 const MAX_HEADER_BYTES: usize = 8 * 1024;
@@ -33,6 +33,46 @@ const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_SESSION_LIFETIME: u64 = 30 * 24 * 60 * 60;
 pub const HTTP_PORT: u16 = 8081;
+
+pub(crate) fn parse_startup_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<(String, String)> {
+    let mut args = args.into_iter();
+    let pin = args
+        .next()
+        .context("manifest SHA-256 argument is required")?;
+    ensure!(
+        pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "expected one 64-character snapshot manifest SHA-256"
+    );
+    let cookie_name = match args.next() {
+        None => DEFAULT_COOKIE_NAME.to_owned(),
+        Some(option) if option == "--session-cookie-name" => args
+            .next()
+            .context("--session-cookie-name requires a cookie name")?,
+        Some(option) => option
+            .strip_prefix("--session-cookie-name=")
+            .map(str::to_owned)
+            .context("unexpected Reader backend argument")?,
+    };
+    ensure!(
+        args.next().is_none(),
+        "unexpected trailing Reader backend argument"
+    );
+    ensure!(
+        valid_cookie_name(&cookie_name),
+        "session cookie name is not a valid HTTP cookie token"
+    );
+    Ok((pin.to_ascii_lowercase(), cookie_name))
+}
+
+fn valid_cookie_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
 
 pub(crate) trait RegistryAccess: Send + Sync + 'static {
     fn registry(&self) -> &Mutex<state::Registry>;
@@ -65,7 +105,13 @@ pub async fn run<App: RegistryAccess>(
     address: SocketAddr,
     controller: Arc<App>,
     snapshot: Arc<Snapshot>,
+    cookie_name: &str,
 ) -> Result<()> {
+    ensure!(
+        valid_cookie_name(cookie_name),
+        "session cookie name is not a valid HTTP cookie token"
+    );
+    let cookie_name: Arc<str> = Arc::from(cookie_name);
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("bind private Reader PWA listener at {address}"))?;
@@ -81,9 +127,12 @@ pub async fn run<App: RegistryAccess>(
         let app = controller.clone();
         let db = snapshot.clone();
         let render_permits = render_permits.clone();
+        let cookie_name = cookie_name.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_connection(stream, app, db, render_permits).await {
+            if let Err(error) =
+                handle_connection(stream, app, db, render_permits, cookie_name).await
+            {
                 // Never include request headers or bodies: they carry bearer
                 // credentials and may contain private invitation links.
                 eprintln!("reader-hermit: PWA request failed: {error:#}");
@@ -97,6 +146,7 @@ async fn handle_connection<App: RegistryAccess>(
     controller: Arc<App>,
     snapshot: Arc<Snapshot>,
     render_permits: Arc<Semaphore>,
+    cookie_name: Arc<str>,
 ) -> Result<()> {
     let request = match read_request(&mut stream).await {
         Ok(request) => request,
@@ -117,13 +167,21 @@ async fn handle_connection<App: RegistryAccess>(
     }
     if request.target == SESSION_ROUTE {
         return match request.method.as_str() {
-            "GET" => session_status(&mut stream, &controller, request.cookie.as_deref()).await,
-            "POST" => handle_session_post(&mut stream, controller, request).await,
+            "GET" => {
+                session_status(
+                    &mut stream,
+                    &controller,
+                    request.cookie.as_deref(),
+                    &cookie_name,
+                )
+                .await
+            }
+            "POST" => handle_session_post(&mut stream, controller, request, &cookie_name).await,
             _ => method_not_allowed(&mut stream, "GET, POST").await,
         };
     }
     if request.target == LOGOUT_ROUTE {
-        return handle_logout_post(&mut stream, controller, request).await;
+        return handle_logout_post(&mut stream, controller, request, &cookie_name).await;
     }
     if request.target == PRINT_ROUTE {
         if request.method != "POST" {
@@ -132,7 +190,7 @@ async fn handle_connection<App: RegistryAccess>(
         if !is_json_content_type(request.content_type.as_deref()) {
             return write_response(&mut stream, 415, "text/plain", b"", "").await;
         }
-        match session_status_code(&controller, request.cookie.as_deref()).await {
+        match session_status_code(&controller, request.cookie.as_deref(), &cookie_name).await {
             Err(_) => return write_response(&mut stream, 503, "text/plain", b"", "").await,
             Ok(204) => (),
             Ok(401) => return write_response(&mut stream, 401, "text/plain", b"", "").await,
@@ -174,7 +232,7 @@ async fn handle_connection<App: RegistryAccess>(
         return serve_snapshot(&mut stream, snapshot, &request.target).await;
     }
     if is_private_path(path) {
-        match session_status_code(&controller, request.cookie.as_deref()).await {
+        match session_status_code(&controller, request.cookie.as_deref(), &cookie_name).await {
             Err(_) => return write_response(&mut stream, 503, "text/plain", b"", "").await,
             Ok(204) => return serve_snapshot(&mut stream, snapshot, &request.target).await,
             Ok(401) => return write_response(&mut stream, 401, "text/plain", b"", "").await,
@@ -189,17 +247,19 @@ async fn handle_session_post<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: Arc<App>,
     request: Request,
+    cookie_name: &str,
 ) -> Result<()> {
     if !has_same_origin_browser_provenance(&request) {
         return write_response(stream, 403, "text/plain", b"", "").await;
     }
-    redeem_session(stream, controller, request).await
+    redeem_session(stream, controller, request, cookie_name).await
 }
 
 async fn handle_logout_post<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: Arc<App>,
     request: Request,
+    cookie_name: &str,
 ) -> Result<()> {
     if request.method != "POST" {
         return method_not_allowed(stream, "POST").await;
@@ -216,7 +276,7 @@ async fn handle_logout_post<App: RegistryAccess>(
     if !is_empty_json_object(&request.body) {
         return write_response(stream, 400, "text/plain", b"", "").await;
     }
-    logout(stream, controller, request.cookie.as_deref()).await
+    logout(stream, controller, request.cookie.as_deref(), cookie_name).await
 }
 
 fn is_private_path(path: &str) -> bool {
@@ -250,8 +310,9 @@ async fn session_status<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: &Arc<App>,
     cookie: Option<&str>,
+    cookie_name: &str,
 ) -> Result<()> {
-    let code = match session_status_code(controller, cookie).await {
+    let code = match session_status_code(controller, cookie, cookie_name).await {
         Ok(code) => code,
         Err(_) => 503,
     };
@@ -261,8 +322,9 @@ async fn session_status<App: RegistryAccess>(
 async fn session_status_code<App: RegistryAccess>(
     controller: &Arc<App>,
     cookie: Option<&str>,
+    cookie_name: &str,
 ) -> Result<u16> {
-    let Some(token) = cookie.and_then(session_cookie) else {
+    let Some(token) = cookie.and_then(|value| session_cookie(value, cookie_name)) else {
         return Ok(401);
     };
     let app = controller.clone();
@@ -287,6 +349,7 @@ async fn redeem_session<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: Arc<App>,
     request: Request,
+    cookie_name: &str,
 ) -> Result<()> {
     if request.body.len() > MAX_SESSION_BODY_BYTES {
         return write_response(stream, 413, "text/plain", b"", "").await;
@@ -326,7 +389,7 @@ async fn redeem_session<App: RegistryAccess>(
         Ok(info) => {
             let max_age = info.expires_at.saturating_sub(now_seconds()).max(1);
             let cookie = format!(
-                "Set-Cookie: {COOKIE_NAME}={session_token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict\r\n"
+                "Set-Cookie: {cookie_name}={session_token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict\r\n"
             );
             write_response(stream, 204, "text/plain", b"", &cookie).await
         }
@@ -418,8 +481,9 @@ async fn logout<App: RegistryAccess>(
     stream: &mut TcpStream,
     controller: Arc<App>,
     cookie: Option<&str>,
+    cookie_name: &str,
 ) -> Result<()> {
-    if let Some(token) = cookie.and_then(session_cookie) {
+    if let Some(token) = cookie.and_then(|value| session_cookie(value, cookie_name)) {
         let app = controller.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut registry = app
@@ -445,7 +509,7 @@ async fn logout<App: RegistryAccess>(
         "text/plain",
         b"",
         &format!(
-            "Set-Cookie: {COOKIE_NAME}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n"
+            "Set-Cookie: {cookie_name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n"
         ),
     )
     .await
@@ -580,11 +644,11 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     })
 }
 
-fn session_cookie(cookie_header: &str) -> Option<String> {
+fn session_cookie(cookie_header: &str, cookie_name: &str) -> Option<String> {
     let mut found = None;
     for part in cookie_header.split(';') {
         let (name, value) = part.trim().split_once('=')?;
-        if name == COOKIE_NAME {
+        if name == cookie_name {
             if found.is_some() || !valid_session_token(value) {
                 return None;
             }
@@ -666,8 +730,8 @@ mod tests {
     use super::{
         derived_session_token, handle_logout_post, handle_session_post,
         has_same_origin_browser_provenance, is_empty_json_object, is_json_content_type,
-        is_private_path, read_request, session_cookie, session_status_code, valid_hex,
-        valid_session_token, RegistryAccess, Request, PRINT_ROUTE,
+        is_private_path, parse_startup_args, read_request, session_cookie, session_status_code,
+        valid_cookie_name, valid_hex, valid_session_token, RegistryAccess, Request, PRINT_ROUTE,
     };
     use crate::state;
     use std::{
@@ -705,12 +769,20 @@ mod tests {
     }
 
     async fn invoke_session_post(app: Arc<TestApp>, request: Request) -> String {
+        invoke_session_post_with_cookie_name(app, request, super::DEFAULT_COOKIE_NAME).await
+    }
+
+    async fn invoke_session_post_with_cookie_name(
+        app: Arc<TestApp>,
+        request: Request,
+        cookie_name: &str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        handle_session_post(&mut server, app, request)
+        handle_session_post(&mut server, app, request, cookie_name)
             .await
             .unwrap();
         let mut response = Vec::new();
@@ -720,12 +792,22 @@ mod tests {
     }
 
     async fn invoke_logout_post(app: Arc<TestApp>, request: Request) -> String {
+        invoke_logout_post_with_cookie_name(app, request, super::DEFAULT_COOKIE_NAME).await
+    }
+
+    async fn invoke_logout_post_with_cookie_name(
+        app: Arc<TestApp>,
+        request: Request,
+        cookie_name: &str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        handle_logout_post(&mut server, app, request).await.unwrap();
+        handle_logout_post(&mut server, app, request, cookie_name)
+            .await
+            .unwrap();
         let mut response = Vec::new();
         let mut client = client;
         client.read_to_end(&mut response).await.unwrap();
@@ -794,18 +876,85 @@ mod tests {
         let token = format!("browser-session-{}", "a".repeat(64));
         assert!(valid_session_token(&token));
         assert_eq!(
-            session_cookie(&format!("other=x; private_reader_session={token}")),
+            session_cookie(
+                &format!("other=x; private_reader_session={token}"),
+                super::DEFAULT_COOKIE_NAME
+            ),
             Some(token)
         );
-        assert!(session_cookie("private_reader_session=bad").is_none());
-        assert!(session_cookie(&format!(
-            "private_reader_session={}; private_reader_session={}",
-            format!("browser-session-{}", "a".repeat(64)),
-            format!("browser-session-{}", "b".repeat(64))
-        ))
+        assert!(session_cookie("private_reader_session=bad", super::DEFAULT_COOKIE_NAME).is_none());
+        assert!(session_cookie(
+            &format!(
+                "private_reader_session={}; private_reader_session={}",
+                format!("browser-session-{}", "a".repeat(64)),
+                format!("browser-session-{}", "b".repeat(64))
+            ),
+            super::DEFAULT_COOKIE_NAME
+        )
         .is_none());
         assert!(valid_hex(&"f".repeat(32), 32));
         assert!(!valid_hex(&"F".repeat(32), 32));
+    }
+
+    #[test]
+    fn browser_cookie_names_keep_parallel_origins_independent() {
+        let v19 = format!("browser-session-{}", "a".repeat(64));
+        let v20 = format!("browser-session-{}", "b".repeat(64));
+        let header = format!(
+            "{}={v19}; private_reader_session_v20={v20}",
+            super::DEFAULT_COOKIE_NAME
+        );
+        assert_eq!(
+            session_cookie(&header, super::DEFAULT_COOKIE_NAME),
+            Some(v19)
+        );
+        assert_eq!(
+            session_cookie(&header, "private_reader_session_v20"),
+            Some(v20)
+        );
+    }
+
+    #[test]
+    fn startup_cookie_name_is_optional_validated_and_explicit() {
+        let pin = "A".repeat(64);
+        assert_eq!(
+            parse_startup_args([pin.clone()]).unwrap(),
+            ("a".repeat(64), super::DEFAULT_COOKIE_NAME.to_owned())
+        );
+        assert_eq!(
+            parse_startup_args([
+                pin.clone(),
+                "--session-cookie-name".to_owned(),
+                "private_reader_session_v20".to_owned()
+            ])
+            .unwrap(),
+            ("a".repeat(64), "private_reader_session_v20".to_owned())
+        );
+        assert_eq!(
+            parse_startup_args([
+                pin.clone(),
+                "--session-cookie-name=reader_canary".to_owned()
+            ])
+            .unwrap(),
+            ("a".repeat(64), "reader_canary".to_owned())
+        );
+        for arguments in [
+            vec![pin.clone(), "--session-cookie-name".to_owned()],
+            vec![
+                pin.clone(),
+                "--session-cookie-name".to_owned(),
+                "bad; Secure".to_owned(),
+            ],
+            vec![pin.clone(), "--unknown".to_owned()],
+            vec![pin.clone(), "unexpected".to_owned(), "extra".to_owned()],
+            vec!["not-a-manifest-pin".to_owned()],
+        ] {
+            assert!(parse_startup_args(arguments).is_err());
+        }
+        assert!(valid_cookie_name("private_reader_session_v20"));
+        assert!(!valid_cookie_name("reader; Path=/"));
+        assert!(!valid_cookie_name("reader\r\nSet-Cookie: injected"));
+        assert!(!valid_cookie_name(&"a".repeat(129)));
     }
 
     #[test]
@@ -972,8 +1121,77 @@ mod tests {
         .await;
         assert!(accepted.starts_with("HTTP/1.1 204"), "{accepted}");
         let token = derived_session_token(&"a".repeat(32), &"b".repeat(64));
-        let cookie = format!("{}={token}", super::COOKIE_NAME);
-        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 204);
+        let cookie = format!("{}={token}", super::DEFAULT_COOKIE_NAME);
+        assert_eq!(
+            session_status_code(&app, Some(&cookie), super::DEFAULT_COOKIE_NAME)
+                .await
+                .unwrap(),
+            204
+        );
+        drop(app);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_canary_cookie_does_not_replace_default_session_cookie() {
+        let (app, path) = test_registry();
+        let invitation = app
+            .registry()
+            .lock()
+            .unwrap()
+            .issue_browser_invite(600)
+            .unwrap();
+        let response = invoke_session_post_with_cookie_name(
+            app.clone(),
+            session_exchange_request(
+                &invitation.token,
+                "https://reader-canary.tailnet.ts.net",
+                "same-origin",
+            ),
+            "private_reader_session_v20",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        assert!(response.contains("Set-Cookie: private_reader_session_v20=browser-session-"));
+        assert!(response.contains("; Path=/;"));
+        assert!(response.contains("; Secure; HttpOnly; SameSite=Strict"));
+
+        let canary_token = derived_session_token(&"a".repeat(32), &"b".repeat(64));
+        let old_cookie = format!(
+            "{}=browser-session-{}; private_reader_session_v20={canary_token}",
+            super::DEFAULT_COOKIE_NAME,
+            "f".repeat(64)
+        );
+        assert_eq!(
+            session_status_code(&app, Some(&old_cookie), super::DEFAULT_COOKIE_NAME)
+                .await
+                .unwrap(),
+            401
+        );
+        assert_eq!(
+            session_status_code(&app, Some(&old_cookie), "private_reader_session_v20")
+                .await
+                .unwrap(),
+            204
+        );
+
+        let mut logout = request_with_provenance(
+            Some("https://reader-canary.tailnet.ts.net"),
+            Some("same-origin"),
+            Some("same-origin"),
+        );
+        logout.cookie = Some(old_cookie.clone());
+        let logged_out =
+            invoke_logout_post_with_cookie_name(app.clone(), logout, "private_reader_session_v20")
+                .await;
+        assert!(logged_out.starts_with("HTTP/1.1 204"), "{logged_out}");
+        assert!(logged_out.contains("Set-Cookie: private_reader_session_v20=;"));
+        assert_eq!(
+            session_status_code(&app, Some(&old_cookie), "private_reader_session_v20")
+                .await
+                .unwrap(),
+            403
+        );
         drop(app);
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -993,7 +1211,7 @@ mod tests {
             .unwrap()
             .redeem_browser_invite(&invitation.token, &token, 600)
             .unwrap();
-        let cookie = format!("{}={token}", super::COOKIE_NAME);
+        let cookie = format!("{}={token}", super::DEFAULT_COOKIE_NAME);
 
         let mut sibling = request_with_provenance(
             Some("https://other-device.tailnet.ts.net"),
@@ -1003,7 +1221,12 @@ mod tests {
         sibling.cookie = Some(cookie.clone());
         let denied = invoke_logout_post(app.clone(), sibling).await;
         assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
-        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 204);
+        assert_eq!(
+            session_status_code(&app, Some(&cookie), super::DEFAULT_COOKIE_NAME)
+                .await
+                .unwrap(),
+            204
+        );
 
         let mut same_origin = request_with_provenance(
             Some("https://reader.tailnet.ts.net"),
@@ -1013,7 +1236,12 @@ mod tests {
         same_origin.cookie = Some(cookie.clone());
         let accepted = invoke_logout_post(app.clone(), same_origin).await;
         assert!(accepted.starts_with("HTTP/1.1 204"), "{accepted}");
-        assert_eq!(session_status_code(&app, Some(&cookie)).await.unwrap(), 403);
+        assert_eq!(
+            session_status_code(&app, Some(&cookie), super::DEFAULT_COOKIE_NAME)
+                .await
+                .unwrap(),
+            403
+        );
         drop(app);
         std::fs::remove_dir_all(path).unwrap();
     }

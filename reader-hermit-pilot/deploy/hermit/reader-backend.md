@@ -67,6 +67,15 @@ application/json body containing an empty object. The backend does not emit
 CORS allow headers. Verify these headers through the actual HTTPS proxy; a
 source-level test alone does not establish proxy behavior.
 
+The guest defaults to the session cookie name `private_reader_session`. When
+testing two backend versions on different HTTPS ports of the same hostname,
+pass `--session-cookie-name private_reader_session_v20` after the Uhyve runner's
+final `--` delimiter. The isolated E2E harness exposes the same setting as
+`--session-cookie-name private_reader_session_v20` and forwards it after the
+runner delimiter. Browsers share cookies across ports, so the canary needs its
+own name to avoid replacing the existing Reader session. The default name and
+existing route behavior remain unchanged.
+
 ## Reader printing
 
 The PWA print action opens the browser or device print dialog. It uses
