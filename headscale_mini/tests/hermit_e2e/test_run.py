@@ -7,8 +7,13 @@ import io
 import ipaddress
 import os
 from pathlib import Path
+import socket
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -428,6 +433,263 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertTrue(
             run.parser().parse_args(argv + ["--browser-secure-cookie"]).browser_secure_cookie
         )
+
+    def test_android_print_probe_is_opt_in_and_has_explicit_private_inputs(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        ordinary = run.parser().parse_args(argv)
+        self.assertFalse(ordinary.android_print_probe)
+        run.validate_android_probe_args(ordinary)
+
+        android = run.parser().parse_args(argv + [
+            "--android-print-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt",
+            "--android-key", "tailscale.key",
+            "--android-probe-seconds", "30",
+        ])
+        self.assertTrue(android.android_print_probe)
+        run.validate_android_probe_args(android)
+        with self.assertRaisesRegex(run.HarnessError, "requires --android-peer-ip"):
+            run.validate_android_probe_args(run.parser().parse_args(argv + ["--android-print-probe"]))
+        with self.assertRaisesRegex(run.HarnessError, "cannot be combined"):
+            run.validate_android_probe_args(run.parser().parse_args(argv + [
+                "--android-print-probe", "--browser-secure-cookie",
+                "--android-peer-ip", "100.64.0.11",
+                "--android-cert", "tailscale.crt", "--android-key", "tailscale.key",
+            ]))
+        with self.assertRaisesRegex(run.HarnessError, "between 30 and 600"):
+            run.validate_android_probe_duration(601)
+
+    def test_android_probe_fails_closed_on_missing_or_offline_tailnet_peer(self) -> None:
+        status = '''{"Self":{"DNSName":"reader-node.example.ts.net.","TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::10"]},"Peer":{"node":{"DNSName":"reader-peer.example.ts.net.","TailscaleIPs":["100.64.0.11","fd7a:115c:a1e0::11"],"Online":true}}}'''
+        self.assertEqual(
+            run.tailnet_probe_identity(status, "100.64.0.11"),
+            ("100.64.0.10", "reader-node.example.ts.net"),
+        )
+        with self.assertRaisesRegex(run.HarnessError, "missing or offline"):
+            run.tailnet_probe_identity(status.replace('"Online":true', '"Online":false'),
+                                       "100.64.0.11")
+        with self.assertRaisesRegex(run.HarnessError, "missing or offline"):
+            run.tailnet_probe_identity(status, "100.64.0.12")
+        with self.assertRaisesRegex(run.HarnessError, "outside the Tailscale IPv4 range"):
+            run.tailnet_probe_identity(status, "192.0.2.10")
+        with self.assertRaisesRegex(run.HarnessError, "local bind address is outside"):
+            run.tailnet_probe_identity(
+                status.replace("100.64.0.10", "192.0.2.10"), "100.64.0.11")
+        with self.assertRaisesRegex(run.HarnessError, "not assigned to tailscale0"):
+            run.require_tailscale_interface_address(
+                "100.64.0.10", "3: tailscale0 inet 100.64.0.12/32 scope global")
+
+    def test_android_probe_invitation_is_written_only_to_private_temporary_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary) / "probe"
+            parent.mkdir(mode=0o700)
+            parent.chmod(0o700)
+            source = parent / "source.code"
+            destination = parent / "android.code"
+            source.write_text("browser-invite-" + "a" * 64 + "\n", encoding="ascii")
+            source.chmod(0o600)
+            run.write_private_android_invite(source, destination)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(destination.read_text(encoding="ascii"),
+                             "browser-invite-" + "a" * 64 + "\n")
+
+    def test_android_probe_requires_current_tailnet_certificate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cert = root / "tls.crt"
+            key = root / "tls.key"
+            cert.write_text("test certificate placeholder", encoding="ascii")
+            key.write_text("test key placeholder", encoding="ascii")
+            key.chmod(0o600)
+            decoded = {
+                "notBefore": "Jan 1 00:00:00 2024 GMT",
+                "notAfter": "Jan 1 00:00:00 2030 GMT",
+                "subjectAltName": (("DNS", "reader-node.example.ts.net"),),
+            }
+            with mock.patch.object(run.ssl, "SSLContext"), \
+                    mock.patch.object(run.ssl._ssl, "_test_decode_cert", return_value=decoded), \
+                    mock.patch.object(run.time, "time", return_value=1_800_000_000):
+                run.validate_tailnet_tls_pair(cert, key, "reader-node.example.ts.net")
+            with mock.patch.object(run.ssl, "SSLContext"), \
+                    mock.patch.object(run.ssl._ssl, "_test_decode_cert", return_value=decoded), \
+                    mock.patch.object(run.time, "time", return_value=1_900_000_000):
+                with self.assertRaisesRegex(run.HarnessError, "not currently valid"):
+                    run.validate_tailnet_tls_pair(cert, key, "reader-node.example.ts.net")
+            with mock.patch.object(run.ssl, "SSLContext"), \
+                    mock.patch.object(run.ssl._ssl, "_test_decode_cert", return_value=decoded), \
+                    mock.patch.object(run.time, "time", return_value=1_800_000_000):
+                with self.assertRaisesRegex(run.HarnessError, "does not contain"):
+                    run.validate_tailnet_tls_pair(cert, key, "other.example.ts.net")
+
+    def test_runner_provenance_contains_source_hash_and_only_named_mode_flags(self) -> None:
+        args = run.parser().parse_args([
+            "--guest", "guest", "--runner", "runner", "--admin", "admin",
+            "--mint", "mint", "--uhyve", "uhyve", "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64, "--result-dir", "result", "--ack-lab", run.ACK,
+            "--android-print-probe", "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt", "--android-key", "tailscale.key",
+        ])
+        provenance = run.runner_provenance(args)
+        self.assertRegex(provenance["source_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(provenance["mode_flags"], {
+            "browser_secure_cookie": False,
+            "android_print_probe": True,
+        })
+        self.assertEqual(set(provenance), {"source_sha256", "mode_flags"})
+
+    def test_android_probe_listener_gate_does_not_claim_emulator_or_print_success(self) -> None:
+        gates = {item["id"]: item for item in run.result_gates(run.VERIFIED_ANDROID_PROBE_GATES)}
+        self.assertEqual(gates["android-print-probe-listener"]["status"], "passed")
+        self.assertEqual(gates["android-emulator"]["status"], "not_run")
+        self.assertEqual(gates["pdf-rendering-parity"]["status"], "not_run")
+        self.assertIn("Android emulator UI and print preview are not automatically verified",
+                      gates["android-emulator"]["reason"])
+
+    def test_android_proxy_binds_requested_host_and_uses_private_unix_upstream(self) -> None:
+        with mock.patch.object(run.ssl, "SSLContext"):
+            relay = Path("/private/probe/guest.sock")
+            proxy = run.LoopbackTlsProbeProxy(
+                Path("unused.crt"), Path("unused.key"), None,
+                bind_host="127.0.0.1", expected_peer_ip="127.0.0.2",
+                upstream_unix_path=relay,
+            )
+        with proxy:
+            self.assertEqual(proxy.bind_host, "127.0.0.1")
+            self.assertEqual(proxy._expected_peer_ip, "127.0.0.2")
+            self.assertEqual(proxy._upstream_unix_path, relay)
+
+    def test_android_proxy_rejects_unexpected_source_before_tls_handler(self) -> None:
+        with mock.patch.object(run.ssl, "SSLContext"):
+            proxy = run.LoopbackTlsProbeProxy(
+                Path("unused.crt"), Path("unused.key"), None,
+                bind_host="127.0.0.1", expected_peer_ip="127.0.0.2",
+                upstream_unix_path=Path("unused.sock"),
+            )
+        handler = mock.Mock()
+        proxy._handle = handler
+        with proxy:
+            with socket.create_connection((proxy.bind_host, proxy.port), timeout=1) as client:
+                client.settimeout(1)
+                client.sendall(b"not TLS")
+                try:
+                    self.assertEqual(client.recv(1), b"")
+                except ConnectionResetError:
+                    pass
+            self.assertFalse(handler.called)
+
+    def test_android_proxy_dispatches_expected_source_to_tls_handler(self) -> None:
+        with mock.patch.object(run.ssl, "SSLContext"):
+            proxy = run.LoopbackTlsProbeProxy(
+                Path("unused.crt"), Path("unused.key"), None,
+                bind_host="127.0.0.1", expected_peer_ip="127.0.0.1",
+                upstream_unix_path=Path("unused.sock"),
+            )
+        dispatched = threading.Event()
+
+        def handle(client: socket.socket) -> None:
+            client.close()
+            dispatched.set()
+
+        proxy._handle = handle
+        with proxy:
+            with socket.create_connection((proxy.bind_host, proxy.port), timeout=1):
+                self.assertTrue(dispatched.wait(timeout=1))
+
+    def test_unix_relay_accepts_only_root_peer_credentials(self) -> None:
+        class CredentialSocket:
+            def __init__(self, uid: int, payload: bytes | None = None) -> None:
+                self.uid = uid
+                self.payload = payload
+
+            def getsockopt(self, _level: int, _option: int, _size: int) -> bytes:
+                if self.payload is not None:
+                    return self.payload
+                return struct.pack("3i", 1234, self.uid, 0)
+
+        self.assertTrue(run._is_root_unix_peer(CredentialSocket(0)))
+        self.assertFalse(run._is_root_unix_peer(CredentialSocket(1000)))
+        self.assertFalse(run._is_root_unix_peer(CredentialSocket(0, b"bad")))
+
+    def test_unix_relay_forwards_request_and_response_to_guest_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            relay_path = Path(temporary) / "guest.sock"
+            upstream, guest_side = socket.socketpair()
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(2)
+            request = b"GET /reader/ HTTP/1.1\r\nHost: reader.test\r\n\r\n"
+            response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            try:
+                with mock.patch.object(run, "_is_root_unix_peer", return_value=True), \
+                        mock.patch.object(run.socket, "create_connection", return_value=upstream) as connect:
+                    with run.UnixSocketGuestRelay(relay_path):
+                        client.connect(str(relay_path))
+                        client.sendall(request)
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(guest_side.recv(len(request)), request)
+                        self.assertEqual(guest_side.recv(1), b"")
+                        guest_side.sendall(response)
+                        guest_side.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(len(response)), response)
+                        self.assertEqual(client.recv(1), b"")
+                    connect.assert_called_once_with((run.GUEST_IP, 8081), timeout=5)
+            finally:
+                client.close()
+                guest_side.close()
+                upstream.close()
+
+    def test_process_group_sigterm_fallback_runs_cleanup_finally_before_return(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ready = root / "ready"
+            cleaned = root / "cleaned"
+            script = """
+import pathlib
+import run
+import signal
+import sys
+import time
+ready = pathlib.Path(sys.argv[1])
+cleaned = pathlib.Path(sys.argv[2])
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, run.graceful_probe_shutdown)
+ready.write_text("ready\\n", encoding="ascii")
+try:
+    time.sleep(30)
+except run.GracefulProbeShutdown:
+    pass
+finally:
+    cleaned.write_text("cleanup-complete\\n", encoding="ascii")
+"""
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(ready), str(cleaned)],
+                cwd=Path(run.__file__).resolve().parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 2
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "child did not install its signal handlers")
+                run.stop_process_group(process, interrupt_timeout=0.1, terminate_timeout=2)
+                self.assertEqual(cleaned.read_text(encoding="ascii"), "cleanup-complete\n")
+                self.assertIsNotNone(process.returncode)
+            finally:
+                if process.poll() is None:
+                    run.stop_process_group(process, interrupt_timeout=0.1, terminate_timeout=2)
 
     def test_parallel_canary_cookie_name_is_validated_and_forwarded(self) -> None:
         argv = [
