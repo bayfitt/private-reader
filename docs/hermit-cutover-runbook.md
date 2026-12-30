@@ -44,6 +44,14 @@ source footnotes below the verse text on one-page and multi-page layouts. The
 host regressions and print integration tests pass. This does not verify the
 separate PWA browser print path or a real Android print preview.
 
+A read-only source comparison found the PWA and Android both expose the main
+continuous-reading controls, fonts, per-track sizes, spacing, columns, colors,
+and print settings. The PWA also exposes Hebrew width/compression settings
+without a native counterpart. Both reading paths use the shared planner and
+the PWA checks one-to-one words, paired rows, and baselines, but exact line-start
+alignment on a real passage remains unverified. The PWA's selected linked
+commentary footer is a separate print contract from Android's source footnotes.
+
 ## Current evidence and open gates
 
 The current checkout is at source `3f169f5`. Its refreshed Hermit guest
