@@ -43,6 +43,14 @@ Issuing or revoking an invitation uses a signed management exchange with the run
 | Transliteration and fonts | [Transliterator](reader-sans-cantillation/transliteration/), [vowel index](headscale_mini/tools/reader-vowels/), [Latin marks](tools/mirror-trope/) |
 | Reproducible checks | [Build instructions](docs/build.md), [Android lab](tools/reader-lab/), [two-network lab](tools/reader-lab/isp/), [broker flake](headscale_mini/flake.nix) |
 
+For the actual Shabbat 2a browser layout and print-page regression, provide an HTTPS Reader origin with the pinned text API and run:
+
+```sh
+READER_SHABBAT_TEST_BASE_URL=https://reader.example python3 -B tests/pwa_reader_shabbat_2a_browser.py
+```
+
+The test runs the checked-out PWA in headless Chromium, verifies Hebrew/transliteration pairing, English fit and page-bottom commentary, stubs the print dialog, and creates no PDF or passage-text output.
+
 The public source includes metadata, digests, size tables, licensed fonts and small test fixtures. It excludes private text archives, editorial workbooks, personal notes, service disks, deployment details, signing keys, invitations and device records. Building your own installation requires your own site, keys, signing material and lawfully sourced library.
 
 Project code is covered by the [MIT license](LICENSE). Individual upstream files, patches, fonts, test data and third-party crates retain their own licenses. See [notices](NOTICES.txt), [font licenses](FONT-LICENSES.txt), [test fixture credits](tests/fixtures/README.md) and [dependency notices](THIRD-PARTY-LICENSES.txt).
