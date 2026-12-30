@@ -1,5 +1,20 @@
 # Third-party data and asset notices
 
+## Shabbat 2a transliteration source
+
+When the selected Hebrew edition is `Wikisource Talmud Bavli`, the PWA uses a
+SHA-256-pinned `William Davidson Edition - Vocalized Aramaic` copy only to
+derive transliteration for Shabbat 2a. It accepts that companion only after
+each selected Hebrew row has the exact same ordered consonant-word sequence;
+otherwise reading and printing fail closed. The selected Wikisource Hebrew
+remains the displayed source. The vocalized edition is fetched from the
+Reader backend and is not bundled in this source tree. Sefaria describes the
+underlying edition as the Koren Noé Talmud, credits Dicta for vocalization and
+Sefaria for digitization, and labels it CC BY-NC: [Shabbat 2a source and
+license information](https://www.sefaria.org/Shabbat.2a?lang=bi&vhe=hebrew%7CWilliam_Davidson_Edition_-_Vocalized_Aramaic&with=About).
+Print pages that use it include that attribution and a source link in the
+bottom footer.
+
 ## CIE 1931 colour-matching functions
 
 The `CIE_MATCHING_FUNCTIONS` data array in `app.js` is a compact, 32-bit

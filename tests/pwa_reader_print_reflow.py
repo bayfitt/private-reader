@@ -218,7 +218,7 @@ async function run() {
       inviteSessionKeepsSignOut && inviteSettingsKeepSignOut;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v22-public-read";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v23-shabbat-companion";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /\.\/icons\/reader-native-512\.png/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
@@ -238,6 +238,7 @@ async function run() {
         "private-reader-shell-v20-layout-995c62fb",
         "private-reader-shell-v21-installable-512-icon",
         "private-reader-shell-v22-public-read",
+        "private-reader-shell-v23-shabbat-companion",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -249,13 +250,14 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 5 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 6 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
       deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v22-public-read") &&
+      deletedWorkerCaches.includes("private-reader-shell-v22-public-read") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v23-shabbat-companion") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -873,6 +875,38 @@ async function run() {
     await reader.printPassage();
     const printAlignmentRejected = printCalls === oversizedPrintCalls &&
       doc.getElementById("printAlignmentWarning")?.textContent.includes("complete one-to-one Hebrew and transliteration word map");
+    const companionSourceRows = [
+      { reference: "Fixture Work 1:1", hebrew: "אָב בָּרָא" },
+      { reference: "Fixture Work 1:2", hebrew: "אֵת הָאָרֶץ" }
+    ];
+    const companionHebrewRows = new Map([
+      ["Fixture Work 1:1", "אָב — בָּרָא"],
+      ["Fixture Work 1:2", "אֵת הָאָרֶץ"]
+    ]);
+    const companionAlignment = app().alignCompanionRows(companionSourceRows, companionHebrewRows);
+    const verifiedCompanionWordRows = typeof companionAlignment?.get === "function" &&
+      companionAlignment.get("Fixture Work 1:1")?.length === 2 &&
+      companionAlignment.get("Fixture Work 1:2")?.length === 2;
+    const companionMismatchRejected = app().alignCompanionRows(
+      [{ reference: "Fixture Work 1:1", hebrew: "אָב אַחֵר" }], companionHebrewRows
+    ) === null;
+    const missingCompanionRowRejected = app().alignCompanionRows(
+      [{ reference: "Fixture Work 1:3", hebrew: "אָב" }], companionHebrewRows
+    ) === null;
+    const primaryTextVersions = new URLSearchParams(app().textRequestPath(
+      "Shabbat 2a", ["he|Wikisource Talmud Bavli", "en|Sefaria Community Translation"]
+    ).split("?")[1]).getAll("version");
+    const companionTextVersions = new URLSearchParams(app().textRequestPath(
+      "Shabbat 2a", ["he|William Davidson Edition - Vocalized Aramaic"]
+    ).split("?")[1]).getAll("version");
+    const companionRequestSeparated = primaryTextVersions.length === 2 && companionTextVersions.length === 1 &&
+      !primaryTextVersions.includes("he|William Davidson Edition - Vocalized Aramaic");
+    const attributionFooter = doc.createElement("footer");
+    app().renderPrintCommentaryFooter(attributionFooter, ["Shabbat 2a"], [], false, true);
+    const attributionStaysAtPageBottom = !attributionFooter.hidden &&
+      attributionFooter.querySelector(".print-transliteration-attribution")?.textContent.includes("Sefaria") &&
+      attributionFooter.querySelector(".print-transliteration-attribution a")?.href.includes("sefaria.org/Shabbat.2a") &&
+      !attributionFooter.querySelector(".print-commentary-footer-heading");
     reader.state.activeRows = rows;
     reader.renderPassage();
     frame.style.width = "860px";
@@ -921,6 +955,8 @@ async function run() {
         transliterationCompressionWarningVisible && nativeHyphenationMapped &&
         safeEmphasisMapped &&
         sessionCsrfUiErrorsPreserveState && publicSessionControlsCorrect &&
+        verifiedCompanionWordRows && companionMismatchRejected && missingCompanionRowRejected &&
+        companionRequestSeparated && attributionStaysAtPageBottom &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
@@ -1017,6 +1053,7 @@ async function run() {
       sparseSelectionDoesNotPrintDisabledText,
       serviceWorkerCacheRevised,
       print: { successfulPrintCalls, oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
+      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, companionRequestSeparated, attributionStaysAtPageBottom },
       pdfCreated: false
     };
     output.textContent = JSON.stringify(result, null, 2);
@@ -1128,7 +1165,7 @@ def main() -> int:
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

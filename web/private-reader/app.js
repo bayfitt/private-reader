@@ -6,6 +6,15 @@ const MAX_METADATA_BYTES = 12_000_000;
 const MAX_RESPONSE_BYTES = 12_000_000;
 const MAX_WORD_PAIR_BYTES = 4_000_000;
 const WORD_PAIR_RELEASE = "native-paired-layout-proof-v1-20261202";
+// Pinned vocalized companion used only when its consonant-word sequence can
+// be proven identical to the selected Wikisource text. No source text is
+// bundled here; the backend response must match this section digest.
+const SHABBAT_VOCALIZED_COMPANION_EDITION = "William Davidson Edition - Vocalized Aramaic";
+const SHABBAT_VOCALIZED_COMPANION_PINS = Object.freeze({
+  "Shabbat 2a": "82a81cd4d0048d97df577199d48291e53e84c68ebbe38bb50ceda6871cdda962"
+});
+const SHABBAT_COMPANION_ATTRIBUTION = "Transliteration derived from the William Davidson Edition - Vocalized Aramaic (Koren Noé Talmud; vocalization by Dicta; digitized by Sefaria), licensed CC BY-NC.";
+const SHABBAT_COMPANION_SOURCE_URL = "https://www.sefaria.org/Shabbat.2a?lang=bi&vhe=hebrew%7CWilliam_Davidson_Edition_-_Vocalized_Aramaic&with=About";
 const WEB_SESSION_URL = "/api/private-reader/web/session";
 const LAST_LOCATION_KEY = "private-reader.last-location.v1";
 const API_ORIGIN_KEY = "private-reader.api-origin.v1";
@@ -1881,6 +1890,47 @@ function requestVersions(section, rows) {
   return rows.map(({ version }) => typeof version.request === "string" ? version.request : `${version.language}|${version.edition}`);
 }
 
+function textRequestPath(reference, versions) {
+  const params = new URLSearchParams();
+  params.set("fill_in_missing_segments", "0");
+  for (const version of versions) params.append("version", version);
+  return `/api/v3/texts/${encodeURIComponent(reference.replaceAll(" ", "_"))}?${params.toString()}`;
+}
+
+function companionPinFor(metadata, section, versionPins) {
+  const selectedHebrew = versionPins.find(({ version }) => version.slot === "he" && version.actual === "he");
+  const sha256 = SHABBAT_VOCALIZED_COMPANION_PINS[section.ref];
+  if (metadata.title !== "Shabbat" || selectedHebrew?.version.edition !== "Wikisource Talmud Bavli" || !sha256) return null;
+  return {
+    edition: SHABBAT_VOCALIZED_COMPANION_EDITION,
+    request: `hebrew|${SHABBAT_VOCALIZED_COMPANION_EDITION}`,
+    sha256
+  };
+}
+
+function normalizedCompanionWord(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0591-\u05c7]/gu, "")
+    .replace(/[^\u05d0-\u05ea]/gu, "");
+}
+
+function companionWordParts(source) {
+  return sourceWordParts(source).filter(parts => normalizedCompanionWord(sourceWordValue(parts)));
+}
+
+function alignCompanionRows(rows, companionRows) {
+  const aligned = new Map();
+  for (const row of rows) {
+    const selectedWords = companionWordParts(row.hebrew);
+    const sourceWords = companionWordParts(companionRows.get(row.reference) || "");
+    if (selectedWords.length !== sourceWords.length || selectedWords.some((parts, index) =>
+      normalizedCompanionWord(sourceWordValue(parts)) !== normalizedCompanionWord(sourceWordValue(sourceWords[index])))) return null;
+    aligned.set(row.reference, sourceWords);
+  }
+  return aligned;
+}
+
 function selectedSlot(verified) {
   const hebrew = verified.find(item => item.identity.slot === "he" && item.actual === "he");
   const english = verified.find(item => item.identity.slot === "en" && item.actual === "en");
@@ -1919,17 +1969,19 @@ async function fetchVerifiedSection(metadata, sectionIndex) {
   const versionPins = sectionVersionPins(metadata, section);
   const ref = typeof section.request === "string" ? section.request : section.ref;
   if (ref.length > 360 || ref.includes("/")) throw new ReaderError("This section cannot be addressed by the reader API.");
-  const params = new URLSearchParams();
-  params.set("fill_in_missing_segments", "0");
-  for (const version of requestVersions(section, versionPins)) params.append("version", version);
-  const path = `/api/v3/texts/${encodeURIComponent(ref.replaceAll(" ", "_"))}?${params.toString()}`;
-  const bytes = await requestBytes(apiUrl(path), { accept: "application/json", limit: MAX_RESPONSE_BYTES, timeout: 30_000 });
-  let response;
-  try { response = JSON.parse(decode(bytes)); }
-  catch (error) { if (error instanceof ReaderError) throw error; throw new ReaderError("The section response is not valid JSON.", error); }
-  if (response.ref !== section.ref || response.indexTitle !== metadata.title || response.isSpanning !== false || response.error) {
-    throw new ReaderError("The server response does not match the selected work and section. No text was accepted.");
-  }
+  const companionPin = companionPinFor(metadata, section, versionPins);
+  const path = textRequestPath(ref, requestVersions(section, versionPins));
+  const fetchTextResponse = async requestPath => {
+    const bytes = await requestBytes(apiUrl(requestPath), { accept: "application/json", limit: MAX_RESPONSE_BYTES, timeout: 30_000 });
+    let textResponse;
+    try { textResponse = JSON.parse(decode(bytes)); }
+    catch (error) { if (error instanceof ReaderError) throw error; throw new ReaderError("The section response is not valid JSON.", error); }
+    if (textResponse.ref !== section.ref || textResponse.indexTitle !== metadata.title || textResponse.isSpanning !== false || textResponse.error) {
+      throw new ReaderError("The server response does not match the selected work and section. No text was accepted.");
+    }
+    return textResponse;
+  };
+  const response = await fetchTextResponse(path);
   if (!Array.isArray(response.versions) || response.versions.length !== versionPins.length) throw new ReaderError("The server returned a different set of text editions. No text was accepted.");
   const verified = [];
   for (const { versionPin, version } of versionPins) {
@@ -1939,6 +1991,18 @@ async function fetchVerifiedSection(metadata, sectionIndex) {
     const digest = await treeDigest(candidate.text);
     if (digest !== versionPin.sha256) throw new ReaderError("Source text digest mismatch. No text was accepted.");
     verified.push({ identity: version, actual: candidate.actualLanguage || candidate.language, text: candidate.text });
+  }
+  let companionText = null;
+  if (companionPin) {
+    const companionPath = textRequestPath(ref, [companionPin.request]);
+    const companionResponse = await fetchTextResponse(companionPath);
+    if (!Array.isArray(companionResponse.versions) || companionResponse.versions.length !== 1) {
+      throw new ReaderError("The server returned an unexpected vocalized-source edition set. No text was accepted.");
+    }
+    const matches = companionResponse.versions.filter(candidate => candidate.versionTitle === companionPin.edition && candidate.language === "he" && (candidate.actualLanguage || candidate.language) === "he");
+    if (matches.length !== 1) throw new ReaderError("The pinned vocalized transliteration source is missing or duplicated. No text was accepted.");
+    companionText = matches[0].text;
+    if (await treeDigest(companionText) !== companionPin.sha256) throw new ReaderError("The vocalized transliteration source digest does not match its pin. No text was accepted.");
   }
   const { hebrew, english } = selectedSlot(verified);
   const hebrewRows = new Map();
@@ -1950,19 +2014,32 @@ async function fetchVerifiedSection(metadata, sectionIndex) {
   if (!references.length) throw new ReaderError("This verified section contains no text.");
   const rows = references.map(reference => ({ reference, hebrew: hebrewRows.get(reference) || "", english: englishRows.get(reference) || "" }))
     .filter(row => row.hebrew || row.english);
+  let alignedCompanionRows = null;
+  if (companionPin) {
+    const companionHebrewRows = new Map();
+    flattenText(companionText, section.ref, companionHebrewRows, { count: 0 });
+    alignedCompanionRows = alignCompanionRows(rows, companionHebrewRows);
+    if (!alignedCompanionRows) throw new ReaderError("The pinned vocalized source does not preserve the selected Hebrew word order and row starts. No text was accepted.");
+  }
   const provenPairs = await fetchVerifiedWordPairs(metadata, section, versionPins, rows).catch(() => new Map());
   const transliterator = rows.some(row => row.hebrew.trim()) ? await loadTransliterator() : null;
   return Promise.all(rows.map(async row => {
     const proven = provenPairs.get(row.reference);
-    const hebrewWords = sourceWordTexts(row.hebrew);
+    const hebrewParts = sourceWordParts(row.hebrew);
+    const hebrewWords = hebrewParts.map(sourceWordValue);
+    const companionWords = alignedCompanionRows?.get(row.reference);
     const hasCantillation = hebrewWords.some(word => /[\u0591-\u05af\u05bd]/u.test(word));
     // The plain projection preserves verified proof pairs. Trope display is
     // projected from the same source word boundaries, so it cannot shift the
     // Hebrew-to-transliteration word map. Only marked source words need the
     // second WASM pass.
+    const transliterationSources = companionWords ? companionWords.map(sourceWordValue) : hebrewWords;
     const generatedPlain = !proven && transliterator
-      ? await Promise.all(hebrewWords.map(word => transliterateVerse(transliterator, word.replace(/[\u0591-\u05af\u05bd]/gu, ""))))
+      ? await Promise.all(transliterationSources.map(word => transliterateVerse(transliterator, word.replace(/[\u0591-\u05af\u05bd]/gu, ""))))
       : null;
+    if (companionPin && !proven && !hasValidWordPair(hebrewParts, generatedPlain || [])) {
+      throw new ReaderError("The pinned vocalized source did not produce a complete one-to-one transliteration map. No text was accepted.");
+    }
     const transliterationWords = proven || generatedPlain || [];
     const transliterationCantillationWords = hasCantillation && transliterator
       ? await Promise.all(hebrewWords.map(word => transliterateVerse(transliterator, word)))
@@ -1972,7 +2049,7 @@ async function fetchVerifiedSection(metadata, sectionIndex) {
       transliterationWords,
       transliterationCantillationWords,
       transliteration: transliterationWords.join(" "),
-      alignmentSource: proven ? "verified-word-proof" : "generated-word-pair"
+      alignmentSource: proven ? "verified-word-proof" : companionPin ? "verified-vocalized-companion" : "generated-word-pair"
     };
   }));
 }
@@ -4031,16 +4108,17 @@ function makePrintHeading(referenceText = "") {
   return heading;
 }
 
-function renderPrintCommentaryFooter(footer, references, notes = state.commentary.notes, continued = false) {
+function renderPrintCommentaryFooter(footer, references, notes = state.commentary.notes, continued = false, sourceAttribution = false) {
   footer.replaceChildren();
   const pageReferences = new Set(references);
   const relevant = notes.filter(note => pageReferences.has(note.anchorRef));
-  footer.hidden = !relevant.length;
-  if (!relevant.length) return;
-  const heading = document.createElement("h2");
-  heading.className = "print-commentary-footer-heading";
-  heading.textContent = continued ? "Commentary (continued)" : "Commentary";
-  footer.append(heading);
+  footer.hidden = !relevant.length && !sourceAttribution;
+  if (relevant.length) {
+    const heading = document.createElement("h2");
+    heading.className = "print-commentary-footer-heading";
+    heading.textContent = continued ? "Commentary (continued)" : "Commentary";
+    footer.append(heading);
+  }
   for (const note of relevant) {
     const article = document.createElement("section");
     article.className = "print-commentary-note";
@@ -4071,6 +4149,17 @@ function renderPrintCommentaryFooter(footer, references, notes = state.commentar
       article.append(paragraph);
     }
     footer.append(article);
+  }
+  if (sourceAttribution) {
+    const attribution = document.createElement("p");
+    attribution.className = "print-transliteration-attribution";
+    attribution.textContent = SHABBAT_COMPANION_ATTRIBUTION;
+    const sourceLink = document.createElement("a");
+    sourceLink.href = SHABBAT_COMPANION_SOURCE_URL;
+    sourceLink.rel = "noreferrer";
+    sourceLink.textContent = " Source and license details.";
+    attribution.append(sourceLink);
+    footer.append(attribution);
   }
 }
 
@@ -4161,7 +4250,7 @@ function groupPrintCommentaryUnits(units) {
   return grouped;
 }
 
-function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber) {
+function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber, sourceAttribution = false) {
   let page = firstPage;
   let isVersePage = true;
   let additionalPages = 0;
@@ -4182,14 +4271,15 @@ function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber)
         page.footer,
         references,
         groupPrintCommentaryUnits(candidates),
-        hasPrintedCommentary
+        hasPrintedCommentary,
+        sourceAttribution && isVersePage
       );
       if (!printPageFits(page)) break;
       bestEnd = end;
       bestReferences = references;
     }
     if (bestEnd === cursor) {
-      renderPrintCommentaryFooter(page.footer, isVersePage ? verseReferences : [], [], hasPrintedCommentary);
+      renderPrintCommentaryFooter(page.footer, isVersePage ? verseReferences : [], [], hasPrintedCommentary, sourceAttribution && isVersePage);
       if (!isVersePage || !printPageFits(page) || pageNumber + additionalPages >= 200) return null;
       page = makePrintCommentaryPage(false, pageReference);
       isVersePage = false;
@@ -4202,7 +4292,8 @@ function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber)
       page.footer,
       bestReferences,
       groupPrintCommentaryUnits(selected),
-      hasPrintedCommentary
+      hasPrintedCommentary,
+      sourceAttribution && isVersePage
     );
     hasPrintedCommentary = true;
     cursor = bestEnd;
@@ -4249,6 +4340,9 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
   };
   setPrintPageRule(geometry);
   const contentWidthPx = geometry.contentWidth / 25.4 * 96;
+  const companionReferences = new Set(entries
+    .filter(entry => entry.row.alignmentSource === "verified-vocalized-companion")
+    .map(entry => entry.row.reference));
   const pageReference = entries.length === 1
     ? entries[0].row.reference
     : `${entries[0].row.reference} – ${entries.at(-1).row.reference}`;
@@ -4270,6 +4364,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
     }
     const renderedRows = [...el("passageContent").querySelectorAll(".verse-row")];
     let page = makePrintCommentaryPage(pageNumber === 1, pageReference);
+    const pageUsesCompanion = () => page.references.some(reference => companionReferences.has(reference));
     let next = cursor;
     let continuationPages = 0;
     while (next < entries.length) {
@@ -4284,7 +4379,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       const cloned = sourceRow.cloneNode(true);
       page.body.append(cloned);
       page.references.push(entry.row.reference || "");
-      renderPrintCommentaryFooter(page.footer, page.references, notes);
+      renderPrintCommentaryFooter(page.footer, page.references, notes, false, pageUsesCompanion());
       if (printPageFits(page)) {
         next += 1;
         continue;
@@ -4293,7 +4388,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       if (!firstRowOnPage) {
         cloned.remove();
         page.references.pop();
-        renderPrintCommentaryFooter(page.footer, page.references, notes);
+        renderPrintCommentaryFooter(page.footer, page.references, notes, false, pageUsesCompanion());
         if (printPageFits(page)) break;
       }
       const relevantNotes = notes.filter(note => page.references.includes(note.anchorRef));
@@ -4304,14 +4399,14 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
         delete documentRoot.dataset.printMeasuring;
         return false;
       }
-      renderPrintCommentaryFooter(page.footer, page.references, []);
+      renderPrintCommentaryFooter(page.footer, page.references, [], false, pageUsesCompanion());
       if (!printPageFits(page)) {
         documentRoot.replaceChildren();
         documentRoot.hidden = true;
         delete documentRoot.dataset.printMeasuring;
         return false;
       }
-      const addedPages = appendPrintCommentaryUnits(page, units, pageReference, pageNumber);
+      const addedPages = appendPrintCommentaryUnits(page, units, pageReference, pageNumber, pageUsesCompanion());
       if (addedPages === null) {
         documentRoot.replaceChildren();
         documentRoot.hidden = true;

@@ -588,6 +588,8 @@ body[data-reading-layout="continuous"] .verse-row { margin-bottom: 0; }
   line-height: 1.25;
 }
 .print-commentary-footer-heading { margin: 0 0 1mm; font-size: 9pt; font-weight: 600; }
+.print-transliteration-attribution { margin: 1mm 0 0; color: #444; font-size: 6.5pt; line-height: 1.2; }
+.print-transliteration-attribution a { color: inherit; text-decoration: underline; }
 .print-commentary-note { margin: 0 0 1.4mm; break-inside: avoid; page-break-inside: avoid; }
 .print-commentary-note h3 { display: inline; margin: 0 1.2mm 0 0; font-size: 8.5pt; font-weight: 600; }
 .print-commentary-reference { display: inline; margin: 0; color: #444; font-size: 7.5pt; }

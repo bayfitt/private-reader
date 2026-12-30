@@ -47,7 +47,9 @@ The scoped browser regression fixture (`python3 -B tests/pwa_reader_print_reflow
 
 ## Local transliteration
 
-`transliteration.wasm` is built from the small Rust wrapper in [`transliteration-wasm`](./transliteration-wasm/README.md). It uses the vendored `sefaria-transliteration` crate, the checked-in variant table, and the native source-syllable cantillation rules. The browser loads this local asset when a passage opens; no external transliteration request is made.
+`transliteration.wasm` is built from the small Rust wrapper in [`transliteration-wasm`](./transliteration-wasm/README.md). It uses the vendored `sefaria-transliteration` crate, the checked-in variant table, and the native source-syllable cantillation rules. The browser loads this local asset when a passage opens; it does not call an external transliteration service.
+
+For Shabbat 2a, the PWA can derive one-to-one transliteration for the selected unpointed Wikisource text from a pinned vocalized companion. It verifies the companion digest and exact ordered Hebrew word sequence in each row before use; the displayed Hebrew remains Wikisource. The companion’s Sefaria/Dicta attribution appears in the print footer. Pages without a pinned, fully aligned companion continue to fail closed when transliteration is incomplete.
 
 The PWA verifies native per-word transliteration proof records against pinned edition metadata and record hashes. If a verified record is unavailable, it generates transliteration locally once per Hebrew source word and keeps that one-to-one word map for line pairing. Printing stops if any requested Hebrew/transliteration pair is incomplete.
 
@@ -55,23 +57,23 @@ The app uses the HTTPS origin it was opened from; readers do not enter a server 
 
 ## Everyday use
 
-The first-use experience is one HTTPS link from the person who invited the reader. A link can carry its one-time code in the URL fragment (`/reader/#invite=<code>`); the browser removes that fragment immediately and submits the code in a same-origin POST. A reader can also paste the code into the invitation field. Later visits check the browser session and open the library without asking for a server address or network setup. If access expires or is revoked, the app asks for a fresh browser invitation. Connection errors give a clear next step instead of asking readers to diagnose relays, ports, or network settings.
+The current Hermit pilot runs in no-invite, read-only mode: a reader on the tailnet opens the HTTPS link and the library loads without a code or browser account. The route is reachable only from the tailnet; no-invite does not mean open to the public Internet. In this mode, the backend applies per-client-IP request limits and tighter print limits. Operator pages and state-changing controls remain outside the public Reader route. Deployments that do not enable public-reader mode can still use the invitation-gated browser flow described below.
 
 The PWA client uses this browser-session API contract:
 
-- GET /api/private-reader/web/session returns 204 for an active browser or 401 when an invitation is needed.
-- POST /api/private-reader/web/session accepts an invitation and a random browser session ID and secret. A successful response sets a Secure, HttpOnly, same-origin cookie.
-- POST /api/private-reader/web/session/logout revokes the current browser and clears its cookie. It requires a JSON empty object.
+- In public-reader mode, GET /api/private-reader/web/session returns 204 with `X-Private-Reader-Access-Mode: public`; no invitation or browser cookie is needed.
+- In invitation-gated mode, GET returns 204 for an active browser or 401 when an invitation is needed. POST /api/private-reader/web/session accepts an invitation and a random browser session ID and secret, then sets a Secure, HttpOnly, same-origin cookie.
+- In invitation-gated mode, POST /api/private-reader/web/session/logout revokes the current browser and clears its cookie. It requires a JSON empty object.
 
 Invitation redemption and logout require an HTTPS Origin and the request header X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must equal same-origin. The backend does not enable cross-origin CORS. A 403 from these routes is a retryable origin-verification error; the client preserves the invitation attempt and does not claim a logout succeeded.
 
-The session client and Hermit backend implement these routes in source. A current-source isolated guest test with disposable state passed invitation replay rejection, authenticated pinned-library and passage reads, secure cookie handling, and process-restart recovery. This verifies guest behavior, not live HTTPS proxy forwarding, production-state recovery, phone reading, or real print output.
+The session client and Hermit backend implement both modes. A current-source isolated guest test with disposable state passed invitation replay rejection, authenticated pinned-library and passage reads, secure cookie handling, and process-restart recovery for invitation-gated mode. The live pilot separately returned 204 without a cookie and served the PWA catalog and shell without an invitation; see the cutover runbook for route and limiter evidence.
 
 ## Tailnet and production status
 
-The current-source v20b candidate runs on a separate tailnet-only HTTPS canary route; the default `/reader/` route remains on the earlier v19 pilot while production gates are open. The v20b canary passed a 30-check health soak at 60-second intervals. Its isolated current-source guest test also passed the browser-session, replay, authenticated library and passage, Secure/HttpOnly cookie, and restart-recovery checks. A live canary proxy probe with an unissued invitation reached invite validation when sent with the expected HTTPS Origin, Fetch Metadata, and custom header (401); omitting the custom header was denied (403). This shows the provenance guard is active through the proxy, but a successful authenticated exchange, cookie, read, or print through that route remains unverified. Keep operator pages and APK downloads on their existing private services. Do not expose Funnel or public ingress as part of a Tailscale-only rollout.
+The current pilot serves `/reader/` over tailnet-only HTTPS through one Serve hop directly to the Hermit backend. Its no-cookie session check returns 204 with the public access-mode header, while the PWA shell, catalog, and pins return 200. The public-reader limiter uses a per-client-IP general bucket with a 90-request burst and 1.5 requests per second refill, plus a print bucket with a 2-request burst and one print every 15 seconds; print requests also use the general bucket. The backend bounds active connections and PDF-render concurrency. The runbook records a 429 with `Retry-After` for one exhausted client while another tailnet client still received 204. There is no Funnel, public Internet ingress, or router forwarding. Keep operator pages and APK downloads on their existing private services.
 
-The PWA's browser print path lays selected commentary at the bottom of each page and hides screen controls. The synthetic regression fixture validates that layout but stubs the browser print call and creates no PDF. Real authenticated print preview and pagination remain open. The separate server print endpoint does not currently carry the PWA-selected commentary.
+The PWA's browser print path lays selected commentary at the bottom of each page and hides screen controls. The synthetic regression fixture validates that layout but stubs the browser print call and creates no PDF. The local source now includes a pinned, exact-word-aligned companion for Shabbat 2a; this change has not been deployed or verified in a real print preview. The separate server print endpoint does not currently carry the PWA-selected commentary.
 
 The repository includes a Hermit backend guide and a cutover runbook. A build or pilot shell response alone is not production acceptance; confirm the production route and state owner, complete backup and restore, and rehearse the single-writer and rollback steps before any production route change.
 
