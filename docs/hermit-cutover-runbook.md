@@ -55,11 +55,15 @@ Secure/HttpOnly browser cookie survived a guest restart. The test had no
 default route, public egress, Asterinas access, or host-renderer fallback. It
 used no production invitation or production state and created no PDF.
 
-The v21 tailnet-only HTTPS canary at `:30443` served the installable shell,
-manifest, service worker and both declared PNG icon sizes. It remains on the
-older canary guest and shell source; the refreshed `3f169f5` guest has only
-been tested in the isolated Uhyve run. The default `/reader/` route at `:443`
-and the pilot at `:29443` still serve v19. A live HTTPS proxy probe with
+The tailnet-only HTTPS canary at `:30443` serves the installable shell,
+manifest, service worker and both declared PNG icon sizes. A read-only live
+check found all 17 served static shell assets byte-for-byte equal to the
+tracked `web/private-reader` assets. Tailscale Serve currently forwards this
+route to a socket named `v20b`; reconcile that runtime label with the v21
+canary record before release. The refreshed `3f169f5` guest and 3,940-shard
+snapshot have only been tested in the isolated Uhyve run. The default
+`/reader/` route at `:443` and the pilot at `:29443` still serve v19. A live
+HTTPS proxy probe with
 missing request provenance returned 403; the expected HTTPS Origin,
 same-origin Fetch Metadata and custom header with a deliberately nonexistent
 invitation reached invite validation and returned 401. This confirms the
@@ -94,10 +98,15 @@ matches the then-current `hermit-os/kernel` `main` head and includes the
 merged [UDP source-selection PR #2895](https://github.com/hermit-os/kernel/pull/2895)
 and [DHCP interface-state PR #2896](https://github.com/hermit-os/kernel/pull/2896).
 The local Reader multicast, secure-entropy, and builtins LTO patches are
-separate changes; none duplicates those merged PRs. Uhyve remains pinned to
-its latest tagged release, [v0.10.1](https://github.com/hermit-os/uhyve/releases/tag/v0.10.1);
-the upstream `main` branch is newer but has no later release tag, and the
-current candidate was tested with v0.10.1.
+separate changes; none duplicates those merged PRs. The secure-entropy patch
+is not identical to still-open [kernel PR #2894](https://github.com/hermit-os/kernel/pull/2894).
+Uhyve remains pinned to its latest tagged release,
+[v0.10.1](https://github.com/hermit-os/uhyve/releases/tag/v0.10.1); upstream
+`main` is newer but has no later release tag. The local Uhyve RX-capacity
+patch matches still-open [PR #1532](https://github.com/hermit-os/uhyve/pull/1532),
+and both the release and current `main` retain the unpatched expression.
+Neither open PR is an upstream replacement yet, so retain those local patches
+until an actual merge is verified.
 
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
