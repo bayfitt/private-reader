@@ -5,7 +5,9 @@ The smoke runs in a new network namespace with one private TAP and no default
 route, so Asterinas, host PDF workers, and public services cannot be reached.
 The default mode checks an invitation-backed browser session across restart;
 ``--public-reader`` checks anonymous allowlisted reads and same-origin print
-provenance across restart. Neither mode claims PWA print-preview parity.
+provenance across restart. ``--android-public-http-probe --public-reader``
+holds a separate disposable guest behind a loopback-only HTTP bridge for a
+bounded manual Android PWA check. No mode claims PWA print-preview parity.
 """
 
 from __future__ import annotations
@@ -45,9 +47,12 @@ TAILSCALE_IPV4_RANGE = ipaddress.ip_network("100.64.0.0/10")
 ANDROID_PROBE_UDS_ENV = "READER_HERMIT_E2E_ANDROID_UDS"
 ANDROID_PROBE_INVITE_ENV = "READER_HERMIT_E2E_ANDROID_INVITE"
 ANDROID_PROBE_READY_ENV = "READER_HERMIT_E2E_ANDROID_READY"
+ANDROID_PUBLIC_HTTP_UDS_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTP_UDS"
+ANDROID_PUBLIC_HTTP_READY_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTP_READY"
 ANDROID_PROBE_MIN_SECONDS = 30
 ANDROID_PROBE_MAX_SECONDS = 600
 ANDROID_PROBE_CHILD_GRACE_SECONDS = 30
+ANDROID_PUBLIC_HTTP_BIND_HOST = "127.0.0.1"
 BROWSER_PROVENANCE_HEADERS = {
     "Origin": "https://reader.test",
     "X-Private-Reader-Request": "same-origin",
@@ -112,6 +117,7 @@ GATE_REASONS = (
     ("fault-injection", "Storage, relay, and render failure injection is not part of boot smoke."),
     ("android-emulator", "Android emulator UI and print preview are not automatically verified by this probe."),
     ("android-print-probe-listener", "No tailnet-only HTTPS Android probe listener was started."),
+    ("android-public-http-probe-listener", "No loopback-only public Reader HTTP listener was held for Android."),
     ("physical-arm64", "No physical device is attached to this isolated guest."),
     ("performance-benchmarks", "Boot-only evidence is not a benchmark."),
 )
@@ -130,6 +136,7 @@ VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
 VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
 NOT_APPLICABLE_GATES = frozenset({"guest-seccomp"})
 VERIFIED_ANDROID_PROBE_GATES = frozenset({"android-print-probe-listener"})
+VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES = frozenset({"android-public-http-probe-listener"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 DEFAULT_SESSION_COOKIE_NAME = "private_reader_session"
 # The guest allows 90 requests immediately and then refills at 1.5 per second.
@@ -260,6 +267,7 @@ def runner_provenance(args: argparse.Namespace) -> dict[str, object]:
         "mode_flags": {
             "browser_secure_cookie": bool(args.browser_secure_cookie),
             "android_print_probe": bool(args.android_print_probe),
+            "android_public_http_probe": bool(args.android_public_http_probe),
             "public_reader": bool(args.public_reader),
         },
     }
@@ -267,7 +275,7 @@ def runner_provenance(args: argparse.Namespace) -> dict[str, object]:
 
 def validate_android_probe_duration(seconds: int) -> None:
     require(ANDROID_PROBE_MIN_SECONDS <= seconds <= ANDROID_PROBE_MAX_SECONDS,
-            "Android print-probe duration must be between 30 and 600 seconds")
+            "Android probe duration must be between 30 and 600 seconds")
 
 
 def tailnet_probe_identity(status_json: str, expected_peer_ip: str) -> tuple[str, str]:
@@ -577,10 +585,12 @@ def browser_probe_html(
     return document.encode("utf-8")
 
 
-def normalize_guest_host_header(headers: bytes) -> bytes:
+def normalize_guest_host_header(headers: bytes, *, host_header: bytes = b"reader.test") -> bytes:
     lines = headers.split(b"\r\n")
     require(len(lines) >= 3 and lines[-2:] == [b"", b""],
             "browser probe received malformed HTTP headers")
+    require(b"\r" not in host_header and b"\n" not in host_header,
+            "browser probe received an invalid Host value")
     host_count = 0
     normalized = [lines[0]]
     for line in lines[1:-2]:
@@ -592,8 +602,90 @@ def normalize_guest_host_header(headers: bytes) -> bytes:
         else:
             normalized.append(line)
     require(host_count == 1, "browser probe requires exactly one Host header")
-    normalized.extend((b"Host: reader.test", b"Connection: close", b"", b""))
+    normalized.extend((b"Host: " + host_header, b"Connection: close", b"", b""))
     return b"\r\n".join(normalized)
+
+
+def has_http_header(headers: bytes, expected_name: bytes) -> bool:
+    lines = headers.split(b"\r\n")
+    return any(
+        separator and name.strip().lower() == expected_name.lower()
+        for line in lines[1:-2]
+        for name, separator, _value in [line.partition(b":")]
+    )
+
+
+def is_loopback_http_authority(authority: bytes) -> bool:
+    """Accept only a loopback Host authority, optionally with a valid port."""
+    try:
+        value = authority.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    if not value or any(ord(char) <= 32 or ord(char) >= 127 for char in value):
+        return False
+    if any(char in value for char in "/\\?#@"):
+        return False
+
+    port: str | None = None
+    if value.startswith("["):
+        closing = value.find("]")
+        if closing < 0:
+            return False
+        host = value[1:closing]
+        suffix = value[closing + 1:]
+        if suffix:
+            if not suffix.startswith(":"):
+                return False
+            port = suffix[1:]
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if not isinstance(address, ipaddress.IPv6Address) or not address.is_loopback:
+            return False
+    else:
+        if value.count(":") > 1:
+            return False
+        host, separator, raw_port = value.partition(":")
+        if separator:
+            port = raw_port
+        if host.lower() == "localhost":
+            pass
+        else:
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            if not isinstance(address, ipaddress.IPv4Address) or not address.is_loopback:
+                return False
+
+    return port is None or (port.isdecimal() and 1 <= int(port) <= 65535)
+
+
+def normalize_loopback_guest_host_header(headers: bytes) -> bytes:
+    """Keep Android's localhost authority so public print provenance can match."""
+    lines = headers.split(b"\r\n")
+    require(len(lines) >= 3 and lines[-2:] == [b"", b""],
+            "loopback HTTP probe received malformed headers")
+    request_line = lines[0].split(b" ")
+    require(len(request_line) == 3 and request_line[0] in (b"GET", b"HEAD")
+            and request_line[1].startswith(b"/")
+            and request_line[2] in (b"HTTP/1.0", b"HTTP/1.1"),
+            "loopback HTTP probe requires an origin-form read request")
+    host_values: list[bytes] = []
+    for line in lines[1:-2]:
+        require(not line.startswith((b" ", b"\t")),
+                "loopback HTTP probe rejects folded headers")
+        name, separator, value = line.partition(b":")
+        require(separator and name.strip(),
+                "loopback HTTP probe received a malformed header")
+        if name.strip().lower() == b"host":
+            host_values.append(value.strip())
+    require(len(host_values) == 1,
+            "loopback HTTP probe requires exactly one Host header")
+    require(is_loopback_http_authority(host_values[0]),
+            "loopback HTTP probe requires a localhost Host authority")
+    return normalize_guest_host_header(headers, host_header=host_values[0])
 
 
 class LoopbackTlsProbeProxy:
@@ -735,6 +827,186 @@ class LoopbackTlsProbeProxy:
                     upstream.close()
                 except OSError:
                     pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+class LoopbackHttpProbeProxy:
+    """Temporary loopback-only HTTP bridge into a disposable guest relay."""
+
+    def __init__(self, upstream_unix_path: Path) -> None:
+        self._upstream_unix_path = upstream_unix_path
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self._listener.bind((ANDROID_PUBLIC_HTTP_BIND_HOST, 0))
+            self._listener.listen(8)
+            self._listener.settimeout(0.2)
+        except OSError:
+            self._listener.close()
+            raise
+        address = self._listener.getsockname()
+        require(address[0] == ANDROID_PUBLIC_HTTP_BIND_HOST,
+                "Android public HTTP listener did not bind loopback")
+        self.port = int(address[1])
+        self.bind_host = str(address[0])
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._workers: set[threading.Thread] = set()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> "LoopbackHttpProbeProxy":
+        self._thread.start()
+        return self
+
+    def __exit__(self, _kind: object, _value: object, _traceback: object) -> None:
+        self._stopping.set()
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        with self._lock:
+            active_sockets = tuple(self._active_sockets)
+        for connection in active_sockets:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                connection.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=2)
+        with self._lock:
+            workers = tuple(self._workers)
+        for worker in workers:
+            worker.join(timeout=2)
+
+    @staticmethod
+    def _read_headers(stream: socket.socket) -> tuple[bytes, bytes]:
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            chunk = stream.recv(min(4096, 65536 - len(data)))
+            if not chunk:
+                return b"", b""
+            data.extend(chunk)
+            if len(data) >= 65536 and b"\r\n\r\n" not in data:
+                raise OSError("HTTP probe headers exceeded the limit")
+        end = data.index(b"\r\n\r\n") + 4
+        return bytes(data[:end]), bytes(data[end:])
+
+    @staticmethod
+    def _send_error(client: socket.socket, status: int, reason: str) -> None:
+        response = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n"
+            "Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        try:
+            client.sendall(response)
+        except OSError:
+            pass
+
+    def _add_socket(self, connection: socket.socket) -> bool:
+        with self._lock:
+            if self._stopping.is_set():
+                return False
+            self._active_sockets.add(connection)
+            return True
+
+    def _remove_socket(self, connection: socket.socket) -> None:
+        with self._lock:
+            self._active_sockets.discard(connection)
+
+    def _serve(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                client, _address = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            worker = threading.Thread(target=self._handle_worker, args=(client,), daemon=True)
+            with self._lock:
+                if self._stopping.is_set():
+                    client.close()
+                    return
+                self._active_sockets.add(client)
+                self._workers.add(worker)
+            worker.start()
+
+    def _handle_worker(self, client: socket.socket) -> None:
+        try:
+            self._handle(client)
+        finally:
+            self._remove_socket(client)
+            with self._lock:
+                self._workers.discard(threading.current_thread())
+
+    def _handle(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(10)
+            request_headers, remainder = self._read_headers(client)
+            if not request_headers:
+                return
+            request_line = request_headers.split(b"\r\n", 1)[0].split(b" ")
+            if request_line and request_line[0] not in (b"GET", b"HEAD"):
+                self._send_error(client, 405, "Method Not Allowed")
+                return
+            if any(has_http_header(request_headers, name) for name in (
+                b"cookie", b"authorization", b"proxy-authorization",
+            )):
+                self._send_error(client, 403, "Forbidden")
+                return
+            if remainder or has_http_header(request_headers, b"content-length") \
+                    or has_http_header(request_headers, b"transfer-encoding"):
+                self._send_error(client, 400, "Bad Request")
+                return
+            try:
+                request_headers = normalize_loopback_guest_host_header(request_headers)
+            except HarnessError:
+                self._send_error(client, 400, "Bad Request")
+                return
+
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.settimeout(5)
+            upstream.connect(str(self._upstream_unix_path))
+            if not self._add_socket(upstream):
+                return
+            upstream.settimeout(15)
+            upstream.sendall(request_headers)
+            upstream.shutdown(socket.SHUT_WR)
+            response_headers, response_remainder = self._read_headers(upstream)
+            if not response_headers:
+                return
+            if has_http_header(response_headers, b"set-cookie") \
+                    or has_http_header(response_headers, b"set-cookie2"):
+                self._send_error(client, 502, "Bad Gateway")
+                return
+            client.sendall(response_headers)
+            if response_remainder:
+                client.sendall(response_remainder)
+            while True:
+                data = upstream.recv(65536)
+                if not data:
+                    break
+                client.sendall(data)
+        except (HarnessError, OSError):
+            # Do not log browser request bodies or any cookie values.
+            return
+        finally:
+            if upstream is not None:
+                self._remove_socket(upstream)
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            self._remove_socket(client)
             try:
                 client.close()
             except OSError:
@@ -1776,6 +2048,8 @@ def result_gates(
                 if gate in VERIFIED_BROWSER_GATES and gate in passed_ids
                 else "host HTTPS listener and isolated relay were ready; no Android request was recorded"
                 if gate in VERIFIED_ANDROID_PROBE_GATES and gate in passed_ids
+                else "loopback HTTP listener and isolated relay were ready; no Android request was recorded"
+                if gate in VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES and gate in passed_ids
                 else "verified after guest stop/start without a browser session in public mode"
                 if public_reader and gate in VERIFIED_RESTART_GATES and gate in passed_ids
                 else "verified after guest stop/start with the same browser session"
@@ -1839,6 +2113,13 @@ def launch_guest(command: list[str], uhyve: Path, serial: Path,
 
 
 def validate_android_probe_args(args: argparse.Namespace) -> None:
+    if args.android_public_http_probe:
+        require(args.android_peer_ip is None and args.android_cert is None and args.android_key is None,
+                "Android public HTTP probe does not use peer or TLS certificate options")
+        require(args.android_probe_seconds is not None,
+                "--android-public-http-probe requires an explicit --android-probe-seconds value")
+        validate_android_probe_duration(args.android_probe_seconds)
+        return
     if not args.android_print_probe:
         require(args.android_peer_ip is None and args.android_cert is None and args.android_key is None,
                 "Android probe peer/certificate options require --android-print-probe")
@@ -1847,6 +2128,8 @@ def validate_android_probe_args(args: argparse.Namespace) -> None:
             "--android-print-probe cannot be combined with --browser-secure-cookie")
     require(args.android_peer_ip is not None and args.android_cert is not None and args.android_key is not None,
             "--android-print-probe requires --android-peer-ip, --android-cert, and --android-key")
+    if args.android_probe_seconds is None:
+        args.android_probe_seconds = 180
     validate_android_probe_duration(args.android_probe_seconds)
 
 
@@ -1855,6 +2138,13 @@ def validate_mode_options(args: argparse.Namespace) -> None:
             "--public-reader cannot be combined with the invitation-backed --browser-secure-cookie probe")
     require(not (args.public_reader and args.android_print_probe),
             "--public-reader cannot be combined with the invitation-backed --android-print-probe")
+    if args.android_public_http_probe:
+        require(args.public_reader,
+                "--android-public-http-probe requires --public-reader")
+        require(not args.android_print_probe,
+                "--android-public-http-probe cannot be combined with --android-print-probe")
+        require(not args.browser_secure_cookie,
+                "--android-public-http-probe cannot be combined with --browser-secure-cookie")
 
 
 def android_probe_host_config(args: argparse.Namespace) -> tuple[str, str, Path, Path]:
@@ -1957,6 +2247,49 @@ def run_android_probe_parent(args: argparse.Namespace, unshare: str) -> int:
                     )
 
 
+def run_android_public_http_probe_parent(args: argparse.Namespace, unshare: str) -> int:
+    temp_root = private_temp_root(args.temp_root)
+    with tempfile.TemporaryDirectory(
+        prefix="reader-hermit-android-public-http-probe-", dir=temp_root
+    ) as temporary:
+        probe_dir = Path(temporary)
+        os.chmod(probe_dir, 0o700)
+        uds_path = probe_dir / "guest.sock"
+        ready_path = probe_dir / "ready"
+        child_env = clean_env({
+            "READER_HERMIT_E2E_NETNS": "1",
+            ANDROID_PUBLIC_HTTP_UDS_ENV: str(uds_path),
+            ANDROID_PUBLIC_HTTP_READY_ENV: str(ready_path),
+        })
+        command = [unshare, "--net", "--", sys.executable,
+                   str(Path(__file__).resolve()), *sys.argv[1:]]
+        proxy = LoopbackHttpProbeProxy(uds_path)
+        process: subprocess.Popen[bytes] | None = None
+        with proxy:
+            try:
+                process = subprocess.Popen(
+                    command, env=child_env, stdin=subprocess.DEVNULL, start_new_session=True
+                )
+            except OSError as error:
+                raise HarnessError("could not start the isolated Android public HTTP probe") from error
+            try:
+                wait_for_android_probe_ready(process, ready_path, args.timeout)
+                print(
+                    "Android public HTTP probe URL: "
+                    f"http://{ANDROID_PUBLIC_HTTP_BIND_HOST}:{proxy.port}/reader/"
+                )
+                print(f"Loopback-only Debian listener port: {proxy.port}")
+                print(f"Guest hold window: {args.android_probe_seconds} seconds")
+                return process.wait()
+            finally:
+                if process is not None and process.poll() is None:
+                    stop_process_group(
+                        process,
+                        interrupt_timeout=ANDROID_PROBE_CHILD_GRACE_SECONDS,
+                        terminate_timeout=ANDROID_PROBE_CHILD_GRACE_SECONDS,
+                    )
+
+
 def run_boot(args: argparse.Namespace) -> int:
     validate_ack(args.ack_lab)
     require(os.geteuid() == 0, "isolated Uhyve acceptance requires root for a private network namespace")
@@ -1979,6 +2312,8 @@ def run_boot(args: argparse.Namespace) -> int:
     if os.environ.get("READER_HERMIT_E2E_NETNS") != "1":
         unshare = shutil.which("unshare")
         require(unshare is not None, "util-linux unshare is required for isolation")
+        if args.android_public_http_probe:
+            return run_android_public_http_probe_parent(args, unshare)
         if args.android_print_probe:
             return run_android_probe_parent(args, unshare)
         child_values = {"READER_HERMIT_E2E_NETNS": "1"}
@@ -2018,6 +2353,19 @@ def run_boot(args: argparse.Namespace) -> int:
             require(browser_invite is not None,
                     "Android probe requires its disposable browser invitation")
             write_private_android_invite(browser_invite, Path(android_invite))
+        android_public_http_uds = (
+            os.environ.get(ANDROID_PUBLIC_HTTP_UDS_ENV)
+            if args.android_public_http_probe else None
+        )
+        android_public_http_ready = (
+            os.environ.get(ANDROID_PUBLIC_HTTP_READY_ENV)
+            if args.android_public_http_probe else None
+        )
+        if args.android_public_http_probe:
+            require(android_public_http_uds is not None and android_public_http_ready is not None,
+                    "Android public HTTP probe requires its private loopback relay")
+            require(args.public_reader,
+                    "Android public HTTP probe requires public Reader mode")
         # Hermit Uhyve cannot mkdir through the guest mapping. The host-side
         # fixture must provision nested durable parents before the first boot.
         required_state_dirs = (
@@ -2071,6 +2419,21 @@ def run_boot(args: argparse.Namespace) -> int:
                     "tailnet HTTPS listener was relayed through a private Unix socket",
                     "fresh invitation was stored in private temporary state for optional manual use",
                     "the harness did not automatically open or save an Android print preview",
+                ))
+            elif args.android_public_http_probe:
+                http_checks.extend(verify_public_reader_access())
+                with UnixSocketGuestRelay(Path(android_public_http_uds)):
+                    mark_android_probe_ready(Path(android_public_http_ready))
+                    time.sleep(args.android_probe_seconds)
+                    require(process.poll() is None,
+                            "Hermit guest stopped during the Android public HTTP probe window")
+                passed_gates.update(VERIFIED_PUBLIC_HTTP_GATES)
+                passed_gates.update(VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES)
+                http_checks.extend((
+                    "public Reader reads passed without a browser invitation or cookie",
+                    "loopback-only HTTP bridge was relayed through a private Unix socket",
+                    "the bridge rejected request cookies and upstream Set-Cookie headers",
+                    "the harness did not invoke ADB or automatically open the Android browser",
                 ))
             else:
                 if args.public_reader:
@@ -2126,12 +2489,16 @@ def run_boot(args: argparse.Namespace) -> int:
 
     report = {
         "schema": (
+            "reader-hermit-e2e-android-public-http-probe/v1" if args.android_public_http_probe
+            else
             "reader-hermit-e2e-android-print-probe/v1" if args.android_print_probe
             else "reader-hermit-e2e-public-reader/v1" if args.public_reader
             else "reader-hermit-e2e-browser/v1" if args.browser_secure_cookie
             else "reader-hermit-e2e-http/v1"
         ),
         "result": (
+            "android_public_http_probe_ready" if args.android_public_http_probe
+            else
             "android_print_probe_ready" if args.android_print_probe
             else "public_reader_smoke_pass" if args.public_reader
             else "http_and_browser_smoke_pass" if args.browser_secure_cookie
@@ -2160,7 +2527,7 @@ def run_boot(args: argparse.Namespace) -> int:
         "fresh_test_state": True,
         "checks_passed": [
             "fresh disposable broker and test invitation state created",
-            *([] if args.android_print_probe else [
+            *([] if args.android_print_probe or args.android_public_http_probe else [
                 "the same disposable state directory was used for both guest boots",
             ]),
             *(["public-reader mode created no browser invitation and sent no cookie"]
@@ -2169,7 +2536,9 @@ def run_boot(args: argparse.Namespace) -> int:
             "Hermit verified the pinned read-only catalog and opened its HTTP-only listener",
             "isolated network namespace had no default route before or after TAP setup",
             *http_checks,
-            ("guest remained alive for the bounded Android print-probe window"
+            ("guest remained alive for the bounded Android public HTTP probe window"
+             if args.android_public_http_probe
+             else "guest remained alive for the bounded Android print-probe window"
              if args.android_print_probe
              else "guest remained running through the configured stability interval after each boot"),
             "only the supplied Hermit Uhyve runner was launched; no Asterinas or host renderer fallback was invoked",
@@ -2224,13 +2593,15 @@ def parser() -> argparse.ArgumentParser:
                          help="installed Google Chrome executable (requires --browser-secure-cookie)")
     command.add_argument("--android-print-probe", action="store_true",
                          help="hold a fresh isolated guest for a bounded tailnet-only Android session")
+    command.add_argument("--android-public-http-probe", action="store_true",
+                         help="with --public-reader, hold a guest behind a loopback-only HTTP bridge")
     command.add_argument("--android-peer-ip", help="exact online Windows/API36 Tailscale IPv4 peer")
     command.add_argument("--android-cert", type=Path,
                          help="existing Tailscale HTTPS certificate for the local MagicDNS name")
     command.add_argument("--android-key", type=Path,
                          help="existing private Tailscale HTTPS key (mode 0600)")
-    command.add_argument("--android-probe-seconds", type=int, default=180,
-                         help="maximum fresh Android probe window in seconds (30–600)")
+    command.add_argument("--android-probe-seconds", type=int,
+                         help="bounded Android probe window in seconds (30–600)")
     command.add_argument("--memory", default="512MiB")
     command.add_argument("--cpus", type=int, default=1)
     return command
@@ -2239,7 +2610,7 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     graceful_probe_child = (
-        args.android_print_probe
+        (args.android_print_probe or args.android_public_http_probe)
         and os.environ.get("READER_HERMIT_E2E_NETNS") == "1"
     )
     previous_sigterm_handler = None

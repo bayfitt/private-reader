@@ -12,15 +12,17 @@ private proxy. The guest includes the browser API and PDF renderer. Keep the
 operator console, invitation management, and APK downloads on their existing
 private services.
 
-The current source requires browser invitation redemption and logout to carry
-an HTTPS Origin and the header
+The invitation-backed browser-session flow requires browser invitation
+redemption and logout to carry an HTTPS Origin and the header
 X-Private-Reader-Request: same-origin. If Sec-Fetch-Site is present, it must
 be same-origin. Logout also requires a JSON empty object. The guest returns no
 CORS allow headers, so a browser cross-origin fetch using the required custom
 header fails preflight. The HTTPS proxy must preserve the Origin, Fetch
 Metadata, and custom request headers and must not add CORS allow headers.
-Verify this behavior through the exact proxy before accepting a deployed
-candidate.
+The later `--public-reader` candidate exempts only its closed, read-only GET
+routes from browser invitation redemption. State-changing browser operations
+still require the invitation-backed same-origin contract. Verify both modes
+through the exact proxy before accepting a deployed candidate.
 
 The PWA regression fixture covers continuous layout, Hebrew/transliteration
 pairing, English fitting, print controls, and page-bottom commentary layout
@@ -52,9 +54,12 @@ the PWA checks one-to-one words, paired rows, and baselines, but exact line-star
 alignment on a real passage remains unverified. The PWA's selected linked
 commentary footer is a separate print contract from Android's source footnotes.
 
-## Current evidence and open gates
+## Earlier baseline evidence (source 3f169f5)
 
-The current checkout is at source `3f169f5`. Its refreshed Hermit guest
+This section records the pre-public-reader baseline. The dated candidate
+sections below supersede its source revision and guest smoke status.
+
+That baseline checkout was at source `3f169f5`. Its refreshed Hermit guest
 passed the isolated Uhyve E2E harness against a read-only snapshot with 3,940
 shards and fresh disposable broker, invitation, and session state. The result
 was `http_and_browser_smoke_pass`: five gates passed, one not applicable, and
@@ -149,14 +154,12 @@ Generated guest binaries and the temporary Cargo target were removed after
 the source was pushed, so deployment must rebuild from the recorded source
 commit and record its artifact digests privately.
 
-This access mode is not active on the current live route. The loaded
-`reader-hermit-pilot-guest.service` does not pass `--public-reader`, and a
-no-cookie session-status GET through the direct tailnet `:29443` route returned
-401. The default HTTPS PWA paths currently proxy through that second Serve
-listener. Since Tailscale Serve replaces `X-Forwarded-For` at each proxy hop,
-clients on the default two-hop path may share a rate-limit bucket. Rehearse a
-single-hop route before treating the per-client limits as effective for the
-default endpoint. No live route or guest was changed for this candidate.
+At the time of this candidate update, public mode was not active on the live
+route. The loaded `reader-hermit-pilot-guest.service` did not pass
+`--public-reader`, and a no-cookie session-status GET through the direct
+tailnet `:29443` route returned 401. The default HTTPS PWA paths proxied
+through that second Serve listener, where clients could share a rate-limit
+bucket. The later no-invite activation below supersedes this status.
 
 The isolated Uhyve no-invite smoke, PWA browser test against the public-mode
 guest, Android PWA use, and real print-preview acceptance remain open. The
@@ -177,23 +180,20 @@ local and emulator use, it also accepts HTTP only for `localhost`,
 Missing request markers or cross-site Fetch Metadata still fail closed, and
 browser invitation exchange remains HTTPS-only. The Rust browser HTTP suite
 passes 20/20 focused tests. The no-invite E2E harness contract suite passes
-56/56 mocked tests, including anonymous config, catalog, library pins, work
-metadata, passage, same-origin print validation, and post-restart reads. These
-contract tests do not prove a real Hermit guest or browser print preview.
+65 tests with one KVM-only test skipped, including anonymous config, catalog,
+library pins, work metadata, passage, same-origin print validation, rate
+limiting, and the loopback HTTP bridge contract. These contract tests do not
+prove a real Tailscale route or successful browser print output.
 The PWA layout/print fixture also passed its paired-text, compression, control,
 and commentary-footer checks; it stubs `window.print()` and creates no PDF.
 
-The active Tailscale Serve root route is still tailnet-only and remains
-invite-gated; no guest or route was changed. The default `:443` table is
-missing `/library-data.js`, which the PWA fetches from `location.origin` to
-bootstrap the catalog. The unmatched request falls through to v9 instead of
-the public candidate. Route the PWA's Reader prefixes, including
-`/library-data.js`, directly to the pilot socket before cutover. The current
-two-hop `:443` to `:29443` route may collapse client IPs for rate limiting;
-direct proxying to the pilot socket is the proposed fix, pending a guest-side
-two-client verification. At the time of this note, the isolated guest smoke
-and emulator pass remained open because candidate guest/admin/mint artifacts
-were not yet available.
+At the time of this note, the active Tailscale Serve root route was still
+invite-gated and its route table omitted `/library-data.js`, which the PWA
+fetches from `location.origin` to bootstrap the catalog. The unmatched request
+fell through to v9 instead of the public candidate. The two-hop `:443` to
+`:29443` route could collapse client IPs for rate limiting. The later
+activation section below records how the Reader paths were routed directly to
+the pilot socket and verified through two tailnet clients.
 
 ## 2026-12-30 isolated public-reader guest smoke
 
@@ -212,11 +212,66 @@ This is isolated HTTP smoke evidence, not a live route cutover. One synthetic
 forwarded client exceeded its request burst and received HTTP 429 with a
 positive `Retry-After`; a second synthetic forwarded address retained its own
 bucket and received 204. This verifies the guest's trusted-proxy rate-limit
-path, but not client identity through the live Tailscale Serve route. The
-current Tailscale `:443` route remains invite-gated, still omits
-`/library-data.js`, and may collapse per-client identity through its second
-Serve hop. Android emulator UI and real browser print preview remain unrun.
-Twenty other production acceptance gates remain unrun.
+path. At the time of this smoke, client identity through the live Tailscale
+Serve route was still unverified. A later API 36 Android emulator check
+loaded the PWA through the temporary loopback-only HTTP bridge without a
+browser invitation or cookie.
+The Shabbat 2a print action stopped before invoking the browser print dialog
+because at least one verse had no complete one-to-one Hebrew/transliteration
+word map; it included no passage text. No PDF was saved. The selected section
+had no pinned commentary source, so page-bottom commentary pagination was not
+verified. The direct Tailscale route and per-client identity through that
+route remained unverified at this point; 22 automated production acceptance
+gates remained unrun.
+
+## 2026-12-30 Android public PWA emulator check
+
+Chrome on an API 36 Android emulator opened the public-reader PWA over a
+temporary loopback-only HTTP bridge. The PWA returned public session status
+without a cookie and loaded the pinned library. The reader opened Talmud,
+Bavli, Seder Moed, Shabbat, and Shabbat 2a. Its reading menu exposed font-size
+controls, commentary-at-page-bottom settings, Print / Save PDF, and print
+settings while the reading view kept its toolbar hidden until the controls
+were opened.
+
+Pressing Print / Save PDF for Shabbat 2a failed closed because its data lacked
+a complete one-to-one Hebrew/transliteration word map. The warning stated
+that no passage text would be included. The system print preview did not open
+and no PDF was produced. This verifies the invalid-pair safety check, not a
+successful Shabbos print. The test guest had no public egress and used fresh
+disposable state. No live service or Tailscale route changed.
+
+## 2026-12-30 no-invite tailnet activation
+
+The public-reader candidate is now active on the Hermit pilot. It uses the
+candidate guest and the v21 immutable snapshot that passed the isolated public
+smoke and loaded the PWA install assets. An isolated run with the older v20
+snapshot failed because that snapshot returned 404 for the PWA's 512px
+install icon; the older snapshot was not activated. The existing pilot state
+was backed up after a clean guest stop, and the candidate started against the
+same HSM3 registry layout.
+
+The primary tailnet HTTPS route now sends the Reader root and its requests
+directly to the pilot socket in one Serve hop. This makes the PWA shell,
+`/library-data.js`, catalog, session, print, and reader-data requests use the
+same backend and preserve the forwarded client address for the guest limiter.
+The separate direct pilot port remains available. Other Tailscale Serve
+handlers were preserved. No Funnel, public internet listener, or router
+forwarding was added.
+
+The no-cookie session request returned 204, and the PWA shell, install icon,
+library data, and pinned-library data returned 200. The guest limiter returned
+429 with `Retry-After: 1` after one client exhausted its current bucket. A
+second tailnet client then received 204 while the first remained throttled,
+verifying distinct-client buckets through the primary route. Chrome on the
+API 36 Android emulator opened the primary route without an invitation and
+loaded Shabbat 2a.
+
+Print remains blocked for Shabbat 2a: the PWA detected an incomplete
+one-to-one Hebrew/transliteration word map, stopped before opening print
+preview, and included no passage text in a PDF. No successful Shabbos PDF or
+page-bottom commentary pagination has been verified. The broader production
+acceptance gates listed above remain open.
 
 ## Private change record
 

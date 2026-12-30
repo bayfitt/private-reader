@@ -2,7 +2,9 @@
 
 [Download the Android app](https://github.com/bayfitt/private-reader/releases/latest/download/Private-Reader.apk) · [Release notes and checksum](https://github.com/bayfitt/private-reader/releases/latest) · [Verification report](docs/verification.md)
 
-Private Reader displays Hebrew, English and optional transliteration side by side. It reads from a private library, renders text in Rust and can send pages to Android’s print dialog as a PDF. You need an invitation from the library owner to connect.
+Private Reader displays Hebrew, English and optional transliteration side by side. It reads from a private library, renders text in Rust and can send pages to Android’s print dialog as a PDF.
+
+The native Android enrollment flow uses a signed invitation. The hosted Hermit PWA can run in `--public-reader` mode, which allows read-only access without an invitation to clients that can reach its tailnet route. Operator and state-changing routes remain protected.
 
 ## Start reading
 

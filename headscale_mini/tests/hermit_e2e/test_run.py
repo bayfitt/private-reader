@@ -793,6 +793,72 @@ class HarnessSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(run.HarnessError, "between 30 and 600"):
             run.validate_android_probe_duration(601)
 
+    def test_android_public_http_probe_requires_public_mode_and_bounded_window(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        ordinary = run.parser().parse_args(argv)
+        self.assertFalse(ordinary.android_public_http_probe)
+        run.validate_android_probe_args(ordinary)
+
+        android = run.parser().parse_args(argv + [
+            "--public-reader",
+            "--android-public-http-probe",
+            "--android-probe-seconds", "30",
+        ])
+        self.assertTrue(android.android_public_http_probe)
+        self.assertTrue(android.public_reader)
+        self.assertIsNone(android.android_peer_ip)
+        self.assertIsNone(android.android_cert)
+        self.assertIsNone(android.android_key)
+        run.validate_android_probe_args(android)
+        run.validate_mode_options(android)
+
+        missing_window = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-http-probe",
+        ])
+        with self.assertRaisesRegex(run.HarnessError, "explicit --android-probe-seconds"):
+            run.validate_android_probe_args(missing_window)
+
+        no_public = run.parser().parse_args(argv + [
+            "--android-public-http-probe", "--android-probe-seconds", "30",
+        ])
+        run.validate_android_probe_args(no_public)
+        with self.assertRaisesRegex(run.HarnessError, "requires --public-reader"):
+            run.validate_mode_options(no_public)
+
+        tls_inputs = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-http-probe",
+            "--android-peer-ip", "100.64.0.11",
+        ])
+        with self.assertRaisesRegex(run.HarnessError, "does not use peer or TLS"):
+            run.validate_android_probe_args(tls_inputs)
+
+        for seconds in (29, 601):
+            with self.subTest(seconds=seconds):
+                invalid_window = run.parser().parse_args(argv + [
+                    "--public-reader", "--android-public-http-probe",
+                    "--android-probe-seconds", str(seconds),
+                ])
+                with self.assertRaisesRegex(run.HarnessError, "between 30 and 600"):
+                    run.validate_android_probe_args(invalid_window)
+
+        conflicting = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-http-probe", "--android-print-probe",
+            "--android-probe-seconds", "30",
+        ])
+        run.validate_android_probe_args(conflicting)
+        with self.assertRaisesRegex(run.HarnessError, "cannot be combined"):
+            run.validate_mode_options(conflicting)
+
     def test_android_probe_fails_closed_on_missing_or_offline_tailnet_peer(self) -> None:
         status = '''{"Self":{"DNSName":"reader-node.example.ts.net.","TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::10"]},"Peer":{"node":{"DNSName":"reader-peer.example.ts.net.","TailscaleIPs":["100.64.0.11","fd7a:115c:a1e0::11"],"Online":true}}}'''
         self.assertEqual(
@@ -868,6 +934,7 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertEqual(provenance["mode_flags"], {
             "browser_secure_cookie": False,
             "android_print_probe": True,
+            "android_public_http_probe": False,
             "public_reader": False,
         })
         self.assertEqual(set(provenance), {"source_sha256", "mode_flags"})
@@ -879,6 +946,20 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertEqual(gates["pdf-rendering-parity"]["status"], "not_run")
         self.assertIn("Android emulator UI and print preview are not automatically verified",
                       gates["android-emulator"]["reason"])
+
+    def test_android_public_http_probe_gate_does_not_claim_emulator_success(self) -> None:
+        gates = {
+            item["id"]: item
+            for item in run.result_gates(
+                run.VERIFIED_PUBLIC_HTTP_GATES | run.VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES,
+                public_reader=True,
+            )
+        }
+        self.assertEqual(gates["android-public-http-probe-listener"]["status"], "passed")
+        self.assertIn("no Android request was recorded",
+                      gates["android-public-http-probe-listener"]["reason"])
+        self.assertEqual(gates["android-emulator"]["status"], "not_run")
+        self.assertEqual(gates["android-print-probe-listener"]["status"], "not_run")
 
     def test_android_proxy_binds_requested_host_and_uses_private_unix_upstream(self) -> None:
         with mock.patch.object(run.ssl, "SSLContext"):
@@ -929,6 +1010,146 @@ class HarnessSafetyTests(unittest.TestCase):
         with proxy:
             with socket.create_connection((proxy.bind_host, proxy.port), timeout=1):
                 self.assertTrue(dispatched.wait(timeout=1))
+
+    def test_android_public_http_proxy_binds_only_loopback(self) -> None:
+        proxy = run.LoopbackHttpProbeProxy(Path("/private/probe/guest.sock"))
+        with proxy:
+            self.assertEqual(proxy.bind_host, "127.0.0.1")
+            self.assertEqual(proxy._listener.getsockname()[0], "127.0.0.1")
+            self.assertTrue(run.is_loopback_http_authority(f"127.0.0.1:{proxy.port}".encode()))
+            self.assertTrue(run.is_loopback_http_authority(b"localhost:8080"))
+            self.assertTrue(run.is_loopback_http_authority(b"[::1]:8080"))
+            self.assertFalse(run.is_loopback_http_authority(b"0.0.0.0:8080"))
+            self.assertFalse(run.is_loopback_http_authority(b"100.64.0.10:8080"))
+
+    def test_android_public_http_proxy_forwards_without_cookies_and_preserves_loopback_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            relay_path = Path(temporary) / "guest.sock"
+            relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            relay.bind(str(relay_path))
+            relay.listen(1)
+            received: list[bytes] = []
+            completed = threading.Event()
+            response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+
+            def serve_guest() -> None:
+                try:
+                    guest, _address = relay.accept()
+                    with guest:
+                        guest.settimeout(2)
+                        data = bytearray()
+                        while b"\r\n\r\n" not in data:
+                            chunk = guest.recv(4096)
+                            if not chunk:
+                                break
+                            data.extend(chunk)
+                        received.append(bytes(data))
+                        guest.sendall(response)
+                finally:
+                    relay.close()
+                    completed.set()
+
+            server = threading.Thread(target=serve_guest, daemon=True)
+            server.start()
+            proxy = run.LoopbackHttpProbeProxy(relay_path)
+            with proxy:
+                request = (
+                    f"GET /reader/ HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy.port}\r\n"
+                    f"Origin: http://127.0.0.1:{proxy.port}\r\n"
+                    "X-Private-Reader-Request: same-origin\r\n"
+                    "Sec-Fetch-Site: same-origin\r\n\r\n"
+                ).encode("ascii")
+                with socket.create_connection((proxy.bind_host, proxy.port), timeout=2) as client:
+                    client.settimeout(2)
+                    client.sendall(request)
+                    response_bytes = bytearray()
+                    while True:
+                        chunk = client.recv(4096)
+                        if not chunk:
+                            break
+                        response_bytes.extend(chunk)
+            server.join(timeout=2)
+            self.assertTrue(completed.is_set())
+            self.assertEqual(len(received), 1)
+            self.assertIn(b"Host: 127.0.0.1:", received[0])
+            self.assertIn(b"Origin: http://127.0.0.1:", received[0])
+            self.assertNotIn(b"Cookie:", received[0])
+            self.assertTrue(response_bytes.startswith(b"HTTP/1.1 200 OK\r\n"))
+            self.assertTrue(response_bytes.endswith(b"ok"))
+
+    def test_android_public_http_proxy_rejects_request_and_response_cookies(self) -> None:
+        proxy = run.LoopbackHttpProbeProxy(Path("/missing/probe/guest.sock"))
+        with proxy:
+            cookie_request = (
+                f"GET /reader/ HTTP/1.1\r\nHost: 127.0.0.1:{proxy.port}\r\n"
+                "Cookie: private_reader_session=should-not-forward\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection((proxy.bind_host, proxy.port), timeout=2) as client:
+                client.settimeout(2)
+                client.sendall(cookie_request)
+                rejected = client.recv(4096)
+            self.assertTrue(rejected.startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+            self.assertNotIn(b"should-not-forward", rejected)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            relay_path = Path(temporary) / "guest.sock"
+            relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            relay.bind(str(relay_path))
+            relay.listen(1)
+
+            def send_cookie_response() -> None:
+                guest, _address = relay.accept()
+                with guest:
+                    guest.settimeout(2)
+                    request_data = bytearray()
+                    while b"\r\n\r\n" not in request_data:
+                        chunk = guest.recv(4096)
+                        if not chunk:
+                            break
+                        request_data.extend(chunk)
+                    guest.sendall(
+                        b"HTTP/1.1 200 OK\r\nSet-Cookie: leaked=1\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                relay.close()
+
+            server = threading.Thread(target=send_cookie_response, daemon=True)
+            server.start()
+            proxy = run.LoopbackHttpProbeProxy(relay_path)
+            with proxy:
+                request = (
+                    f"GET /reader/ HTTP/1.1\r\nHost: 127.0.0.1:{proxy.port}\r\n\r\n"
+                ).encode("ascii")
+                with socket.create_connection((proxy.bind_host, proxy.port), timeout=2) as client:
+                    client.settimeout(2)
+                    client.sendall(request)
+                    rejected = client.recv(4096)
+            server.join(timeout=2)
+            self.assertTrue(rejected.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"))
+            self.assertNotIn(b"Set-Cookie", rejected)
+
+    def test_android_public_http_proxy_shutdown_closes_listener_and_active_clients(self) -> None:
+        proxy = run.LoopbackHttpProbeProxy(Path("/missing/probe/guest.sock"))
+        with proxy:
+            port = proxy.port
+            client = socket.create_connection((proxy.bind_host, port), timeout=2)
+            client.settimeout(2)
+            client.sendall(b"GET /reader/ HTTP/1.1\r\n")
+            deadline = time.monotonic() + 1
+            while not proxy._workers and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(proxy._workers)
+        try:
+            self.assertIn(client.recv(1), (b"",))
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            client.close()
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=0.2)
+        self.assertFalse(proxy._thread.is_alive())
+        self.assertFalse(proxy._workers)
 
     def test_unix_relay_accepts_only_root_peer_credentials(self) -> None:
         class CredentialSocket:
