@@ -859,6 +859,71 @@ class HarnessSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(run.HarnessError, "cannot be combined"):
             run.validate_mode_options(conflicting)
 
+    def test_android_public_https_probe_requires_public_mode_tailnet_peer_and_bounded_window(self) -> None:
+        argv = [
+            "--guest", "guest",
+            "--runner", "runner",
+            "--admin", "admin",
+            "--mint", "mint",
+            "--uhyve", "uhyve",
+            "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64,
+            "--result-dir", "result",
+            "--ack-lab", run.ACK,
+        ]
+        ordinary = run.parser().parse_args(argv)
+        self.assertFalse(ordinary.android_public_https_probe)
+
+        missing_peer = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-https-probe",
+            "--android-probe-seconds", "30",
+        ])
+        with self.assertRaisesRegex(run.HarnessError, "requires --android-peer-ip"):
+            run.validate_android_probe_args(missing_peer)
+
+        android = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-https-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt",
+            "--android-key", "tailscale.key",
+            "--android-probe-seconds", "30",
+        ])
+        self.assertTrue(android.android_public_https_probe)
+        self.assertTrue(android.public_reader)
+        run.validate_android_probe_args(android)
+        run.validate_mode_options(android)
+
+        missing_window = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-https-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt", "--android-key", "tailscale.key",
+        ])
+        with self.assertRaisesRegex(run.HarnessError, "explicit --android-probe-seconds"):
+            run.validate_android_probe_args(missing_window)
+
+        no_public = run.parser().parse_args(argv + [
+            "--android-public-https-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt", "--android-key", "tailscale.key",
+            "--android-probe-seconds", "30",
+        ])
+        run.validate_android_probe_args(no_public)
+        with self.assertRaisesRegex(run.HarnessError, "requires --public-reader"):
+            run.validate_mode_options(no_public)
+
+        with self.assertRaisesRegex(run.HarnessError, "between 30 and 600"):
+            run.validate_android_probe_duration(601)
+
+        conflicting = run.parser().parse_args(argv + [
+            "--public-reader", "--android-public-https-probe", "--android-print-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "tailscale.crt", "--android-key", "tailscale.key",
+            "--android-probe-seconds", "30",
+        ])
+        run.validate_android_probe_args(conflicting)
+        with self.assertRaisesRegex(run.HarnessError, "cannot be combined"):
+            run.validate_mode_options(conflicting)
+
     def test_android_probe_fails_closed_on_missing_or_offline_tailnet_peer(self) -> None:
         status = '''{"Self":{"DNSName":"reader-node.example.ts.net.","TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::10"]},"Peer":{"node":{"DNSName":"reader-peer.example.ts.net.","TailscaleIPs":["100.64.0.11","fd7a:115c:a1e0::11"],"Online":true}}}'''
         self.assertEqual(
@@ -935,7 +1000,29 @@ class HarnessSafetyTests(unittest.TestCase):
             "browser_secure_cookie": False,
             "android_print_probe": True,
             "android_public_http_probe": False,
+            "android_public_https_probe": False,
             "public_reader": False,
+        })
+        self.assertEqual(set(provenance), {"source_sha256", "mode_flags"})
+
+    def test_public_https_runner_provenance_marks_public_mode_without_peer_or_key(self) -> None:
+        args = run.parser().parse_args([
+            "--guest", "guest", "--runner", "runner", "--admin", "admin",
+            "--mint", "mint", "--uhyve", "uhyve", "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64, "--result-dir", "result", "--ack-lab", run.ACK,
+            "--public-reader", "--android-public-https-probe",
+            "--android-peer-ip", "100.64.0.11",
+            "--android-cert", "private-tailscale.crt", "--android-key", "private-tailscale.key",
+            "--android-probe-seconds", "30",
+        ])
+        provenance = run.runner_provenance(args)
+        self.assertRegex(provenance["source_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(provenance["mode_flags"], {
+            "browser_secure_cookie": False,
+            "android_print_probe": False,
+            "android_public_http_probe": False,
+            "android_public_https_probe": True,
+            "public_reader": True,
         })
         self.assertEqual(set(provenance), {"source_sha256", "mode_flags"})
 
@@ -961,6 +1048,19 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertEqual(gates["android-emulator"]["status"], "not_run")
         self.assertEqual(gates["android-print-probe-listener"]["status"], "not_run")
 
+    def test_android_public_https_probe_gate_does_not_claim_emulator_success(self) -> None:
+        gates = {
+            item["id"]: item
+            for item in run.result_gates(
+                run.VERIFIED_PUBLIC_HTTP_GATES | run.VERIFIED_ANDROID_PUBLIC_HTTPS_PROBE_GATES,
+                public_reader=True,
+            )
+        }
+        self.assertEqual(gates["android-public-https-probe-listener"]["status"], "passed")
+        self.assertIn("filtered to one Android peer", gates["android-public-https-probe-listener"]["reason"])
+        self.assertEqual(gates["android-emulator"]["status"], "not_run")
+        self.assertEqual(gates["android-print-probe-listener"]["status"], "not_run")
+
     def test_android_proxy_binds_requested_host_and_uses_private_unix_upstream(self) -> None:
         with mock.patch.object(run.ssl, "SSLContext"):
             relay = Path("/private/probe/guest.sock")
@@ -973,6 +1073,103 @@ class HarnessSafetyTests(unittest.TestCase):
             self.assertEqual(proxy.bind_host, "127.0.0.1")
             self.assertEqual(proxy._expected_peer_ip, "127.0.0.2")
             self.assertEqual(proxy._upstream_unix_path, relay)
+
+    def test_android_public_https_proxy_requires_exact_magicdns_host_and_rejects_cookies(self) -> None:
+        with mock.patch.object(run.ssl, "SSLContext"):
+            proxy = run.LoopbackTlsProbeProxy(
+                Path("unused.crt"), Path("unused.key"), None,
+                bind_host="127.0.0.1", expected_peer_ip="127.0.0.2",
+                upstream_unix_path=Path("/private/probe/guest.sock"),
+                anonymous_public_reader=True,
+                external_host_name="reader-node.example.ts.net",
+            )
+        with proxy:
+            self.assertEqual(proxy._expected_peer_ip, "127.0.0.2")
+            self.assertTrue(proxy._anonymous_public_reader)
+            self.assertEqual(
+                proxy._expected_host_header,
+                f"reader-node.example.ts.net:{proxy.port}".encode("ascii"),
+            )
+            self.assertFalse(run.has_http_header(
+                b"GET /reader/ HTTP/1.1\r\nHost: reader-node.example.ts.net:12345\r\n\r\n",
+                b"cookie",
+            ))
+            self.assertTrue(run.has_http_header(
+                b"GET /reader/ HTTP/1.1\r\nCookie: private_reader_session=x\r\n\r\n",
+                b"cookie",
+            ))
+            self.assertTrue(run.has_http_header(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: session=x\r\n\r\n", b"set-cookie"
+            ))
+            anonymous_request = run.without_http_header(
+                b"GET /reader/ HTTP/1.1\r\nHost: reader-node.example.ts.net:12345\r\n"
+                b"Cookie: old_reader_session=private\r\nAccept: text/html\r\n\r\n",
+                b"cookie",
+            )
+            self.assertNotIn(b"Cookie:", anonymous_request)
+            self.assertIn(b"Accept: text/html", anonymous_request)
+
+    def test_android_public_https_proxy_strips_request_cookies_and_rejects_set_cookie_response(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            relay_path = Path(temporary) / "guest.sock"
+            relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            relay.bind(str(relay_path))
+            relay.listen(1)
+            received: list[bytes] = []
+            completed = threading.Event()
+
+            def serve_guest() -> None:
+                try:
+                    guest, _address = relay.accept()
+                    with guest:
+                        guest.settimeout(2)
+                        data = bytearray()
+                        while b"\r\n\r\n" not in data:
+                            chunk = guest.recv(4096)
+                            if not chunk:
+                                break
+                            data.extend(chunk)
+                        received.append(bytes(data))
+                        guest.sendall(
+                            b"HTTP/1.1 200 OK\r\nSet-Cookie: guest=private\r\n"
+                            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                finally:
+                    relay.close()
+                    completed.set()
+
+            server = threading.Thread(target=serve_guest, daemon=True)
+            server.start()
+            with mock.patch.object(run.ssl, "SSLContext") as context_type:
+                context_type.return_value.wrap_socket.side_effect = (
+                    lambda client, server_side: client
+                )
+                proxy = run.LoopbackTlsProbeProxy(
+                    Path("unused.crt"), Path("unused.key"), None,
+                    bind_host="127.0.0.1", expected_peer_ip="127.0.0.1",
+                    upstream_unix_path=relay_path, anonymous_public_reader=True,
+                    external_host_name="reader-node.example.ts.net",
+                )
+                with proxy:
+                    request = (
+                        f"GET /reader/ HTTP/1.1\r\nHost: reader-node.example.ts.net:{proxy.port}\r\n"
+                        "Origin: https://reader-node.example.ts.net:" + str(proxy.port) + "\r\n"
+                        "Cookie: old_reader_session=private\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                    with socket.create_connection((proxy.bind_host, proxy.port), timeout=2) as client:
+                        client.settimeout(2)
+                        client.sendall(request)
+                        response = client.recv(4096)
+            server.join(timeout=2)
+            self.assertTrue(completed.is_set())
+            self.assertEqual(len(received), 1)
+            self.assertNotIn(b"Cookie:", received[0])
+            self.assertIn(
+                f"Host: reader-node.example.ts.net:{proxy.port}".encode("ascii"),
+                received[0],
+            )
+            self.assertTrue(response.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"))
+            self.assertNotIn(b"guest=private", response)
 
     def test_android_proxy_rejects_unexpected_source_before_tls_handler(self) -> None:
         with mock.patch.object(run.ssl, "SSLContext"):

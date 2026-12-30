@@ -6,8 +6,9 @@ route, so Asterinas, host PDF workers, and public services cannot be reached.
 The default mode checks an invitation-backed browser session across restart;
 ``--public-reader`` checks anonymous allowlisted reads and same-origin print
 provenance across restart. ``--android-public-http-probe --public-reader``
-holds a separate disposable guest behind a loopback-only HTTP bridge for a
-bounded manual Android PWA check. No mode claims PWA print-preview parity.
+holds a guest behind a loopback-only HTTP bridge. ``--android-public-https-probe
+--public-reader`` instead binds a Tailscale-address HTTPS bridge filtered to
+one explicitly named Android peer. No mode claims PWA print-preview parity.
 """
 
 from __future__ import annotations
@@ -49,6 +50,8 @@ ANDROID_PROBE_INVITE_ENV = "READER_HERMIT_E2E_ANDROID_INVITE"
 ANDROID_PROBE_READY_ENV = "READER_HERMIT_E2E_ANDROID_READY"
 ANDROID_PUBLIC_HTTP_UDS_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTP_UDS"
 ANDROID_PUBLIC_HTTP_READY_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTP_READY"
+ANDROID_PUBLIC_HTTPS_UDS_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTPS_UDS"
+ANDROID_PUBLIC_HTTPS_READY_ENV = "READER_HERMIT_E2E_ANDROID_PUBLIC_HTTPS_READY"
 ANDROID_PROBE_MIN_SECONDS = 30
 ANDROID_PROBE_MAX_SECONDS = 600
 ANDROID_PROBE_CHILD_GRACE_SECONDS = 30
@@ -118,6 +121,7 @@ GATE_REASONS = (
     ("android-emulator", "Android emulator UI and print preview are not automatically verified by this probe."),
     ("android-print-probe-listener", "No tailnet-only HTTPS Android probe listener was started."),
     ("android-public-http-probe-listener", "No loopback-only public Reader HTTP listener was held for Android."),
+    ("android-public-https-probe-listener", "No exact-peer-filtered tailnet HTTPS public Reader listener was held for Android."),
     ("physical-arm64", "No physical device is attached to this isolated guest."),
     ("performance-benchmarks", "Boot-only evidence is not a benchmark."),
 )
@@ -137,6 +141,7 @@ VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
 NOT_APPLICABLE_GATES = frozenset({"guest-seccomp"})
 VERIFIED_ANDROID_PROBE_GATES = frozenset({"android-print-probe-listener"})
 VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES = frozenset({"android-public-http-probe-listener"})
+VERIFIED_ANDROID_PUBLIC_HTTPS_PROBE_GATES = frozenset({"android-public-https-probe-listener"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 DEFAULT_SESSION_COOKIE_NAME = "private_reader_session"
 # The guest allows 90 requests immediately and then refills at 1.5 per second.
@@ -268,6 +273,7 @@ def runner_provenance(args: argparse.Namespace) -> dict[str, object]:
             "browser_secure_cookie": bool(args.browser_secure_cookie),
             "android_print_probe": bool(args.android_print_probe),
             "android_public_http_probe": bool(args.android_public_http_probe),
+            "android_public_https_probe": bool(args.android_public_https_probe),
             "public_reader": bool(args.public_reader),
         },
     }
@@ -615,6 +621,24 @@ def has_http_header(headers: bytes, expected_name: bytes) -> bool:
     )
 
 
+def without_http_header(headers: bytes, removed_name: bytes) -> bytes:
+    """Remove a request header without forwarding browser cookie state."""
+    lines = headers.split(b"\r\n")
+    require(len(lines) >= 3 and lines[-2:] == [b"", b""],
+            "public HTTPS probe received malformed HTTP headers")
+    kept = [lines[0]]
+    for line in lines[1:-2]:
+        require(not line.startswith((b" ", b"\t")),
+                "public HTTPS probe rejects folded headers")
+        name, separator, _value = line.partition(b":")
+        require(separator and name.strip(),
+                "public HTTPS probe received a malformed header")
+        if name.strip().lower() != removed_name.lower():
+            kept.append(line)
+    kept.extend((b"", b""))
+    return b"\r\n".join(kept)
+
+
 def is_loopback_http_authority(authority: bytes) -> bool:
     """Accept only a loopback Host authority, optionally with a valid port."""
     try:
@@ -693,10 +717,16 @@ class LoopbackTlsProbeProxy:
 
     def __init__(self, certificate: Path, private_key: Path, probe_html: bytes | None,
                  *, bind_host: str = "127.0.0.1", expected_peer_ip: str | None = None,
-                 upstream_unix_path: Path | None = None) -> None:
+                 upstream_unix_path: Path | None = None, anonymous_public_reader: bool = False,
+                 external_host_name: str | None = None) -> None:
         self._probe_html = probe_html
         self._expected_peer_ip = expected_peer_ip
         self._upstream_unix_path = upstream_unix_path
+        self._anonymous_public_reader = anonymous_public_reader
+        self._external_host_name = external_host_name
+        if external_host_name is not None:
+            require(re.fullmatch(r"[A-Za-z0-9.-]+", external_host_name) is not None,
+                    "Android public HTTPS host must be a DNS name")
         self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._context.load_cert_chain(str(certificate), str(private_key))
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -709,6 +739,10 @@ class LoopbackTlsProbeProxy:
                 "HTTPS probe listener did not bind the requested interface address")
         self.port = int(address[1])
         self.bind_host = str(address[0])
+        self._expected_host_header = (
+            f"{external_host_name}:{self.port}".encode("ascii")
+            if external_host_name is not None else None
+        )
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -762,6 +796,8 @@ class LoopbackTlsProbeProxy:
                 headers, remainder = self._read_headers(tls_client)
                 if not headers:
                     return
+                if self._anonymous_public_reader:
+                    headers = without_http_header(headers, b"cookie")
                 request_line = headers.split(b"\r\n", 1)[0].split(b" ", 2)
                 probe_request = (
                     len(request_line) == 3
@@ -780,7 +816,20 @@ class LoopbackTlsProbeProxy:
                     tls_client.sendall(response)
                     return
 
-                headers = normalize_guest_host_header(headers)
+                if self._expected_host_header is not None:
+                    host_values = [
+                        value.strip()
+                        for line in headers.split(b"\r\n")[1:-2]
+                        for name, separator, value in [line.partition(b":")]
+                        if separator and name.strip().lower() == b"host"
+                    ]
+                    require(len(host_values) == 1
+                            and host_values[0].lower() == self._expected_host_header.lower(),
+                            "Android public HTTPS probe requires its exact MagicDNS Host header")
+                    headers = normalize_guest_host_header(
+                        headers, host_header=self._expected_host_header)
+                else:
+                    headers = normalize_guest_host_header(headers)
                 if self._upstream_unix_path is None:
                     upstream = socket.create_connection((GUEST_IP, 8081), timeout=5)
                 else:
@@ -810,6 +859,19 @@ class LoopbackTlsProbeProxy:
                 pump = threading.Thread(target=client_to_guest, daemon=True)
                 pump.start()
                 try:
+                    if self._anonymous_public_reader:
+                        response_headers, response_remainder = self._read_headers(upstream)
+                        if not response_headers:
+                            return
+                        if has_http_header(response_headers, b"set-cookie"):
+                            tls_client.sendall(
+                                b"HTTP/1.1 502 Bad Gateway\r\nCache-Control: no-store\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            return
+                        tls_client.sendall(response_headers)
+                        if response_remainder:
+                            tls_client.sendall(response_remainder)
                     while True:
                         data = upstream.recv(65536)
                         if not data:
@@ -2050,6 +2112,8 @@ def result_gates(
                 if gate in VERIFIED_ANDROID_PROBE_GATES and gate in passed_ids
                 else "loopback HTTP listener and isolated relay were ready; no Android request was recorded"
                 if gate in VERIFIED_ANDROID_PUBLIC_HTTP_PROBE_GATES and gate in passed_ids
+                else "tailnet HTTPS listener was bound to tailscale0 and filtered to one Android peer; no Android request was recorded"
+                if gate in VERIFIED_ANDROID_PUBLIC_HTTPS_PROBE_GATES and gate in passed_ids
                 else "verified after guest stop/start without a browser session in public mode"
                 if public_reader and gate in VERIFIED_RESTART_GATES and gate in passed_ids
                 else "verified after guest stop/start with the same browser session"
@@ -2113,6 +2177,14 @@ def launch_guest(command: list[str], uhyve: Path, serial: Path,
 
 
 def validate_android_probe_args(args: argparse.Namespace) -> None:
+    if args.android_public_https_probe:
+        require(args.android_peer_ip is not None
+                and args.android_cert is not None and args.android_key is not None,
+                "--android-public-https-probe requires --android-peer-ip, --android-cert, and --android-key")
+        require(args.android_probe_seconds is not None,
+                "--android-public-https-probe requires an explicit --android-probe-seconds value")
+        validate_android_probe_duration(args.android_probe_seconds)
+        return
     if args.android_public_http_probe:
         require(args.android_peer_ip is None and args.android_cert is None and args.android_key is None,
                 "Android public HTTP probe does not use peer or TLS certificate options")
@@ -2145,6 +2217,15 @@ def validate_mode_options(args: argparse.Namespace) -> None:
                 "--android-public-http-probe cannot be combined with --android-print-probe")
         require(not args.browser_secure_cookie,
                 "--android-public-http-probe cannot be combined with --browser-secure-cookie")
+        require(not args.android_public_https_probe,
+                "Android public HTTP and HTTPS probes cannot be combined")
+    if args.android_public_https_probe:
+        require(args.public_reader,
+                "--android-public-https-probe requires --public-reader")
+        require(not args.android_print_probe,
+                "--android-public-https-probe cannot be combined with --android-print-probe")
+        require(not args.browser_secure_cookie,
+                "--android-public-https-probe cannot be combined with --browser-secure-cookie")
 
 
 def android_probe_host_config(args: argparse.Namespace) -> tuple[str, str, Path, Path]:
@@ -2290,6 +2371,52 @@ def run_android_public_http_probe_parent(args: argparse.Namespace, unshare: str)
                     )
 
 
+def run_android_public_https_probe_parent(args: argparse.Namespace, unshare: str) -> int:
+    bind_ip, host_name, certificate, key = android_probe_host_config(args)
+    temp_root = private_temp_root(args.temp_root)
+    with tempfile.TemporaryDirectory(
+        prefix="reader-hermit-android-public-https-probe-", dir=temp_root
+    ) as temporary:
+        probe_dir = Path(temporary)
+        os.chmod(probe_dir, 0o700)
+        uds_path = probe_dir / "guest.sock"
+        ready_path = probe_dir / "ready"
+        child_env = clean_env({
+            "READER_HERMIT_E2E_NETNS": "1",
+            ANDROID_PUBLIC_HTTPS_UDS_ENV: str(uds_path),
+            ANDROID_PUBLIC_HTTPS_READY_ENV: str(ready_path),
+        })
+        command = [unshare, "--net", "--", sys.executable,
+                   str(Path(__file__).resolve()), *sys.argv[1:]]
+        proxy = LoopbackTlsProbeProxy(
+            certificate, key, None, bind_host=bind_ip,
+            expected_peer_ip=str(args.android_peer_ip), upstream_unix_path=uds_path,
+            anonymous_public_reader=True, external_host_name=host_name,
+        )
+        process: subprocess.Popen[bytes] | None = None
+        with proxy:
+            try:
+                process = subprocess.Popen(
+                    command, env=child_env, stdin=subprocess.DEVNULL, start_new_session=True
+                )
+            except OSError as error:
+                raise HarnessError("could not start the isolated Android public HTTPS probe") from error
+            try:
+                wait_for_android_probe_ready(process, ready_path, args.timeout)
+                print(f"Android public HTTPS probe URL: https://{host_name}:{proxy.port}/reader/")
+                print(f"Tailnet-only listener: {bind_ip}:{proxy.port}")
+                print(f"Allowed Android peer: {args.android_peer_ip}")
+                print(f"Guest hold window: {args.android_probe_seconds} seconds")
+                return process.wait()
+            finally:
+                if process is not None and process.poll() is None:
+                    stop_process_group(
+                        process,
+                        interrupt_timeout=ANDROID_PROBE_CHILD_GRACE_SECONDS,
+                        terminate_timeout=ANDROID_PROBE_CHILD_GRACE_SECONDS,
+                    )
+
+
 def run_boot(args: argparse.Namespace) -> int:
     validate_ack(args.ack_lab)
     require(os.geteuid() == 0, "isolated Uhyve acceptance requires root for a private network namespace")
@@ -2314,6 +2441,8 @@ def run_boot(args: argparse.Namespace) -> int:
         require(unshare is not None, "util-linux unshare is required for isolation")
         if args.android_public_http_probe:
             return run_android_public_http_probe_parent(args, unshare)
+        if args.android_public_https_probe:
+            return run_android_public_https_probe_parent(args, unshare)
         if args.android_print_probe:
             return run_android_probe_parent(args, unshare)
         child_values = {"READER_HERMIT_E2E_NETNS": "1"}
@@ -2366,6 +2495,19 @@ def run_boot(args: argparse.Namespace) -> int:
                     "Android public HTTP probe requires its private loopback relay")
             require(args.public_reader,
                     "Android public HTTP probe requires public Reader mode")
+        android_public_https_uds = (
+            os.environ.get(ANDROID_PUBLIC_HTTPS_UDS_ENV)
+            if args.android_public_https_probe else None
+        )
+        android_public_https_ready = (
+            os.environ.get(ANDROID_PUBLIC_HTTPS_READY_ENV)
+            if args.android_public_https_probe else None
+        )
+        if args.android_public_https_probe:
+            require(android_public_https_uds is not None and android_public_https_ready is not None,
+                    "Android public HTTPS probe requires its private relay")
+            require(args.public_reader,
+                    "Android public HTTPS probe requires public Reader mode")
         # Hermit Uhyve cannot mkdir through the guest mapping. The host-side
         # fixture must provision nested durable parents before the first boot.
         required_state_dirs = (
@@ -2435,6 +2577,23 @@ def run_boot(args: argparse.Namespace) -> int:
                     "the bridge rejected request cookies and upstream Set-Cookie headers",
                     "the harness did not invoke ADB or automatically open the Android browser",
                 ))
+            elif args.android_public_https_probe:
+                require(android_public_https_uds is not None and android_public_https_ready is not None,
+                        "Android public HTTPS probe relay was not initialized")
+                http_checks.extend(verify_public_reader_access())
+                with UnixSocketGuestRelay(Path(android_public_https_uds)):
+                    mark_android_probe_ready(Path(android_public_https_ready))
+                    time.sleep(args.android_probe_seconds)
+                    require(process.poll() is None,
+                            "Hermit guest stopped during the Android public HTTPS probe window")
+                passed_gates.update(VERIFIED_PUBLIC_HTTP_GATES)
+                passed_gates.update(VERIFIED_ANDROID_PUBLIC_HTTPS_PROBE_GATES)
+                http_checks.extend((
+                    "public Reader reads passed without an invitation or browser cookie",
+                    "HTTPS bridge bound to tailscale0 and filtered the exact Android Tailscale peer",
+                    "bridge preserved the MagicDNS Host authority, stripped request cookies, and rejected Set-Cookie",
+                    "the harness did not invoke ADB or automatically open the Android browser",
+                ))
             else:
                 if args.public_reader:
                     http_checks.extend(verify_public_reader_access())
@@ -2489,7 +2648,8 @@ def run_boot(args: argparse.Namespace) -> int:
 
     report = {
         "schema": (
-            "reader-hermit-e2e-android-public-http-probe/v1" if args.android_public_http_probe
+            "reader-hermit-e2e-android-public-https-probe/v1" if args.android_public_https_probe
+            else "reader-hermit-e2e-android-public-http-probe/v1" if args.android_public_http_probe
             else
             "reader-hermit-e2e-android-print-probe/v1" if args.android_print_probe
             else "reader-hermit-e2e-public-reader/v1" if args.public_reader
@@ -2497,7 +2657,8 @@ def run_boot(args: argparse.Namespace) -> int:
             else "reader-hermit-e2e-http/v1"
         ),
         "result": (
-            "android_public_http_probe_ready" if args.android_public_http_probe
+            "android_public_https_probe_ready" if args.android_public_https_probe
+            else "android_public_http_probe_ready" if args.android_public_http_probe
             else
             "android_print_probe_ready" if args.android_print_probe
             else "public_reader_smoke_pass" if args.public_reader
@@ -2527,7 +2688,8 @@ def run_boot(args: argparse.Namespace) -> int:
         "fresh_test_state": True,
         "checks_passed": [
             "fresh disposable broker and test invitation state created",
-            *([] if args.android_print_probe or args.android_public_http_probe else [
+            *([] if args.android_print_probe or args.android_public_http_probe
+              or args.android_public_https_probe else [
                 "the same disposable state directory was used for both guest boots",
             ]),
             *(["public-reader mode created no browser invitation and sent no cookie"]
@@ -2536,7 +2698,9 @@ def run_boot(args: argparse.Namespace) -> int:
             "Hermit verified the pinned read-only catalog and opened its HTTP-only listener",
             "isolated network namespace had no default route before or after TAP setup",
             *http_checks,
-            ("guest remained alive for the bounded Android public HTTP probe window"
+            ("guest remained alive for the bounded Android public HTTPS probe window"
+             if args.android_public_https_probe
+             else "guest remained alive for the bounded Android public HTTP probe window"
              if args.android_public_http_probe
              else "guest remained alive for the bounded Android print-probe window"
              if args.android_print_probe
@@ -2595,7 +2759,9 @@ def parser() -> argparse.ArgumentParser:
                          help="hold a fresh isolated guest for a bounded tailnet-only Android session")
     command.add_argument("--android-public-http-probe", action="store_true",
                          help="with --public-reader, hold a guest behind a loopback-only HTTP bridge")
-    command.add_argument("--android-peer-ip", help="exact online Windows/API36 Tailscale IPv4 peer")
+    command.add_argument("--android-public-https-probe", action="store_true",
+                         help="with --public-reader, hold a guest behind an exact-peer-filtered tailnet HTTPS bridge")
+    command.add_argument("--android-peer-ip", help="exact online Android Tailscale IPv4 peer")
     command.add_argument("--android-cert", type=Path,
                          help="existing Tailscale HTTPS certificate for the local MagicDNS name")
     command.add_argument("--android-key", type=Path,
@@ -2610,7 +2776,7 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     graceful_probe_child = (
-        (args.android_print_probe or args.android_public_http_probe)
+        (args.android_print_probe or args.android_public_http_probe or args.android_public_https_probe)
         and os.environ.get("READER_HERMIT_E2E_NETNS") == "1"
     )
     previous_sigterm_handler = None
