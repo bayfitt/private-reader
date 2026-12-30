@@ -166,6 +166,33 @@ async function run() {
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     await wait(150);
+    const rangeAnchorReferences = reader.matchCommentaryAnchorReferences(
+      "Fixture Work 1:2-3", new Set([rows[1].reference, rows[2].reference]));
+    const rangeAnchorMapping = JSON.stringify(rangeAnchorReferences) ===
+      JSON.stringify([rows[1].reference, rows[2].reference]);
+    const reversedRangeRejected = reader.matchCommentaryAnchorReferences(
+      "Fixture Work 1:3-2", new Set([rows[1].reference, rows[2].reference])).length === 0;
+    const oversizedRangeRejected = reader.matchCommentaryAnchorReferences(
+      "Fixture Work 1:1-9999", new Set(rows.map(row => row.reference))).length === 0;
+    const sourceRangeRows = [
+      { reference: "Fixture Commentary 1:11", english: "first" },
+      { reference: "Fixture Commentary 1:12:1", english: "nested second" },
+      { reference: "Fixture Commentary 1:13", english: "outside" }
+    ];
+    const sourceRangeMatches = reader.matchCommentarySourceRows("Fixture Commentary 1:11-12", sourceRangeRows);
+    const sourceRangeExpansion = JSON.stringify(sourceRangeMatches.map(row => row.reference)) === JSON.stringify([
+      "Fixture Commentary 1:11", "Fixture Commentary 1:12:1"
+    ]);
+    const rangeFooter = doc.createElement("footer");
+    const rangeNote = {
+      anchorRef: "Fixture Work 1:2-3", sourceTitle: "Synthetic Commentary", sourceRef: "Synthetic Commentary 1:2",
+      rows: [{ english: "Range-anchored footer note." }]
+    };
+    reader.renderPrintCommentaryFooter(rangeFooter, [rows[2].reference], [rangeNote]);
+    const rangeFooterMatchesCoveredRow = !rangeFooter.hidden &&
+      rangeFooter.textContent.includes("Range-anchored footer note.");
+    reader.renderPrintCommentaryFooter(rangeFooter, [rows[4].reference], [rangeNote]);
+    const rangeFooterSkipsUncoveredRow = rangeFooter.hidden;
     const originalFetch = win.fetch;
     const invitationCode = doc.getElementById("invitationCode");
     invitationCode.value = "fixture-invitation";
@@ -761,6 +788,9 @@ async function run() {
     transliterationColumnControl.checked = true;
     transliterationColumnControl.dispatchEvent(new Event("change", { bubbles: true }));
     const allPrintColumnsCanBeRestored = reader.state.printSettings.columnMask === 7;
+    const allPrintColumnsEnabledForAlignment = reader.state.printSettings.columnMask === 7 &&
+      ["printHebrewColumn", "printTransliterationColumn", "printEnglishColumn"]
+        .every(id => doc.getElementById(id)?.checked === true);
     let printCalls = 0;
     let printPages = [];
     let fontReadyAtPrint = false;
@@ -794,6 +824,8 @@ async function run() {
             verse.latinText === normalized(expected.transliteration) &&
             verse.englishText === normalized(expected.english);
         });
+        const printedEnglishRowsLatinScript = printed.details.length > 0 && printed.details.every(verse =>
+          /\p{Script=Latin}/u.test(verse.englishText) && !/\p{Script=Cyrillic}/u.test(verse.englishText));
         return {
           rowCount: printed.count,
           rowReferences: printed.details.map(verse => verse.reference),
@@ -801,6 +833,7 @@ async function run() {
           linePairsExact: printed.details.length > 0 && printed.details.every(verse => verse.linePairsExact),
           rowsPairedAndFitted: printed.details.every(verse => verse.allTracksPaired && verse.linePairsExact && verse.englishFits),
           printedRowsExact,
+          printedEnglishRowsLatinScript,
           footerVisible: Boolean(footer && !footer.hidden && footer.textContent.includes("Synthetic Commentary")),
           footerAtBottom: Boolean(footerBounds && Math.abs(pageBounds.bottom - footerBounds.bottom) <= 2),
           footerOverflow: Boolean(footer && footer.scrollHeight > footer.clientHeight + 2),
@@ -831,9 +864,10 @@ async function run() {
     await pendingPrint;
     const cssHidesControls = printControlsHiddenByCss(doc);
     const successfulPrintCalls = printCalls;
+    const successfulPrintPages = [...printPages];
     const printGood = successfulPrintCalls === 1 && printPages.length >= 2 &&
       printPages.every(page => page.rowCount > 0 && page.linePairsExact && page.rowsPairedAndFitted && page.printedRowsExact &&
-        page.footerVisible && page.footerAtBottom && page.footerMatchesPageRows);
+        page.printedEnglishRowsLatinScript && page.footerVisible && page.footerAtBottom && page.footerMatchesPageRows);
     const printTrackSettingsApplied = printPages.every(page =>
       page.printedTracks.length === 3 &&
       [16, 12, 9].every((size, index) => page.printedTracks[index] &&
@@ -932,14 +966,23 @@ async function run() {
     const gereshLatin = await app().transliterateVerse(transliterator, gereshInput);
     const gereshPairPassesOneToOne = gereshLatin === "gmo'" &&
       app().hasValidWordPair(app().sourceWordParts(gereshInput), [gereshLatin]);
+    const expectedPrimaryVersions = [
+      "he|Wikisource Talmud Bavli",
+      "en|William Davidson Edition - English"
+    ];
     const primaryTextVersions = new URLSearchParams(app().textRequestPath(
-      "Shabbat 2a", ["he|Wikisource Talmud Bavli", "en|Sefaria Community Translation"]
+      "Shabbat 2a", expectedPrimaryVersions
     ).split("?")[1]).getAll("version");
     const companionTextVersions = new URLSearchParams(app().textRequestPath(
       "Shabbat 2a", ["he|William Davidson Edition - Vocalized Aramaic"]
     ).split("?")[1]).getAll("version");
-    const companionRequestSeparated = primaryTextVersions.length === 2 && companionTextVersions.length === 1 &&
-      !primaryTextVersions.includes("he|William Davidson Edition - Vocalized Aramaic");
+    const shabbatPrimaryVersionsPinned = primaryTextVersions.length === expectedPrimaryVersions.length &&
+      expectedPrimaryVersions.every((version, index) => primaryTextVersions[index] === version) &&
+      !primaryTextVersions.includes("en|Sefaria Community Translation");
+    const shabbatCompanionVersionPinned = companionTextVersions.length === 1 &&
+      companionTextVersions[0] === "he|William Davidson Edition - Vocalized Aramaic";
+    const companionRequestSeparated = shabbatPrimaryVersionsPinned && shabbatCompanionVersionPinned &&
+      !primaryTextVersions.includes(companionTextVersions[0]);
     const attributionFooter = doc.createElement("footer");
     app().renderPrintCommentaryFooter(attributionFooter, ["Shabbat 2a"], [], false, true);
     const attributionStaysAtPageBottom = !attributionFooter.hidden &&
@@ -997,9 +1040,12 @@ async function run() {
         verifiedCompanionWordRows && companionMismatchRejected && missingCompanionRowRejected &&
         companionRequestSeparated && attributionStaysAtPageBottom && gereshPairPassesOneToOne &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
+        allPrintColumnsEnabledForAlignment &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
         serviceWorkerCacheRevised && foreignSameOriginCachePreserved && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
+        rangeAnchorMapping && reversedRangeRejected && oversizedRangeRejected && sourceRangeExpansion &&
+        rangeFooterMatchesCoveredRow && rangeFooterSkipsUncoveredRow &&
         screenAlignmentRejected && printAlignmentRejected,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, reflowWaitMs, responsiveReflow, anchorPreserved },
       readingChrome: {
@@ -1031,6 +1077,7 @@ async function run() {
         orientationReflow
       },
       serviceWorkerCache: { serviceWorkerCacheRevised, foreignSameOriginCachePreserved, deletedWorkerCaches },
+      commentaryRanges: { rangeAnchorMapping, reversedRangeRejected, oversizedRangeRejected, sourceRangeExpansion, rangeFooterMatchesCoveredRow, rangeFooterSkipsUncoveredRow },
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
@@ -1089,10 +1136,11 @@ async function run() {
       printTrackSettingsApplied,
       printColumnMaskUpdates,
       allPrintColumnsCanBeRestored,
+      allPrintColumnsEnabledForAlignment,
       sparseSelectionDoesNotPrintDisabledText,
       serviceWorkerCacheRevised,
-      print: { successfulPrintCalls, oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
-      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, companionRequestSeparated, attributionStaysAtPageBottom, gereshLatin, gereshPairPassesOneToOne },
+      print: { successfulPrintCalls, successfulPageCount: successfulPrintPages.length, printedEnglishRowsLatinScript: successfulPrintPages.every(page => page.printedEnglishRowsLatinScript), oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
+      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, shabbatPrimaryVersionsPinned, shabbatCompanionVersionPinned, companionRequestSeparated, attributionStaysAtPageBottom, gereshLatin, gereshPairPassesOneToOne },
       pdfCreated: false
     };
     output.textContent = JSON.stringify(result, null, 2);
@@ -1152,6 +1200,39 @@ def verify_shared_font_inputs() -> None:
             raise SystemExit(f"PWA font checksum is stale: {browser_name}")
 
 
+def verify_shabbat_source_pins() -> dict[str, dict[str, str]]:
+    pins = json.loads((ROOT / "assets" / "library-pins.json").read_text(encoding="utf-8"))
+    matches = [
+        work for work in pins.get("works", [])
+        if work.get("title") == "Shabbat" and work.get("categories", [])[:2] == ["Talmud", "Bavli"]
+    ]
+    if len(matches) != 1:
+        raise SystemExit(f"expected exactly one pinned Bavli Shabbat work, found {len(matches)}")
+    editions = matches[0].get("editions", [])
+    requested = {
+        "hebrew": ("he", "Wikisource Talmud Bavli"),
+        "english": ("en", "William Davidson Edition - English"),
+        "vocalized_companion": ("he", "William Davidson Edition - Vocalized Aramaic"),
+    }
+    result: dict[str, dict[str, str]] = {}
+    for label, (slot, edition_name) in requested.items():
+        found = [
+            edition for edition in editions
+            if edition.get("slot") == slot and edition.get("edition") == edition_name
+        ]
+        if len(found) != 1:
+            raise SystemExit(f"expected exactly one pinned {edition_name!r} edition, found {len(found)}")
+        edition = found[0]
+        if edition.get("language") != slot or edition.get("actual") != slot:
+            raise SystemExit(f"pinned {edition_name!r} is not declared as {slot!r}")
+        key = edition.get("key")
+        digest = edition.get("sha256")
+        if not isinstance(key, str) or not key or not isinstance(digest, str) or len(digest) != 64:
+            raise SystemExit(f"pinned {edition_name!r} is missing a version key or SHA-256")
+        result[label] = {"edition": edition_name, "key": key, "sha256": digest}
+    return result
+
+
 def verify_installable_manifest() -> None:
     manifest_path = PWA / "manifest.webmanifest"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1198,6 +1279,7 @@ def main() -> int:
     args = parser.parse_args()
     verify_shared_font_inputs()
     verify_installable_manifest()
+    shabbat_source_pins = verify_shabbat_source_pins()
     chrome = find_chrome(args.chrome)
     with tempfile.TemporaryDirectory(prefix="reader-pwa-reflow-print-") as temporary:
         temp = Path(temporary)
@@ -1206,7 +1288,7 @@ def main() -> int:
         # its Cargo target cache into this short-lived browser fixture.
         shutil.copytree(PWA, reader_copy, ignore=shutil.ignore_patterns("target"))
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, matchCommentaryAnchorReferences: matchingCommentaryAnchorReferences, matchCommentarySourceRows: matchingCommentarySourceRows, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:
@@ -1250,6 +1332,7 @@ def main() -> int:
         end = completed.stdout.find("</pre>", start)
         report = completed.stdout[start + len('<pre id="result">'):end]
         print(report)
+        print("Shabbat source pins:", json.dumps(shabbat_source_pins, sort_keys=True))
         return 0
 
 

@@ -2363,6 +2363,47 @@ function isSafeLinkedReference(value) {
     !value.includes("/") && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
+function numericCommentaryReferenceRange(reference) {
+  const range = reference.match(/^(.+?)([:.])([1-9]\d*)-([1-9]\d*)$/u);
+  if (!range) return null;
+  const first = Number(range[3]);
+  const last = Number(range[4]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first || last - first > 512) return null;
+  return { prefix: range[1], separator: range[2], first, last };
+}
+
+function matchingCommentaryAnchorReferences(anchorRef, references) {
+  if (typeof anchorRef !== "string" || anchorRef.length === 0 || anchorRef.length > 360 ||
+      /[\u0000-\u001f\u007f]/u.test(anchorRef)) return [];
+  if (references.has(anchorRef)) return [anchorRef];
+  const range = numericCommentaryReferenceRange(anchorRef);
+  if (!range) return [];
+  const prefix = range.prefix;
+  const separator = range.separator;
+  const matches = [];
+  if (references.has(prefix)) matches.push(prefix);
+  for (let segment = range.first; segment <= range.last; segment += 1) {
+    const reference = `${prefix}${separator}${segment}`;
+    if (references.has(reference)) matches.push(reference);
+  }
+  return matches;
+}
+
+function matchingCommentarySourceRows(sourceRef, rows) {
+  if (typeof sourceRef !== "string" || sourceRef.length === 0 || sourceRef.length > 360 ||
+      /[\u0000-\u001f\u007f]/u.test(sourceRef)) return [];
+  const direct = rows.filter(row => row.reference === sourceRef || row.reference.startsWith(`${sourceRef}:`));
+  if (direct.length) return direct;
+  const range = numericCommentaryReferenceRange(sourceRef);
+  if (!range) return [];
+  const matchingPrefixes = new Set();
+  for (let segment = range.first; segment <= range.last; segment += 1) {
+    matchingPrefixes.add(`${range.prefix}${range.separator}${segment}`);
+  }
+  return rows.filter(row => [...matchingPrefixes].some(prefix =>
+    row.reference === prefix || row.reference.startsWith(`${prefix}:`)));
+}
+
 function startCommentaryDiscovery(retry = false) {
   const commentary = state.commentary;
   if (!commentary.ref) return Promise.resolve();
@@ -2397,7 +2438,8 @@ function startCommentaryDiscovery(retry = false) {
         const anchorRef = link.anchorRef;
         const sourceRef = link.sourceRef;
         const title = link.index_title;
-        if (!activeReferences.has(anchorRef) || !isSafeLinkedReference(sourceRef) ||
+        const matchingAnchors = matchingCommentaryAnchorReferences(anchorRef, activeReferences);
+        if (!matchingAnchors.length || !isSafeLinkedReference(sourceRef) ||
             typeof title !== "string" || title.length === 0 || title.length > 300) continue;
         if (!(sourceRef.startsWith(`${title} `) || sourceRef.startsWith(`${title}, `))) continue;
         if (!state.byTitle.has(title)) {
@@ -2407,13 +2449,18 @@ function startCommentaryDiscovery(retry = false) {
         const key = `${anchorRef}\n${title}\n${sourceRef}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        links.push({ anchorRef, sourceRef, indexTitle: title });
+        links.push({
+          anchorRef,
+          sourceRef,
+          indexTitle: title,
+          firstActiveRow: Math.min(...matchingAnchors.map(reference => orderedReferences.get(reference)))
+        });
         if (links.length > MAX_COMMENTARY_LINKS) throw new ReaderError("This section has too many linked commentary entries for print footers.");
       }
       if (generation !== state.commentary.generation || commentary.ref !== state.commentary.ref) return;
-      links.sort((left, right) => (orderedReferences.get(left.anchorRef) - orderedReferences.get(right.anchorRef)) ||
+      links.sort((left, right) => (left.firstActiveRow - right.firstActiveRow) ||
         left.indexTitle.localeCompare(right.indexTitle) || left.sourceRef.localeCompare(right.sourceRef));
-      commentary.links = links;
+      commentary.links = links.map(({ firstActiveRow, ...link }) => link);
       commentary.sources = [...new Set(links.map(link => link.indexTitle))].sort((left, right) => left.localeCompare(right));
       commentary.selected = new Set([...commentary.selected].filter(title => commentary.sources.includes(title)));
       commentary.unavailable = unavailable;
@@ -2492,7 +2539,7 @@ function loadSelectedCommentary() {
           rows = await fetchVerifiedSection(metadata, sectionIndex);
           sectionRows.set(sectionKey, rows);
         }
-        const matchingRows = rows.filter(row => row.reference === link.sourceRef || row.reference.startsWith(`${link.sourceRef}:`));
+        const matchingRows = matchingCommentarySourceRows(link.sourceRef, rows);
         if (!matchingRows.length) throw new ReaderError("Pinned commentary text does not contain a linked reference.");
         for (const row of matchingRows) {
           paragraphCount += 1;
@@ -4026,7 +4073,8 @@ async function loadPrintCommentary(entries) {
     }
     const links = [];
     for (const link of response.links) {
-      if (!link || typeof link !== "object" || link.type !== "commentary" || !group.references.has(link.anchorRef) ||
+      if (!link || typeof link !== "object" || link.type !== "commentary" ||
+          !matchingCommentaryAnchorReferences(link.anchorRef, group.references).length ||
           !isSafeLinkedReference(link.sourceRef) || typeof link.index_title !== "string" ||
           link.index_title.length === 0 || link.index_title.length > 300) continue;
       if (!selected.has(link.index_title) || !(link.sourceRef.startsWith(`${link.index_title} `) || link.sourceRef.startsWith(`${link.index_title}, `))) continue;
@@ -4053,7 +4101,7 @@ async function loadPrintCommentary(entries) {
         rows = await fetchVerifiedSection(sourceMetadata, commentarySectionIndex);
         sectionRows.set(sectionKey, rows);
       }
-      const matchingRows = rows.filter(row => row.reference === link.sourceRef || row.reference.startsWith(`${link.sourceRef}:`));
+      const matchingRows = matchingCommentarySourceRows(link.sourceRef, rows);
       if (!matchingRows.length) throw new ReaderError("Pinned commentary text does not contain a linked reference.");
       for (const row of matchingRows) {
         paragraphCount += 1;
@@ -4111,7 +4159,7 @@ function makePrintHeading(referenceText = "") {
 function renderPrintCommentaryFooter(footer, references, notes = state.commentary.notes, continued = false, sourceAttribution = false) {
   footer.replaceChildren();
   const pageReferences = new Set(references);
-  const relevant = notes.filter(note => pageReferences.has(note.anchorRef));
+  const relevant = notes.filter(note => matchingCommentaryAnchorReferences(note.anchorRef, pageReferences).length);
   footer.hidden = !relevant.length && !sourceAttribution;
   if (relevant.length) {
     const heading = document.createElement("h2");
@@ -4391,7 +4439,8 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
         renderPrintCommentaryFooter(page.footer, page.references, notes, false, pageUsesCompanion());
         if (printPageFits(page)) break;
       }
-      const relevantNotes = notes.filter(note => page.references.includes(note.anchorRef));
+      const pageReferences = new Set(page.references);
+      const relevantNotes = notes.filter(note => matchingCommentaryAnchorReferences(note.anchorRef, pageReferences).length);
       const units = printCommentaryUnits(relevantNotes);
       if (!units.length) {
         documentRoot.replaceChildren();
