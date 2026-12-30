@@ -88,6 +88,17 @@ Uhyve E2E passed five gates, with one not applicable and 15 not run, including
 all PWA shell assets and the layout WASM. The candidate was not deployed. Do
 not change the active bridge or relay as part of this PWA canary.
 
+Upstream version check on 2026-12-30: the kernel pin
+[`daa8920`](https://github.com/hermit-os/kernel/commit/daa8920808653073809bca0b9155853dcd97252e)
+matches the then-current `hermit-os/kernel` `main` head and includes the
+merged [UDP source-selection PR #2895](https://github.com/hermit-os/kernel/pull/2895)
+and [DHCP interface-state PR #2896](https://github.com/hermit-os/kernel/pull/2896).
+The local Reader multicast, secure-entropy, and builtins LTO patches are
+separate changes; none duplicates those merged PRs. Uhyve remains pinned to
+its latest tagged release, [v0.10.1](https://github.com/hermit-os/uhyve/releases/tag/v0.10.1);
+the upstream `main` branch is newer but has no later release tag, and the
+current candidate was tested with v0.10.1.
+
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
 phone or emulator reading, real print preview, and route rollback remain open.
