@@ -78,6 +78,16 @@ unreachable. The established Asterinas production route remains unchanged;
 do not treat the canary or the isolated current-source guest as the
 production endpoint.
 
+Host inventory on 2026-12-30 also found active released Hermit bridge and Iroh
+relay services. They are separate from the PWA HTTPS canary, and their running
+guest images do not match the refreshed `3f169f5` candidate. Testing the
+unrefreshed read-only 322-shard catalog snapshot reached the PWA route but
+returned 404 for `/reader/`. A separate read-only candidate was then generated
+from that same catalog with the current 17-object PWA shell. The isolated
+Uhyve E2E passed five gates, with one not applicable and 15 not run, including
+all PWA shell assets and the layout WASM. The candidate was not deployed. Do
+not change the active bridge or relay as part of this PWA canary.
+
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
 phone or emulator reading, real print preview, and route rollback remain open.
