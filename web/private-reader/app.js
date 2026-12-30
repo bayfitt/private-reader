@@ -3427,10 +3427,10 @@ function renderPassage(forceContinuous = false, widthOverride = null, baseSizeOv
           continue;
         }
       }
-      if (specification.columns[2] && verse.english && pairedRequested && paired &&
-          tracks[2].some(row => row.row >= Math.max(tracks[0].length, tracks[1].length))) {
-        throw new ReaderError("The shared Reader layout engine returned an English row outside its Hebrew/transliteration plan.", undefined, "layout");
-      }
+      // The native planner may append English-only continuation rows after
+      // the paired Hebrew/transliteration rows when its compression floor is
+      // reached. Keep validating the paired tracks above, then render those
+      // continuation rows instead of rejecting the complete passage.
       for (const englishRow of tracks[2]) {
         if (englishRow.scale + 0.000001 < nativeMinimumEnglishScale) englishCompressionFailure = true;
       }

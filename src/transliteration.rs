@@ -51,6 +51,8 @@ pub(crate) fn fill(verse: &mut Verse) {
         });
         let reading = saved.and_then(|s| verse.l_display.get(i).filter(|d| *d != s))
             .cloned().unwrap_or_else(|| display(word, &output));
+        let output = normalize_hebrew_punctuation(&output);
+        let reading = normalize_hebrew_punctuation(&reading);
         plain.push(output);
         marked.push(reading);
     }
@@ -61,6 +63,16 @@ pub(crate) fn fill(verse: &mut Verse) {
     verse.unavailable = verse.plain.is_empty().then(|| "No transliteration reading".into());
     verse.l_plain = plain;
     verse.l_display = marked;
+}
+
+fn normalize_hebrew_punctuation(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\u{05f3}' => '\'',
+            '\u{05f4}' => '"',
+            other => other,
+        })
+        .collect()
 }
 
 /// Remove stored output unless this exact source segment has persisted v1
@@ -175,4 +187,29 @@ pub(crate) fn shape_marks(
     shape.glyphs.extend(overlays);
     shape.text = text.to_owned();
     Ok(shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill, normalize_hebrew_punctuation};
+    use crate::Verse;
+
+    #[test]
+    fn shabbat_2a_geresh_projects_ascii_apostrophe() {
+        let mut verse = Verse {
+            hebrew: "גְּמָ׳".into(),
+            vowel_eligibility: Some('1'),
+            ..Verse::default()
+        };
+
+        fill(&mut verse);
+
+        assert_eq!(verse.plain, "gmo'");
+        assert_eq!(verse.display, "gmo'");
+    }
+
+    #[test]
+    fn hebrew_quote_marks_map_to_ascii_punctuation() {
+        assert_eq!(normalize_hebrew_punctuation("׳״"), "'\"");
+    }
 }

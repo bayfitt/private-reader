@@ -340,6 +340,40 @@ async function run() {
       reader.getLastLayoutRequest()?.options?.transliteration_compression_limit === 0 &&
       reader.getLastLayoutRequest()?.options?.line_scale === reader.state.settings.lineSpacing &&
       reader.getLastLayoutRequest()?.options?.column_gap_dp === reader.state.settings.columnSpacing;
+    const overflowEnglish = "One calculated long translation with naturally separated words. ".repeat(20).trim();
+    const overflowRow = { ...rows[0], reference: "Fixture Work 99:99", english: overflowEnglish };
+    reader.state.activeRows = [overflowRow];
+    reader.renderPassage();
+    const overflowPlan = reader.getLastLayoutPlan();
+    const overflowTrackRows = [0, 1, 2].map(track =>
+      overflowPlan?.rows.filter(placement => placement.verse === 0 && placement.track === track) || []);
+    const pairedRowCount = Math.max(overflowTrackRows[0].length, overflowTrackRows[1].length);
+    const englishContinuationRows = overflowTrackRows[2].filter(placement => placement.row >= pairedRowCount);
+    const overflowVerse = [...doc.querySelectorAll(".verse-row")].find(node => node.dataset.reference === overflowRow.reference);
+    const overflowLines = [...(overflowVerse?.querySelectorAll(".verse-line") || [])];
+    const pairedTracksStillOneToOne = pairedRowCount > 0 && overflowTrackRows[0].length === overflowTrackRows[1].length &&
+      overflowTrackRows[0].every((placement, index) => placement.row === overflowTrackRows[1][index]?.row &&
+        Math.abs(placement.baseline - overflowTrackRows[1][index].baseline) <= 0.02) &&
+      normalized(overflowLines.filter(line => Number(line.dataset.planRow) < pairedRowCount)
+        .map(line => line.querySelector(".hebrew-column .line-body")?.textContent || "").join(" ")) === normalized(overflowRow.hebrew) &&
+      normalized(overflowLines.filter(line => Number(line.dataset.planRow) < pairedRowCount)
+        .map(line => line.querySelector(".transliteration-column .line-body")?.textContent || "").join(" ")) === normalized(overflowRow.transliteration) &&
+      overflowLines.filter(line => Number(line.dataset.planRow) < pairedRowCount).every(line => {
+        const hebrewLine = line.querySelector(".hebrew-column .line-body")?.textContent.trim().split(/\s+/u) || [];
+        const latinLine = line.querySelector(".transliteration-column .line-body")?.textContent.trim().split(/\s+/u) || [];
+        return hebrewLine.length > 0 && hebrewLine.length === latinLine.length;
+      });
+    const continuationIsEnglishOnly = englishContinuationRows.length > 0 &&
+      overflowLines.filter(line => Number(line.dataset.planRow) >= pairedRowCount).length > 0 &&
+      overflowLines.filter(line => Number(line.dataset.planRow) >= pairedRowCount).every(line =>
+        !line.querySelector(".hebrew-column .line-body") && !line.querySelector(".transliteration-column .line-body") &&
+        Boolean(line.querySelector(".english-column .line-body")));
+    const englishOverflowContinuationRenders = pairedTracksStillOneToOne && continuationIsEnglishOnly &&
+      exactPlanToDom(reader, doc.getElementById("passageContent")) &&
+      normalized([...overflowVerse.querySelectorAll(".english-column .line-body")].map(node => node.textContent).join(" ")) === normalized(overflowEnglish) &&
+      doc.getElementById("readerStatus").hidden;
+    reader.state.activeRows = rows;
+    reader.renderPassage();
     const hebrewFontControl = doc.getElementById("hebrewFont");
     const unsupportedHebrewChoicesDisabled = ["sans", "serif"].every(value => {
       const option = [...hebrewFontControl.options].find(item => item.value === value);
@@ -893,6 +927,11 @@ async function run() {
     const missingCompanionRowRejected = app().alignCompanionRows(
       [{ reference: "Fixture Work 1:3", hebrew: "אָב" }], companionHebrewRows
     ) === null;
+    const gereshInput = "גְּמָ׳";
+    const transliterator = await app().loadTransliterator();
+    const gereshLatin = await app().transliterateVerse(transliterator, gereshInput);
+    const gereshPairPassesOneToOne = gereshLatin === "gmo'" &&
+      app().hasValidWordPair(app().sourceWordParts(gereshInput), [gereshLatin]);
     const primaryTextVersions = new URLSearchParams(app().textRequestPath(
       "Shabbat 2a", ["he|Wikisource Talmud Bavli", "en|Sefaria Community Translation"]
     ).split("?")[1]).getAll("version");
@@ -934,7 +973,7 @@ async function run() {
       ok: readingChromeInitiallyHidden && launcherHadFocus && launcherFocusReveals && launcherExpandedReveals &&
         touchMenuOpens && touchMenuCloses &&
         responsiveReflow && orientationReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
-        missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping &&
+        missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping && englishOverflowContinuationRenders &&
         unsupportedHebrewChoicesDisabled && staleHebrewChoiceRemapped && selectedEmptyTrackFallsBackToAvailable &&
         unavailableLatinFallbackWithheld && printColumnGapUsesPoints &&
         printFontPlannerMapping &&
@@ -956,7 +995,7 @@ async function run() {
         safeEmphasisMapped &&
         sessionCsrfUiErrorsPreserveState && publicSessionControlsCorrect &&
         verifiedCompanionWordRows && companionMismatchRejected && missingCompanionRowRejected &&
-        companionRequestSeparated && attributionStaysAtPageBottom &&
+        companionRequestSeparated && attributionStaysAtPageBottom && gereshPairPassesOneToOne &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
@@ -995,7 +1034,7 @@ async function run() {
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
-      sharedLayout: { missingPlanFailsClosed, malformedWasmFailsClosed, sharedPlanToDomExact, planDomFailureReason: sharedPlanToDomFailureReason, sharedRequestMapping, unsupportedHebrewChoicesDisabled, staleHebrewChoiceRemapped, selectedEmptyTrackFallsBackToAvailable, unavailableLatinFallbackWithheld, printColumnGapUsesPoints, printFontPlannerMapping },
+      sharedLayout: { missingPlanFailsClosed, malformedWasmFailsClosed, sharedPlanToDomExact, planDomFailureReason: sharedPlanToDomFailureReason, sharedRequestMapping, englishOverflowContinuationRenders, overflowPairedRowCount: pairedRowCount, englishContinuationRowCount: englishContinuationRows.length, pairedTracksStillOneToOne, continuationIsEnglishOnly, unsupportedHebrewChoicesDisabled, staleHebrewChoiceRemapped, selectedEmptyTrackFallsBackToAvailable, unavailableLatinFallbackWithheld, printColumnGapUsesPoints, printFontPlannerMapping },
       resizeLayoutDebug,
       plannerLimits: { transliterationEmergencyScale, transliterationCompressionWarningVisible, nativeHyphenationMapped, safeEmphasisMapped },
       controlParity: {
@@ -1053,7 +1092,7 @@ async function run() {
       sparseSelectionDoesNotPrintDisabledText,
       serviceWorkerCacheRevised,
       print: { successfulPrintCalls, oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
-      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, companionRequestSeparated, attributionStaysAtPageBottom },
+      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, companionRequestSeparated, attributionStaysAtPageBottom, gereshLatin, gereshPairPassesOneToOne },
       pdfCreated: false
     };
     output.textContent = JSON.stringify(result, null, 2);
@@ -1163,9 +1202,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="reader-pwa-reflow-print-") as temporary:
         temp = Path(temporary)
         reader_copy = temp / "reader"
-        shutil.copytree(PWA, reader_copy)
+        # The WASM wrapper crate lives under the PWA source tree. Never copy
+        # its Cargo target cache into this short-lived browser fixture.
+        shutil.copytree(PWA, reader_copy, ignore=shutil.ignore_patterns("target"))
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

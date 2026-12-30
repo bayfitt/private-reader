@@ -96,7 +96,7 @@ fn display_verse(source: &str) -> String {
             if plain.is_empty() {
                 String::new()
             } else {
-                display_word(word, &plain)
+                normalize_hebrew_punctuation(&display_word(word, &plain))
             }
         })
         .filter(|word| !word.is_empty())
@@ -135,6 +135,16 @@ fn display_word(source: &str, plain: &str) -> String {
         .collect()
 }
 
+fn normalize_hebrew_punctuation(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\u{05f3}' => '\'',
+            '\u{05f4}' => '"',
+            other => other,
+        })
+        .collect()
+}
+
 fn is_trope(c: char) -> bool {
     matches!(c, '\u{0591}'..='\u{05ae}' | '\u{05bd}')
 }
@@ -146,6 +156,16 @@ mod tests {
     #[test]
     fn pointed_source_matches_native_display_projection() {
         assert_eq!(display_verse("אָב"), "ov");
+    }
+
+    #[test]
+    fn shabbat_2a_geresh_projects_ascii_apostrophe() {
+        assert_eq!(display_verse("גְּמָ׳"), "gmo'");
+    }
+
+    #[test]
+    fn hebrew_quote_marks_map_to_ascii_punctuation() {
+        assert_eq!(normalize_hebrew_punctuation("׳״"), "'\"");
     }
 
     #[cfg(target_arch = "wasm32")]
