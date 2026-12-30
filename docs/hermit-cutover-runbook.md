@@ -26,8 +26,11 @@ The PWA regression fixture covers continuous layout, Hebrew/transliteration
 pairing, English fitting, print controls, and page-bottom commentary layout
 using synthetic data. It also verifies that the web manifest declares real
 192×192 and 512×512 PNG icons and that the service worker precaches both. It
-stubs the browser print call and creates no PDF. A real authenticated Android
-install, browser preview, and print acceptance are still required.
+stubs the browser print call and creates no PDF. The v21 canary PWA was
+installed and opened as a standalone WebappActivity on the dedicated API 36
+ReaderLab emulator. The emulator had no invitation, so authenticated reading
+and real print-preview acceptance remain open. The physical OnePlus was not
+reachable over ADB during this verification.
 
 The shared screen planner keeps Hebrew and transliteration rows paired and
 applies the selected transliteration compression limit to grouped rows. If a
@@ -43,33 +46,43 @@ separate PWA browser print path or a real Android print preview.
 
 ## Current evidence and open gates
 
-At source `bebe3add`, the guest and read-only snapshot passed the isolated
-current-source E2E harness with fresh disposable state and no public egress.
-The result was `http_and_browser_smoke_pass`: 39 checks, five gates passed,
-one not applicable, and 15 not run. Authenticated pinned catalog and passage
-reads and the Secure/HttpOnly browser cookie survived a guest restart. No
-production invitation or production state was used, and the run created no
-PDF.
+The current checkout is at source `3f169f5`. Its refreshed Hermit guest
+passed the isolated Uhyve E2E harness against a read-only snapshot with 3,784
+shards and fresh disposable broker, invitation, and session state. The result
+was `http_and_browser_smoke_pass`: five gates passed, one not applicable, and
+15 not run. Authenticated pinned catalog and passage reads and the
+Secure/HttpOnly browser cookie survived a guest restart. The test had no
+default route, public egress, Asterinas access, or host-renderer fallback. It
+used no production invitation or production state and created no PDF.
 
-The v21 tailnet-only HTTPS canary served the installable shell, manifest,
-service worker and both declared PNG icon sizes. Its 30 one-minute health
-samples all passed, including anonymous print denial (401) and confirmation
-that the default `/reader/` route remained v19. A live HTTPS proxy probe with
+The v21 tailnet-only HTTPS canary at `:30443` served the installable shell,
+manifest, service worker and both declared PNG icon sizes. It remains on the
+older canary guest and shell source; the refreshed `3f169f5` guest has only
+been tested in the isolated Uhyve run. The default `/reader/` route at `:443`
+and the pilot at `:29443` still serve v19. A live HTTPS proxy probe with
 missing request provenance returned 403; the expected HTTPS Origin,
 same-origin Fetch Metadata and custom header with a deliberately nonexistent
 invitation reached invite validation and returned 401. This confirms the
 same-origin guard is reachable through the proxy, but does not prove a
-successful authenticated exchange through the live route. The synthetic PWA
-fixture passed layout and print-geometry checks but stubs `window.print()` and
-creates no PDF. The physical-device install and real print preview remain
-unverified. The established Asterinas production route remains unchanged; do
-not treat the canary as the production endpoint.
+successful authenticated exchange through the live route.
+
+The updated PWA fixture passed exact synthetic Hebrew/transliteration pairing,
+English compression, controls, print geometry, bottom commentary and
+overflow-continuation checks. It stubs `window.print()` and creates no PDF.
+On ReaderLab API 36, Chrome installed the `Reader` PWA from `:30443`; tapping
+the launcher entry opened
+`com.android.chrome/org.chromium.chrome.browser.webapps.WebappActivity` with
+browser controls hidden. The invitation gate prevented an authenticated
+passage check and real print preview. The OnePlus ADB endpoints were
+unreachable. The established Asterinas production route remains unchanged;
+do not treat the canary or the isolated current-source guest as the
+production endpoint.
 
 Production identity and state inventory, encrypted backup and restore,
 single-writer transfer, host reboot and volume-unlock recovery, authenticated
-phone reading, real print preview, and route rollback remain open. The PWA
-print path uses the browser print dialog. The separate server PDF endpoint
-does not currently carry the PWA-selected commentary contract.
+phone or emulator reading, real print preview, and route rollback remain open.
+The PWA print path uses the browser print dialog. The separate server PDF
+endpoint does not currently carry the PWA-selected commentary contract.
 
 ## Private change record
 
