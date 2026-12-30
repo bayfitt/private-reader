@@ -254,6 +254,25 @@ elif [[ -n $manifest_sha256 ]]; then
 	fail "--manifest-sha256 requires --state-dir"
 fi
 
+# Public Reader mode trusts a forwarded client IP only from the host-side TAP
+# peer. The wrapper knows that peer from the static guest network config; do
+# not accept a guest-supplied override or trust X-Forwarded-For on DHCP.
+public_reader=0
+for argument in "${guest_args[@]}"; do
+	if [[ $argument == --public-reader ]]; then
+		public_reader=1
+	fi
+done
+if ((public_reader)); then
+	[[ $ipv4_mode == static ]] || fail "--public-reader requires static IPv4 TAP networking"
+	[[ -n $manifest_sha256 && -n $state_dir ]] || fail "--public-reader requires --state-dir and --manifest-sha256"
+	for argument in "${guest_args[@]}"; do
+		[[ $argument != --trusted-proxy-ip && $argument != --trusted-proxy-ip=* ]] || \
+			fail "--trusted-proxy-ip is managed by the runner when --public-reader is enabled"
+	done
+	guest_args=("${guest_args[0]}" --trusted-proxy-ip "$gateway" "${guest_args[@]:1}")
+fi
+
 tmp_base=${TMPDIR:-/tmp}
 [[ -d $tmp_base ]] || fail "temporary directory does not exist: $tmp_base"
 temp_dir=$(mktemp -d "$tmp_base/reader-hermit-uhyve.XXXXXX")

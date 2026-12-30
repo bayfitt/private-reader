@@ -55,6 +55,8 @@ async fn run_broker(
     mut db: Registry,
     snapshot: Arc<reader_hub::catalog::Snapshot>,
     cookie_name: String,
+    public_reader: bool,
+    trusted_proxy_ip: Option<IpAddr>,
     config: Config,
     keys: sync::Keys,
     secret: state::Key,
@@ -88,7 +90,14 @@ async fn run_broker(
         result = sync::run_with_jobs(socket, keys, peers, jobs) => result,
         result = management::run(dir, app.clone(), authorized) => result,
         result = onion::run(dir, app.clone(), subscriptions) => result,
-        result = browser_http::run(web_address, app.clone(), snapshot, &cookie_name) => result,
+        result = browser_http::run(
+            web_address,
+            app.clone(),
+            snapshot,
+            &cookie_name,
+            public_reader,
+            trusted_proxy_ip,
+        ) => result,
         result = nostr::run_with_binding(dir, app, nostr_binding, route_ready) => result,
     }
 }
@@ -103,7 +112,11 @@ async fn supervise_hub(exit: tokio::sync::oneshot::Receiver<Result<()>>) -> Resu
 
 #[cfg(target_os = "hermit")]
 fn main() -> Result<()> {
-    let (pin, cookie_name) = browser_http::parse_startup_args(std::env::args().skip(1))?;
+    let startup = browser_http::parse_startup_args(std::env::args().skip(1))?;
+    let pin = startup.manifest_sha256;
+    let cookie_name = startup.cookie_name;
+    let public_reader = startup.public_reader;
+    let trusted_proxy_ip = startup.trusted_proxy_ip;
     let state_root = Path::new("/state");
     let reader = state_root.join("reader");
     raw::attach("/state/reader.slots", false).context("attach private durable state")?;
@@ -160,7 +173,19 @@ fn main() -> Result<()> {
         .build()?;
     runtime.block_on(async {
         tokio::select! {
-            result = run_broker(&reader, broker, snapshot.clone(), cookie_name, config, keys, secret, nostr_binding_tx, route_ready_tx) => result,
+            result = run_broker(
+                &reader,
+                broker,
+                snapshot.clone(),
+                cookie_name,
+                public_reader,
+                trusted_proxy_ip,
+                config,
+                keys,
+                secret,
+                nostr_binding_tx,
+                route_ready_tx,
+            ) => result,
             result = supervise_hub(hub_done) => result,
         }
     })

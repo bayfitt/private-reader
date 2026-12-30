@@ -6,6 +6,41 @@ They use a separate network namespace, guest, and private Unix-socket proxy.
 The guest namespace has no default route; HTTPS is terminated by the operator's
 tailnet gateway outside the guest.
 
+The candidate guest unit opts into public, read-only Reader access. A Reader
+visit no longer needs an invitation. The guest still serves only resources in
+the snapshot's closed read allowlist, and PDF rendering accepts only the
+validated print request shape. Session exchange remains available for existing
+operator workflows; this flag does not enable the separate management listener
+or change any existing route.
+
+## Public Reader limits and proxy identity
+
+With `--public-reader`, the guest applies an in-memory token bucket per client
+IP: 90 Reader HTTP requests in the initial burst, refilling at 90 per minute;
+PDF renders have a separate burst of 2 and refill one request every 15 seconds.
+Print requests also consume the general Reader bucket. The guest keeps up to
+4096 per-IP buckets; if that table is full, unknown IPs share a bounded
+overflow bucket rather than evicting established clients. Rejected requests get
+HTTP 429 and `Retry-After`. Existing global limits still cap the guest at 32
+concurrent HTTP requests and one PDF render at a time. Restarting the guest
+resets these in-memory limits; clients behind the same NAT share a quota.
+
+Per-client limits depend on the trusted HTTPS proxy identity. Public mode is
+accepted only with static IPv4 TAP networking. The Uhyve runner passes the
+configured host-side TAP gateway as `--trusted-proxy-ip`, and the guest uses
+`X-Forwarded-For` only when the TCP peer matches that address. Do not expose the
+guest listener directly or put an untrusted proxy in front of it. The service
+template remains a candidate deployment: it does not enable or alter a live
+Tailscale Serve or Funnel route.
+
+Use one Tailscale Serve proxy hop to the pilot socket. Tailscale Serve replaces
+`X-Forwarded-For` with the connection source address at each proxy hop, so a
+Serve-to-Serve chain can collapse all clients behind the second proxy into one
+rate-limit key. This host's existing default HTTPS Reader paths pass through a
+second Serve listener at `:29443`; per-client rate limiting must be verified on
+the direct tailnet port or after routing the default paths directly to the
+socket. See [Tailscale Serve's forwarded-header implementation](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go#L1133-L1145).
+
 ## Unit roles
 
 - The network-namespace unit creates loopback and the guest TAP interface,

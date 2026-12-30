@@ -6,6 +6,12 @@ and optional DERP. The HTTP-only package is a compatibility build. The guest
 serves HTTP behind an operator-managed HTTPS gateway; this guide builds and
 tests artifacts but does not switch a production route.
 
+The guest defaults to invitation-gated browser reads. The isolated pilot unit
+opts into `--public-reader`: no invitation is required for the PWA's allowlisted
+read routes or validated print requests. This mode does not expose the separate
+management listener, and it does not change a live Tailscale Serve or Funnel
+route.
+
 ## Build the guest
 
 From the repository root, build the full-network guest:
@@ -58,14 +64,18 @@ identities outside the repository. Use disposable state for rehearsals and
 verify that the guest has no default route. Never reuse production state or
 service identities in a lab guest.
 
-For an operator-managed HTTPS route, verify certificate-checked HTTPS, shell
-and service-worker hashes, anonymous denial on session and print routes, and
-same-origin browser requests. The browser invitation and logout routes require
-an HTTPS Origin and X-Private-Reader-Request: same-origin. When present,
-Sec-Fetch-Site must equal same-origin. Logout additionally requires an
-application/json body containing an empty object. The backend does not emit
-CORS allow headers. Verify these headers through the actual HTTPS proxy; a
-source-level test alone does not establish proxy behavior.
+For an operator-managed HTTPS route in default invite-gated mode, verify
+certificate-checked HTTPS, shell and service-worker hashes, anonymous denial on
+data and print routes, and same-origin browser requests. For `--public-reader`,
+verify anonymous reads from the snapshot allowlist, no invitation screen,
+HTTP 404 for off-allowlist paths, HTTP 429 at the documented limits, accepted
+same-origin print requests, and rejected cross-origin print requests. Browser
+session exchange and logout still require an HTTPS Origin and
+X-Private-Reader-Request: same-origin. When present, Sec-Fetch-Site must equal
+same-origin. Logout additionally requires an application/json body containing
+an empty object. The backend does not emit CORS allow headers. Verify these
+headers through the actual HTTPS proxy; a source-level test alone does not
+establish proxy behavior.
 
 The guest defaults to the session cookie name `private_reader_session`. When
 testing two backend versions on different HTTPS ports of the same hostname,
@@ -112,6 +122,8 @@ anonymous print denial, and process-restart recovery. An optional Chrome probe
 uses synthetic state and a disposable certificate. It does not verify the live
 gateway certificate, authenticated phone reading, host reboot, durable-volume
 restore, production state migration, or printer-driver output.
+This invitation-based harness currently covers the default gated mode; it does
+not yet prove public-mode reads or print preview.
 
 ## Production boundary
 

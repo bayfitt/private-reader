@@ -8,9 +8,10 @@ use reader_hub::catalog::{self, Snapshot};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -29,14 +30,27 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 20 * 1024;
 const MAX_SESSION_BODY_BYTES: usize = 4 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+const MAX_RATE_LIMIT_CLIENTS: usize = 4096;
+const RATE_LIMIT_CLIENT_IDLE: Duration = Duration::from_secs(5 * 60);
+const RATE_LIMIT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const READ_RATE_BURST: f64 = 90.0;
+const READ_RATE_PER_SECOND: f64 = 1.5;
+const PRINT_RATE_BURST: f64 = 2.0;
+const PRINT_RATE_PER_SECOND: f64 = 1.0 / 15.0;
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_SESSION_LIFETIME: u64 = 30 * 24 * 60 * 60;
 pub const HTTP_PORT: u16 = 8081;
 
-pub(crate) fn parse_startup_args(
-    args: impl IntoIterator<Item = String>,
-) -> Result<(String, String)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartupOptions {
+    pub manifest_sha256: String,
+    pub cookie_name: String,
+    pub public_reader: bool,
+    pub trusted_proxy_ip: Option<IpAddr>,
+}
+
+pub(crate) fn parse_startup_args(args: impl IntoIterator<Item = String>) -> Result<StartupOptions> {
     let mut args = args.into_iter();
     let pin = args
         .next()
@@ -45,25 +59,51 @@ pub(crate) fn parse_startup_args(
         pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "expected one 64-character snapshot manifest SHA-256"
     );
-    let cookie_name = match args.next() {
-        None => DEFAULT_COOKIE_NAME.to_owned(),
-        Some(option) if option == "--session-cookie-name" => args
-            .next()
-            .context("--session-cookie-name requires a cookie name")?,
-        Some(option) => option
-            .strip_prefix("--session-cookie-name=")
-            .map(str::to_owned)
-            .context("unexpected Reader backend argument")?,
-    };
-    ensure!(
-        args.next().is_none(),
-        "unexpected trailing Reader backend argument"
-    );
+    let mut cookie_name = DEFAULT_COOKIE_NAME.to_owned();
+    let mut cookie_name_seen = false;
+    let mut public_reader = false;
+    let mut trusted_proxy_ip = None;
+    while let Some(option) = args.next() {
+        if option == "--session-cookie-name" {
+            ensure!(!cookie_name_seen, "duplicate session cookie option");
+            cookie_name_seen = true;
+            cookie_name = args
+                .next()
+                .context("--session-cookie-name requires a cookie name")?;
+        } else if let Some(value) = option.strip_prefix("--session-cookie-name=") {
+            ensure!(!cookie_name_seen, "duplicate session cookie option");
+            cookie_name_seen = true;
+            cookie_name = value.to_owned();
+        } else if option == "--public-reader" {
+            ensure!(!public_reader, "duplicate --public-reader option");
+            public_reader = true;
+        } else if option == "--trusted-proxy-ip" {
+            ensure!(trusted_proxy_ip.is_none(), "duplicate trusted proxy option");
+            let value = args
+                .next()
+                .context("--trusted-proxy-ip requires an IP address")?;
+            trusted_proxy_ip = Some(value.parse().context("invalid trusted proxy IP address")?);
+        } else if let Some(value) = option.strip_prefix("--trusted-proxy-ip=") {
+            ensure!(trusted_proxy_ip.is_none(), "duplicate trusted proxy option");
+            trusted_proxy_ip = Some(value.parse().context("invalid trusted proxy IP address")?);
+        } else {
+            anyhow::bail!("unexpected Reader backend argument");
+        }
+    }
     ensure!(
         valid_cookie_name(&cookie_name),
         "session cookie name is not a valid HTTP cookie token"
     );
-    Ok((pin.to_ascii_lowercase(), cookie_name))
+    ensure!(
+        !public_reader || trusted_proxy_ip.is_some(),
+        "--public-reader requires --trusted-proxy-ip from the private TAP gateway"
+    );
+    Ok(StartupOptions {
+        manifest_sha256: pin.to_ascii_lowercase(),
+        cookie_name,
+        public_reader,
+        trusted_proxy_ip,
+    })
 }
 
 fn valid_cookie_name(value: &str) -> bool {
@@ -87,7 +127,136 @@ struct Request {
     origin: Option<String>,
     sec_fetch_site: Option<String>,
     same_origin_marker: Option<String>,
+    forwarded_for: Option<String>,
     body: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    updated_at: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, now: Instant) -> Self {
+        Self {
+            tokens: capacity,
+            updated_at: now,
+        }
+    }
+
+    fn consume(&mut self, capacity: f64, refill_per_second: f64, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.updated_at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * refill_per_second).min(capacity);
+        self.updated_at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return None;
+        }
+        let seconds = ((1.0 - self.tokens) / refill_per_second).ceil().max(1.0) as u64;
+        Some(Duration::from_secs(seconds))
+    }
+}
+
+#[derive(Debug)]
+struct ClientLimits {
+    requests: TokenBucket,
+    prints: TokenBucket,
+    last_seen: Instant,
+}
+
+impl ClientLimits {
+    fn new(now: Instant) -> Self {
+        Self {
+            requests: TokenBucket::new(READ_RATE_BURST, now),
+            prints: TokenBucket::new(PRINT_RATE_BURST, now),
+            last_seen: now,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LimiterState {
+    clients: HashMap<IpAddr, ClientLimits>,
+    overflow: ClientLimits,
+    last_sweep: Instant,
+}
+
+#[derive(Debug)]
+struct RequestRateLimiter {
+    state: Mutex<LimiterState>,
+}
+
+impl RequestRateLimiter {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            state: Mutex::new(LimiterState {
+                clients: HashMap::new(),
+                overflow: ClientLimits::new(now),
+                last_sweep: now,
+            }),
+        }
+    }
+
+    fn admit(&self, client: IpAddr, is_print: bool) -> Option<Duration> {
+        self.admit_at(client, is_print, Instant::now())
+    }
+
+    fn admit_at(&self, client: IpAddr, is_print: bool, now: Instant) -> Option<Duration> {
+        let Ok(mut state) = self.state.lock() else {
+            return Some(Duration::from_secs(1));
+        };
+        if now.saturating_duration_since(state.last_sweep) >= RATE_LIMIT_SWEEP_INTERVAL {
+            state.clients.retain(|_, limits| {
+                now.saturating_duration_since(limits.last_seen) < RATE_LIMIT_CLIENT_IDLE
+            });
+            state.last_sweep = now;
+        }
+        let known_client = state.clients.contains_key(&client);
+        let overflow = !known_client && state.clients.len() >= MAX_RATE_LIMIT_CLIENTS;
+        let limits = if overflow {
+            // Once the bounded per-IP table is full, unknown IPs share a
+            // separate bucket instead of evicting established quotas.
+            &mut state.overflow
+        } else {
+            state
+                .clients
+                .entry(client)
+                .or_insert_with(|| ClientLimits::new(now))
+        };
+        limits.last_seen = now;
+        if let Some(wait) = limits
+            .requests
+            .consume(READ_RATE_BURST, READ_RATE_PER_SECOND, now)
+        {
+            return Some(wait);
+        }
+        if is_print {
+            limits
+                .prints
+                .consume(PRINT_RATE_BURST, PRINT_RATE_PER_SECOND, now)
+        } else {
+            None
+        }
+    }
+}
+
+fn trusted_client_ip(
+    peer: SocketAddr,
+    forwarded_for: Option<&str>,
+    trusted_proxy_ip: Option<IpAddr>,
+) -> IpAddr {
+    if trusted_proxy_ip == Some(peer.ip()) {
+        if let Some(value) = forwarded_for {
+            if !value.contains(',') {
+                if let Ok(address) = value.parse::<IpAddr>() {
+                    return address;
+                }
+            }
+        }
+    }
+    peer.ip()
 }
 
 #[derive(Deserialize)]
@@ -106,10 +275,16 @@ pub async fn run<App: RegistryAccess>(
     controller: Arc<App>,
     snapshot: Arc<Snapshot>,
     cookie_name: &str,
+    public_reader: bool,
+    trusted_proxy_ip: Option<IpAddr>,
 ) -> Result<()> {
     ensure!(
         valid_cookie_name(cookie_name),
         "session cookie name is not a valid HTTP cookie token"
+    );
+    ensure!(
+        !public_reader || trusted_proxy_ip.is_some(),
+        "public Reader access needs the private TAP gateway as a trusted proxy"
     );
     let cookie_name: Arc<str> = Arc::from(cookie_name);
     let listener = TcpListener::bind(address)
@@ -117,9 +292,10 @@ pub async fn run<App: RegistryAccess>(
         .with_context(|| format!("bind private Reader PWA listener at {address}"))?;
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let render_permits = Arc::new(Semaphore::new(1));
-    eprintln!("reader-hermit: private browser HTTP ready at {address}");
+    let rate_limiter = Arc::new(RequestRateLimiter::new());
+    eprintln!("reader-hermit: browser HTTP ready at {address}; public_read_only={public_reader}");
     loop {
-        let (stream, _) = listener.accept().await.context("accept PWA request")?;
+        let (stream, peer_addr) = listener.accept().await.context("accept PWA request")?;
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             drop(stream);
             continue;
@@ -128,10 +304,21 @@ pub async fn run<App: RegistryAccess>(
         let db = snapshot.clone();
         let render_permits = render_permits.clone();
         let cookie_name = cookie_name.clone();
+        let rate_limiter = rate_limiter.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) =
-                handle_connection(stream, app, db, render_permits, cookie_name).await
+            if let Err(error) = handle_connection(
+                stream,
+                peer_addr,
+                app,
+                db,
+                render_permits,
+                cookie_name,
+                rate_limiter,
+                public_reader,
+                trusted_proxy_ip,
+            )
+            .await
             {
                 // Never include request headers or bodies: they carry bearer
                 // credentials and may contain private invitation links.
@@ -143,15 +330,40 @@ pub async fn run<App: RegistryAccess>(
 
 async fn handle_connection<App: RegistryAccess>(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     controller: Arc<App>,
     snapshot: Arc<Snapshot>,
     render_permits: Arc<Semaphore>,
     cookie_name: Arc<str>,
+    rate_limiter: Arc<RequestRateLimiter>,
+    public_reader: bool,
+    trusted_proxy_ip: Option<IpAddr>,
 ) -> Result<()> {
     let request = match read_request(&mut stream).await {
         Ok(request) => request,
         Err(_) => return write_response(&mut stream, 400, "text/plain", b"", "").await,
     };
+    let client_ip = trusted_client_ip(
+        peer_addr,
+        request.forwarded_for.as_deref(),
+        trusted_proxy_ip,
+    );
+    if public_reader {
+        if let Some(retry_after) = rate_limiter.admit(client_ip, request.target == PRINT_ROUTE) {
+            let seconds = retry_after
+                .as_secs()
+                .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+                .max(1);
+            return write_response(
+                &mut stream,
+                429,
+                "text/plain",
+                b"Too many requests",
+                &format!("Retry-After: {seconds}\r\n"),
+            )
+            .await;
+        }
+    }
     if request.method == "GET" && !request.body.is_empty() {
         return write_response(&mut stream, 400, "text/plain", b"", "").await;
     }
@@ -173,6 +385,7 @@ async fn handle_connection<App: RegistryAccess>(
                     &controller,
                     request.cookie.as_deref(),
                     &cookie_name,
+                    public_reader,
                 )
                 .await
             }
@@ -190,7 +403,17 @@ async fn handle_connection<App: RegistryAccess>(
         if !is_json_content_type(request.content_type.as_deref()) {
             return write_response(&mut stream, 415, "text/plain", b"", "").await;
         }
-        match session_status_code(&controller, request.cookie.as_deref(), &cookie_name).await {
+        if public_reader && !has_same_origin_browser_provenance(&request) {
+            return write_response(&mut stream, 403, "text/plain", b"", "").await;
+        }
+        match session_status_code_with_mode(
+            &controller,
+            request.cookie.as_deref(),
+            &cookie_name,
+            public_reader,
+        )
+        .await
+        {
             Err(_) => return write_response(&mut stream, 503, "text/plain", b"", "").await,
             Ok(204) => (),
             Ok(401) => return write_response(&mut stream, 401, "text/plain", b"", "").await,
@@ -232,7 +455,17 @@ async fn handle_connection<App: RegistryAccess>(
         return serve_snapshot(&mut stream, snapshot, &request.target).await;
     }
     if is_private_path(path) {
-        match session_status_code(&controller, request.cookie.as_deref(), &cookie_name).await {
+        if public_reader {
+            return serve_snapshot(&mut stream, snapshot, &request.target).await;
+        }
+        match session_status_code_with_mode(
+            &controller,
+            request.cookie.as_deref(),
+            &cookie_name,
+            false,
+        )
+        .await
+        {
             Err(_) => return write_response(&mut stream, 503, "text/plain", b"", "").await,
             Ok(204) => return serve_snapshot(&mut stream, snapshot, &request.target).await,
             Ok(401) => return write_response(&mut stream, 401, "text/plain", b"", "").await,
@@ -311,12 +544,19 @@ async fn session_status<App: RegistryAccess>(
     controller: &Arc<App>,
     cookie: Option<&str>,
     cookie_name: &str,
+    public_reader: bool,
 ) -> Result<()> {
-    let code = match session_status_code(controller, cookie, cookie_name).await {
-        Ok(code) => code,
-        Err(_) => 503,
+    let code =
+        match session_status_code_with_mode(controller, cookie, cookie_name, public_reader).await {
+            Ok(code) => code,
+            Err(_) => 503,
+        };
+    let access_mode = if code == 204 && public_reader {
+        "X-Private-Reader-Access-Mode: public\r\n"
+    } else {
+        ""
     };
-    write_response(stream, code, "text/plain", b"", "").await
+    write_response(stream, code, "text/plain", b"", access_mode).await
 }
 
 async fn session_status_code<App: RegistryAccess>(
@@ -324,6 +564,18 @@ async fn session_status_code<App: RegistryAccess>(
     cookie: Option<&str>,
     cookie_name: &str,
 ) -> Result<u16> {
+    session_status_code_with_mode(controller, cookie, cookie_name, false).await
+}
+
+async fn session_status_code_with_mode<App: RegistryAccess>(
+    controller: &Arc<App>,
+    cookie: Option<&str>,
+    cookie_name: &str,
+    public_reader: bool,
+) -> Result<u16> {
+    if public_reader {
+        return Ok(204);
+    }
     let Some(token) = cookie.and_then(|value| session_cookie(value, cookie_name)) else {
         return Ok(401);
     };
@@ -570,6 +822,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     let mut origin = None;
     let mut sec_fetch_site = None;
     let mut same_origin_marker = None;
+    let mut forwarded_for = None;
     let mut content_length = None;
     let mut host_seen = false;
     for line in lines {
@@ -610,6 +863,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
                 "duplicate same-origin request header"
             );
             same_origin_marker = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+            ensure!(forwarded_for.is_none(), "duplicate X-Forwarded-For header");
+            forwarded_for = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("host") {
             ensure!(!host_seen && !value.is_empty(), "invalid Host header");
             host_seen = true;
@@ -640,6 +896,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
         origin,
         sec_fetch_site,
         same_origin_marker,
+        forwarded_for,
         body,
     })
 }
@@ -702,6 +959,7 @@ async fn write_response(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         415 => "Unsupported Media Type",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
@@ -730,15 +988,18 @@ mod tests {
     use super::{
         derived_session_token, handle_logout_post, handle_session_post,
         has_same_origin_browser_provenance, is_empty_json_object, is_json_content_type,
-        is_private_path, parse_startup_args, read_request, session_cookie, session_status_code,
-        valid_cookie_name, valid_hex, valid_session_token, RegistryAccess, Request, PRINT_ROUTE,
+        is_private_path, parse_startup_args, read_request, session_cookie, session_status,
+        session_status_code, session_status_code_with_mode, trusted_client_ip, valid_cookie_name,
+        valid_hex, valid_session_token, RegistryAccess, Request, RequestRateLimiter,
+        StartupOptions, PRINT_ROUTE,
     };
     use crate::state;
     use std::{
+        net::{IpAddr, SocketAddr},
         os::unix::fs::PermissionsExt,
         path::PathBuf,
         sync::{Arc, Mutex},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -856,6 +1117,7 @@ mod tests {
             "Origin: https://reader.tailnet.ts.net\r\nOrigin: https://other.tailnet.ts.net\r\n",
             "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-site\r\n",
             "X-Private-Reader-Request: same-origin\r\nX-Private-Reader-Request: same-origin\r\n",
+            "X-Forwarded-For: 203.0.113.8\r\nX-Forwarded-For: 203.0.113.9\r\n",
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -919,7 +1181,12 @@ mod tests {
         let pin = "A".repeat(64);
         assert_eq!(
             parse_startup_args([pin.clone()]).unwrap(),
-            ("a".repeat(64), super::DEFAULT_COOKIE_NAME.to_owned())
+            StartupOptions {
+                manifest_sha256: "a".repeat(64),
+                cookie_name: super::DEFAULT_COOKIE_NAME.to_owned(),
+                public_reader: false,
+                trusted_proxy_ip: None,
+            }
         );
         assert_eq!(
             parse_startup_args([
@@ -928,7 +1195,12 @@ mod tests {
                 "private_reader_session_v20".to_owned()
             ])
             .unwrap(),
-            ("a".repeat(64), "private_reader_session_v20".to_owned())
+            StartupOptions {
+                manifest_sha256: "a".repeat(64),
+                cookie_name: "private_reader_session_v20".to_owned(),
+                public_reader: false,
+                trusted_proxy_ip: None,
+            }
         );
         assert_eq!(
             parse_startup_args([
@@ -936,7 +1208,24 @@ mod tests {
                 "--session-cookie-name=reader_canary".to_owned()
             ])
             .unwrap(),
-            ("a".repeat(64), "reader_canary".to_owned())
+            StartupOptions {
+                manifest_sha256: "a".repeat(64),
+                cookie_name: "reader_canary".to_owned(),
+                public_reader: false,
+                trusted_proxy_ip: None,
+            }
+        );
+        let public = parse_startup_args([
+            pin.clone(),
+            "--public-reader".to_owned(),
+            "--trusted-proxy-ip".to_owned(),
+            "10.254.252.1".to_owned(),
+        ])
+        .unwrap();
+        assert!(public.public_reader);
+        assert_eq!(
+            public.trusted_proxy_ip,
+            Some("10.254.252.1".parse().unwrap())
         );
         for arguments in [
             vec![pin.clone(), "--session-cookie-name".to_owned()],
@@ -945,8 +1234,21 @@ mod tests {
                 "--session-cookie-name".to_owned(),
                 "bad; Secure".to_owned(),
             ],
+            vec![
+                pin.clone(),
+                "--session-cookie-name".to_owned(),
+                super::DEFAULT_COOKIE_NAME.to_owned(),
+                "--session-cookie-name=other".to_owned(),
+            ],
             vec![pin.clone(), "--unknown".to_owned()],
             vec![pin.clone(), "unexpected".to_owned(), "extra".to_owned()],
+            vec![pin.clone(), "--public-reader".to_owned()],
+            vec![
+                pin.clone(),
+                "--public-reader".to_owned(),
+                "--trusted-proxy-ip".to_owned(),
+                "not-an-ip".to_owned(),
+            ],
             vec!["not-a-manifest-pin".to_owned()],
         ] {
             assert!(parse_startup_args(arguments).is_err());
@@ -955,6 +1257,123 @@ mod tests {
         assert!(!valid_cookie_name("reader; Path=/"));
         assert!(!valid_cookie_name("reader\r\nSet-Cookie: injected"));
         assert!(!valid_cookie_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn trusted_forwarded_address_is_used_only_from_the_configured_tap_peer() {
+        let trusted = IpAddr::V4("10.254.252.1".parse().unwrap());
+        let forwarded = "203.0.113.8";
+        assert_eq!(
+            trusted_client_ip(
+                SocketAddr::new(trusted, 8081),
+                Some(forwarded),
+                Some(trusted),
+            ),
+            forwarded.parse::<IpAddr>().unwrap()
+        );
+        let other_peer = IpAddr::V4("10.254.252.9".parse().unwrap());
+        assert_eq!(
+            trusted_client_ip(
+                SocketAddr::new(other_peer, 8081),
+                Some(forwarded),
+                Some(trusted),
+            ),
+            other_peer
+        );
+        assert_eq!(
+            trusted_client_ip(
+                SocketAddr::new(trusted, 8081),
+                Some("203.0.113.8, 198.51.100.2"),
+                Some(trusted),
+            ),
+            trusted
+        );
+    }
+
+    #[test]
+    fn request_rate_limit_is_per_client_and_prints_have_a_tighter_bucket() {
+        let limiter = RequestRateLimiter::new();
+        let now = Instant::now();
+        let first = IpAddr::V4("203.0.113.8".parse().unwrap());
+        let second = IpAddr::V4("203.0.113.9".parse().unwrap());
+        for _ in 0..super::READ_RATE_BURST as usize {
+            assert_eq!(limiter.admit_at(first, false, now), None);
+        }
+        assert!(limiter.admit_at(first, false, now).is_some());
+        assert_eq!(
+            limiter.admit_at(first, false, now + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(limiter.admit_at(second, false, now), None);
+
+        let print_limiter = RequestRateLimiter::new();
+        assert_eq!(print_limiter.admit_at(first, true, now), None);
+        assert_eq!(print_limiter.admit_at(first, true, now), None);
+        assert_eq!(
+            print_limiter.admit_at(first, true, now),
+            Some(Duration::from_secs(15))
+        );
+    }
+
+    #[test]
+    fn rate_limiter_client_cap_does_not_evict_existing_buckets() {
+        let limiter = RequestRateLimiter::new();
+        let now = Instant::now();
+        let established = IpAddr::V6("2001:db8::1".parse().unwrap());
+        assert_eq!(limiter.admit_at(established, false, now), None);
+        for suffix in 2..=super::MAX_RATE_LIMIT_CLIENTS as u128 {
+            let address = IpAddr::V6(std::net::Ipv6Addr::from(
+                0x2001_0db8_0000_0000_0000_0000_0000_0000u128 + suffix,
+            ));
+            assert_eq!(limiter.admit_at(address, false, now), None);
+        }
+        for _ in 1..super::READ_RATE_BURST as usize {
+            assert_eq!(limiter.admit_at(established, false, now), None);
+        }
+        assert!(limiter.admit_at(established, false, now).is_some());
+        let new_client = IpAddr::V6("2001:db8::ffff".parse().unwrap());
+        assert_eq!(limiter.admit_at(new_client, false, now), None);
+        let other_new_client = IpAddr::V6("2001:db8::fffe".parse().unwrap());
+        for _ in 1..super::READ_RATE_BURST as usize {
+            assert_eq!(limiter.admit_at(other_new_client, false, now), None);
+        }
+        assert!(limiter.admit_at(new_client, false, now).is_some());
+        assert!(limiter.admit_at(established, false, now).is_some());
+    }
+
+    #[tokio::test]
+    async fn public_reader_session_status_does_not_require_an_invitation() {
+        let (app, path) = test_registry();
+        assert_eq!(
+            session_status_code_with_mode(&app, None, super::DEFAULT_COOKIE_NAME, true)
+                .await
+                .unwrap(),
+            204
+        );
+        drop(app);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_reader_session_response_marks_the_read_only_mode() {
+        let (app, path) = test_registry();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            session_status(&mut stream, &app, None, super::DEFAULT_COOKIE_NAME, true)
+                .await
+                .unwrap();
+            drop(app);
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        server.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(response.contains("X-Private-Reader-Access-Mode: public\r\n"));
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -991,6 +1410,7 @@ mod tests {
             origin: origin.map(str::to_owned),
             sec_fetch_site: site.map(str::to_owned),
             same_origin_marker: marker.map(str::to_owned),
+            forwarded_for: None,
             body: b"{}".to_vec(),
         }
     }
@@ -1006,6 +1426,7 @@ mod tests {
             origin: Some(origin.to_owned()),
             sec_fetch_site: Some(site.to_owned()),
             same_origin_marker: Some("same-origin".to_owned()),
+            forwarded_for: None,
             body: serde_json::to_vec(&serde_json::json!({
                 "invitation": invitation,
                 "session_id": session_id,

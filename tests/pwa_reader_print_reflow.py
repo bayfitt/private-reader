@@ -187,11 +187,38 @@ async function run() {
     reader.state.browserSessionActive = false;
     reader.state.pendingBrowserExchange = null;
     invitationCode.value = "";
+    win.fetch = async () => new win.Response(null, {
+      status: 204,
+      headers: { "X-Private-Reader-Access-Mode": "public" }
+    });
+    const publicSessionActive = await reader.browserSessionIsActive();
+    reader.state.browserSessionActive = publicSessionActive;
+    reader.syncSessionControls();
+    const publicReadOnlyHidesSignOut = publicSessionActive && reader.state.publicReader &&
+      doc.getElementById("signOutButton").hidden;
+    reader.openSettings();
+    const publicSettingsHideSignOut = reader.state.publicReader &&
+      doc.getElementById("settingsDialog").open && doc.getElementById("signOutButton").hidden;
+    doc.getElementById("settingsDialog").close();
+    win.fetch = async () => new win.Response(null, { status: 204 });
+    const inviteSessionActive = await reader.browserSessionIsActive();
+    reader.state.browserSessionActive = inviteSessionActive;
+    reader.syncSessionControls();
+    const inviteSessionKeepsSignOut = inviteSessionActive && !reader.state.publicReader &&
+      !doc.getElementById("signOutButton").hidden;
+    reader.openSettings();
+    const inviteSettingsKeepSignOut = inviteSessionActive &&
+      doc.getElementById("settingsDialog").open && !doc.getElementById("signOutButton").hidden;
+    doc.getElementById("settingsDialog").close();
+    reader.state.browserSessionActive = false;
+    reader.syncSessionControls();
     win.fetch = originalFetch;
     const sessionCsrfUiErrorsPreserveState = invite403RemainsRetryable && logout403DoesNotSignOutLocally;
+    const publicSessionControlsCorrect = publicReadOnlyHidesSignOut && publicSettingsHideSignOut &&
+      inviteSessionKeepsSignOut && inviteSettingsKeepSignOut;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v21-installable-512-icon";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v22-public-read";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /\.\/icons\/reader-native-512\.png/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
@@ -210,6 +237,7 @@ async function run() {
         "private-reader-shell-v20-session-csrf",
         "private-reader-shell-v20-layout-995c62fb",
         "private-reader-shell-v21-installable-512-icon",
+        "private-reader-shell-v22-public-read",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -221,12 +249,13 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 4 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 5 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
+      deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v22-public-read") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -891,7 +920,7 @@ async function run() {
         hebrewCompressionDoesNotChangeRustBreakpoints &&
         transliterationCompressionWarningVisible && nativeHyphenationMapped &&
         safeEmphasisMapped &&
-        sessionCsrfUiErrorsPreserveState &&
+        sessionCsrfUiErrorsPreserveState && publicSessionControlsCorrect &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         sparseSelectionDoesNotPrintDisabledText &&
         printWaitedForFonts && fontReadyAtPrint && !beforePrintRebuilt && cssHidesControls &&
@@ -914,6 +943,10 @@ async function run() {
         passagePaddingRight: passageDefaultStyle.paddingRight
       },
       sessionCsrf: { invite403RemainsRetryable, logout403DoesNotSignOutLocally },
+      publicSessionControls: {
+        publicReadOnlyHidesSignOut, publicSettingsHideSignOut,
+        inviteSessionKeepsSignOut, inviteSettingsKeepSignOut
+      },
       orientation: {
         landscapeViewport,
         landscapeFillsViewport,
@@ -1095,7 +1128,7 @@ def main() -> int:
         reader_copy = temp / "reader"
         shutil.copytree(PWA, reader_copy)
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

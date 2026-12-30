@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v21-installable-512-icon";
+const CACHE = "private-reader-shell-v22-public-read";
 const SHELL = [
   "./",
   "./index.html",

@@ -125,6 +125,7 @@ const state = {
   catalogReady: false,
   apiOrigin: location.origin,
   browserSessionActive: false,
+  publicReader: false,
   pendingBrowserExchange: null,
   activeWork: null,
   activeSectionIndex: -1,
@@ -1380,6 +1381,7 @@ function isSessionError(error) {
 
 function showInvitation(message = "Use an invitation to open your library.") {
   state.browserSessionActive = false;
+  state.publicReader = false;
   state.catalogReady = false;
   state.pins = null;
   state.byTitle.clear();
@@ -1417,10 +1419,18 @@ async function browserSessionIsActive() {
       headers: { Accept: "application/json" }
     });
   } catch (error) { throw error; }
-  if (response.status === 204) return true;
+  if (response.status === 204) {
+    state.publicReader = response.headers.get("X-Private-Reader-Access-Mode") === "public";
+    return true;
+  }
+  state.publicReader = false;
   if (response.status === 401) return false;
   if (response.status === 403) throw new ReaderError("Access to this browser has been turned off. Contact your inviter.", undefined, "session-revoked");
   throw new ReaderError("The Reader service could not check your access. Try again. If it keeps happening, contact your inviter.");
+}
+
+function syncSessionControls() {
+  el("signOutButton").hidden = !state.browserSessionActive || state.publicReader;
 }
 
 async function sessionFetch(path, options) {
@@ -1556,7 +1566,7 @@ function setConnected() {
   document.body.dataset.auth = "connected";
   el("welcomeView").hidden = true;
   setReaderView("library");
-  setConnection("connected", `Your library is ready · ${count} works`);
+  setConnection("connected", `Reader library ready · ${count} works`);
   el("welcomeCopy").textContent = "Choose a work from the library, then select a section to read.";
   el("invitePanel").hidden = true;
   el("libraryStatus").textContent = "Choose a book to begin reading.";
@@ -1569,7 +1579,7 @@ async function bootstrap() {
   document.body.dataset.auth = "checking";
   el("welcomeView").hidden = false;
   el("invitePanel").hidden = true;
-  setConnection("checking", "Opening your private library…");
+  setConnection("checking", "Opening Reader…");
   try {
     if (!await browserSessionIsActive()) {
       showInvitation();
@@ -1579,7 +1589,7 @@ async function bootstrap() {
     document.body.dataset.auth = "connected";
     el("welcomeView").hidden = true;
     setReaderView("library");
-    el("signOutButton").hidden = false;
+    syncSessionControls();
     await loadPins();
     el("librarySearch").disabled = false;
     el("workCount").textContent = `${state.byTitle.size.toLocaleString()} catalog works`;
@@ -3631,7 +3641,7 @@ function openSettings() {
   el("serverOrigin").value = state.apiOrigin;
   el("settingsResult").textContent = "";
   el("settingsResult").removeAttribute("data-state");
-  el("signOutButton").hidden = !state.browserSessionActive;
+  syncSessionControls();
   applyReaderSettings();
   const dialog = el("settingsDialog");
   const launcher = el("readerControlsLauncher");

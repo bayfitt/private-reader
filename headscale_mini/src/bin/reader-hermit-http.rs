@@ -30,13 +30,13 @@ impl browser_http::RegistryAccess for HttpApp {
 
 #[cfg(target_os = "hermit")]
 fn main() -> Result<()> {
-    let (pin, cookie_name) = browser_http::parse_startup_args(std::env::args().skip(1))?;
+    let startup = browser_http::parse_startup_args(std::env::args().skip(1))?;
     let state_root = Path::new("/state");
     let reader = state_root.join("reader");
     raw::attach("/state/reader.slots", false).context("attach private durable state")?;
 
     let snapshot = Arc::new(
-        reader_hub::catalog::load(Path::new("/root"), &pin, true)
+        reader_hub::catalog::load(Path::new("/root"), &startup.manifest_sha256, true)
             .context("verify pinned read-only Reader catalog")?,
     );
     let config = Config::read(&reader)?;
@@ -56,7 +56,14 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         tokio::select! {
             _ = recovery => anyhow::bail!("registry checkpoint unconfirmed, reopen durable state"),
-            result = browser_http::run(address, app, snapshot, &cookie_name) => result,
+            result = browser_http::run(
+                address,
+                app,
+                snapshot,
+                &startup.cookie_name,
+                startup.public_reader,
+                startup.trusted_proxy_ip,
+            ) => result,
         }
     })
 }
