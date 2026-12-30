@@ -25,6 +25,12 @@ HTTP 429 and `Retry-After`. Existing global limits still cap the guest at 32
 concurrent HTTP requests and one PDF render at a time. Restarting the guest
 resets these in-memory limits; clients behind the same NAT share a quota.
 
+Public PDF requests require same-origin browser provenance. HTTPS origins are
+accepted for the tailnet PWA. HTTP origins are accepted only for `localhost`,
+`127.0.0.1`, and `[::1]`, matching the PWA's loopback-only HTTP allowance for
+local and emulator testing. Non-loopback HTTP origins are rejected, and the
+invitation exchange remains HTTPS-only.
+
 Per-client limits depend on the trusted HTTPS proxy identity. Public mode is
 accepted only with static IPv4 TAP networking. The Uhyve runner passes the
 configured host-side TAP gateway as `--trusted-proxy-ip`, and the guest uses

@@ -3,14 +3,15 @@
 
 The smoke runs in a new network namespace with one private TAP and no default
 route, so Asterinas, host PDF workers, and public services cannot be reached.
-It boots the same fresh disposable state twice and checks that its redeemed
-browser session and pinned library reads survive the guest restart. It does
-not create a PDF; the PWA currently uses the browser print dialog.
+The default mode checks an invitation-backed browser session across restart;
+``--public-reader`` checks anonymous allowlisted reads and same-origin print
+provenance across restart. Neither mode claims PWA print-preview parity.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import hashlib
@@ -34,6 +35,7 @@ import tempfile
 import threading
 import time
 from typing import Iterable
+from urllib.parse import quote, urlencode
 
 
 ACK = "I_CONFIRM_DISPOSABLE_ISOLATED_LAB"
@@ -51,8 +53,14 @@ BROWSER_PROVENANCE_HEADERS = {
     "X-Private-Reader-Request": "same-origin",
     "Sec-Fetch-Site": "same-origin",
 }
+PUBLIC_LOOPBACK_PROVENANCE_HEADERS = {
+    "Host": "127.0.0.1",
+    "Origin": "http://127.0.0.1",
+    "X-Private-Reader-Request": "same-origin",
+    "Sec-Fetch-Site": "same-origin",
+}
 READY_MARKERS = (
-    b"reader-hermit: private browser HTTP ready at ",
+    b"reader-hermit: browser HTTP ready at ",
 )
 PWA_SHELL_PATHS = (
     "/reader/index.html",
@@ -83,6 +91,10 @@ GATE_REASONS = (
     ("browser-session-http-contract", "No browser invitation has been redeemed."),
     ("browser-invite-replay", "No browser invitation replay has been attempted."),
     ("authenticated-pinned-library-read", "No private catalog or passage has been fetched."),
+    ("public-reader-session-without-cookie", "No public-mode session status was checked without a browser cookie."),
+    ("public-reader-allowlisted-reads", "No anonymous PWA bootstrap, pinned metadata, catalog, and passage reads were checked in public mode."),
+    ("public-reader-print-provenance", "No anonymous same-origin print request and missing-provenance rejection were checked."),
+    ("public-reader-rate-limit", "No anonymous client was driven past its request bucket and checked for HTTP 429 with Retry-After."),
     ("browser-secure-cookie", "No HTTPS browser has exercised the Secure cookie."),
     ("guest-seccomp", "Hermit is a unikernel; guest Linux seccomp is not applicable."),
     ("uhyve-host-syscall-filter", "The root-running Uhyve host process has no verified syscall filter in this test tier."),
@@ -108,12 +120,25 @@ VERIFIED_HTTP_GATES = frozenset({
     "browser-invite-replay",
     "authenticated-pinned-library-read",
 })
+VERIFIED_PUBLIC_HTTP_GATES = frozenset({
+    "public-reader-session-without-cookie",
+    "public-reader-allowlisted-reads",
+    "public-reader-print-provenance",
+})
+VERIFIED_PUBLIC_RATE_LIMIT_GATES = frozenset({"public-reader-rate-limit"})
 VERIFIED_BROWSER_GATES = frozenset({"browser-secure-cookie"})
 VERIFIED_RESTART_GATES = frozenset({"restart-recovery"})
 NOT_APPLICABLE_GATES = frozenset({"guest-seccomp"})
 VERIFIED_ANDROID_PROBE_GATES = frozenset({"android-print-probe-listener"})
 SECURE_COOKIE_PROBE_PATH = "/__reader_e2e__/secure-cookie.html"
 DEFAULT_SESSION_COOKIE_NAME = "private_reader_session"
+# The guest allows 90 requests immediately and then refills at 1.5 per second.
+# A bounded parallel burst leaves margin for that refill while staying below
+# the guest's 32-connection limit.
+PUBLIC_RATE_LIMIT_TEST_REQUESTS = 200
+PUBLIC_RATE_LIMIT_TEST_WORKERS = 16
+PUBLIC_RATE_LIMIT_TEST_CLIENT = "198.51.100.17"
+PUBLIC_RATE_LIMIT_TEST_OTHER_CLIENT = "198.51.100.18"
 
 
 def valid_session_cookie_name(value: str) -> bool:
@@ -126,10 +151,13 @@ def valid_session_cookie_name(value: str) -> bool:
     )
 
 
-def guest_cookie_arguments(cookie_name: str) -> list[str]:
-    if cookie_name == DEFAULT_SESSION_COOKIE_NAME:
-        return []
-    return ["--", "--session-cookie-name", cookie_name]
+def guest_cookie_arguments(cookie_name: str, *, public_reader: bool = False) -> list[str]:
+    guest_args: list[str] = []
+    if public_reader:
+        guest_args.append("--public-reader")
+    if cookie_name != DEFAULT_SESSION_COOKIE_NAME:
+        guest_args.extend(("--session-cookie-name", cookie_name))
+    return ["--", *guest_args] if guest_args else []
 
 
 class HarnessError(RuntimeError):
@@ -232,6 +260,7 @@ def runner_provenance(args: argparse.Namespace) -> dict[str, object]:
         "mode_flags": {
             "browser_secure_cookie": bool(args.browser_secure_cookie),
             "android_print_probe": bool(args.android_print_probe),
+            "public_reader": bool(args.public_reader),
         },
     }
 
@@ -420,8 +449,14 @@ def fresh_state_root(work: Path) -> Path:
     return state
 
 
-def create_fresh_state(work: Path, admin: Path, mint: Path) -> tuple[Path, Path]:
-    """Create new role keys and one test invite; never imports user state."""
+def create_fresh_state(
+    work: Path,
+    admin: Path,
+    mint: Path,
+    *,
+    create_browser_invite: bool = True,
+) -> tuple[Path, Path | None]:
+    """Create new role keys and optionally a browser invite; never imports user state."""
     state = fresh_state_root(work)
     broker = state / "reader"
     hub = broker / "hub"
@@ -454,13 +489,15 @@ def create_fresh_state(work: Path, admin: Path, mint: Path) -> tuple[Path, Path]
     run_private([admin, "pair-hub", broker, hub], "pair fresh lab broker and hub")
     run_private([admin, "check-pair", broker, hub], "verify fresh role pairing")
     run_private([admin, "provision-onion", broker], "provision fresh offline onion identity")
-    browser_invite = work / "browser-invite.code"
-    run_private(
-        [admin, "e2e-support", "issue-browser", broker, browser_invite,
-         "--ack-lab", ACK],
-        "issue one disposable browser invitation",
-        extra_env=e2e_support_environment(work),
-    )
+    browser_invite: Path | None = None
+    if create_browser_invite:
+        browser_invite = work / "browser-invite.code"
+        run_private(
+            [admin, "e2e-support", "issue-browser", broker, browser_invite,
+             "--ack-lab", ACK],
+            "issue one disposable browser invitation",
+            extra_env=e2e_support_environment(work),
+        )
     invitation = work / "invite"
     run_private([mint, "issue", admin, broker, root_seed, "1", invitation,
                  f"{GUEST_IP}:51820"], "issue one test invitation")
@@ -1036,7 +1073,7 @@ def wait_for_boot(process: subprocess.Popen[bytes], log_path: Path, timeout: int
     raise HarnessError("Hermit guest did not reach all boot markers before timeout")
 
 
-def verify_http_routes() -> list[str]:
+def verify_http_routes(*, public_reader: bool = False) -> list[str]:
     """Verify the sole production listener serves the public PWA shell."""
     checks: list[str] = []
     for path, expected_status, expected_location in (
@@ -1080,6 +1117,12 @@ def verify_http_routes() -> list[str]:
         finally:
             connection.close()
 
+    checks.extend(verify_print_route(public_reader=public_reader))
+
+    return checks
+
+
+def post_print_probe(extra_headers: dict[str, str]) -> int:
     connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=5)
     try:
         connection.request(
@@ -1089,18 +1132,46 @@ def verify_http_routes() -> list[str]:
             headers={
                 "Host": "reader.test",
                 "Content-Type": "application/json",
+                **extra_headers,
             },
         )
         response = connection.getresponse()
         response.read(1)
-        require(response.status == 401,
-                "PDF render route did not reject a request without a Reader session")
-        checks.append("HTTP POST /api/print/v1/render without session: 401")
+        return response.status
     except (OSError, http.client.HTTPException) as error:
-        raise HarnessError("could not verify protected PDF render route") from error
+        raise HarnessError("could not verify PDF render route") from error
     finally:
         connection.close()
 
+
+def verify_print_route(*, public_reader: bool = False) -> list[str]:
+    print_cases = (
+        (
+            PUBLIC_LOOPBACK_PROVENANCE_HEADERS,
+            400,
+            "same-origin public print request without cookie reached request validation",
+            "loopback same-origin public print request without cookie reached payload validation: 400",
+        ),
+        (
+            {"Host": "127.0.0.1"},
+            403,
+            "public print route accepted a request without browser provenance",
+            "loopback public print request without same-origin provenance: 403",
+        ),
+    ) if public_reader else (
+        (
+            {},
+            401,
+            "PDF render route did not reject a request without a Reader session",
+            "HTTP POST /api/print/v1/render without session: 401",
+        ),
+    )
+    checks: list[str] = []
+    for headers, expected_status, failure, label in print_cases:
+        status = post_print_probe(headers)
+        require(status == expected_status,
+                f"{failure}: got {status}, expected {expected_status}")
+        checks.append(label)
     return checks
 
 
@@ -1247,6 +1318,308 @@ def browser_session_status(cookie: str, *,
         connection.close()
 
 
+def public_reader_session_status() -> tuple[int, str | None]:
+    """Check the public session endpoint without sending a cookie or invite."""
+    connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=5)
+    try:
+        connection.request(
+            "GET",
+            "/api/private-reader/web/session",
+            headers={"Host": "reader.test"},
+        )
+        response = connection.getresponse()
+        response.read(1)
+        return response.status, response.getheader("X-Private-Reader-Access-Mode")
+    except (OSError, http.client.HTTPException) as error:
+        raise HarnessError("could not verify public Reader session status") from error
+    finally:
+        connection.close()
+
+
+def public_reader_rate_limit_probe(forwarded_client_ip: str) -> tuple[int, str | None]:
+    """Probe one synthetic client through the isolated trusted TAP peer."""
+    connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=3)
+    try:
+        connection.request(
+            "GET",
+            "/api/private-reader/web/session",
+            headers={
+                "Host": "reader.test",
+                "X-Forwarded-For": forwarded_client_ip,
+            },
+        )
+        response = connection.getresponse()
+        response.read(1)
+        return response.status, response.getheader("Retry-After")
+    except (OSError, http.client.HTTPException) as error:
+        raise HarnessError("could not verify public Reader rate limiting") from error
+    finally:
+        connection.close()
+
+
+def public_get(path: str, label: str, content_type: str,
+               body_limit: int = 16 * 1024 * 1024) -> bytes:
+    """Fetch an allowlisted public route without a Cookie header."""
+    connection = http.client.HTTPConnection(GUEST_IP, 8081, timeout=10)
+    try:
+        connection.request(
+            "GET",
+            path,
+            headers={"Host": "reader.test", "Accept": content_type},
+        )
+        response = connection.getresponse()
+        body = response.read(body_limit + 1)
+        require(response.status == 200,
+                f"anonymous public {label} returned {response.status}, expected 200")
+        require(response.getheader("Content-Type", "").split(";", 1)[0] == content_type,
+                f"anonymous public {label} returned an unexpected content type")
+        require(0 < len(body) <= body_limit,
+                f"anonymous public {label} response is empty or exceeds its limit")
+        return body
+    except (OSError, http.client.HTTPException) as error:
+        raise HarnessError(f"could not fetch anonymous public {label}") from error
+    finally:
+        connection.close()
+
+
+def verify_public_reader_data(stage: str = "") -> list[str]:
+    prefix = f"{stage} " if stage else ""
+    config_bytes = public_get(
+        "/reader-data/private-reader-config.json",
+        f"{prefix}PWA bootstrap config",
+        "application/json",
+        body_limit=1_024,
+    )
+    try:
+        config = json.loads(config_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}public PWA bootstrap config is not valid JSON") from error
+    require(
+        isinstance(config, dict)
+        and config.get("schema") == 1
+        and isinstance(config.get("library_pins_sha256"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", config["library_pins_sha256"]) is not None,
+        f"{prefix}public PWA bootstrap config has an invalid shape",
+    )
+
+    pins_bytes = public_get(
+        "/reader-data/library-pins.json",
+        f"{prefix}PWA library pins",
+        "application/json",
+        body_limit=8_000_000,
+    )
+    require(
+        hashlib.sha256(pins_bytes).hexdigest() == config["library_pins_sha256"],
+        f"{prefix}public PWA pin manifest does not match its bootstrap digest",
+    )
+    try:
+        pins = json.loads(pins_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}public PWA pin manifest is not valid JSON") from error
+    require(
+        isinstance(pins, dict)
+        and pins.get("schema") == 1
+        and isinstance(pins.get("works"), list)
+        and isinstance(pins.get("catalog_sha256"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", pins["catalog_sha256"]) is not None,
+        f"{prefix}public PWA pin manifest has an invalid shape",
+    )
+
+    catalog = public_get("/api/catalog.json", f"{prefix}pinned catalog", "application/json")
+    try:
+        catalog_root = json.loads(catalog)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}public pinned catalog is not valid JSON") from error
+    require(
+        isinstance(catalog_root, dict)
+        and catalog_root.get("schema") == 1
+        and catalog_root.get("kind") == "root",
+        f"{prefix}public pinned catalog root has an invalid shape",
+    )
+
+    library = public_get(
+        "/library-data.js", f"{prefix}PWA library", "application/javascript",
+        body_limit=3_000_000)
+    require(
+        hashlib.sha256(library).hexdigest() == pins["catalog_sha256"],
+        f"{prefix}public PWA library does not match its pinned catalog digest",
+    )
+    require(library.startswith(b"var DJANGO_DATA_VARS = ") and library.rstrip().endswith(b";"),
+            f"{prefix}public PWA library response has an invalid shape")
+
+    work_pin = next((
+        work for work in pins["works"]
+        if isinstance(work, dict)
+        and isinstance(work.get("title"), str)
+        and isinstance(work.get("key"), str)
+        and re.fullmatch(r"[a-f0-9]{24}", work["key"]) is not None
+        and isinstance(work.get("sha256"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", work["sha256"]) is not None
+    ), None)
+    require(work_pin is not None, f"{prefix}public PWA pins contain no valid work metadata pin")
+    metadata_bytes = public_get(
+        f"/reader-data/library/{work_pin['key']}.json",
+        f"{prefix}pinned work metadata",
+        "application/json",
+        body_limit=12_000_000,
+    )
+    require(
+        hashlib.sha256(metadata_bytes).hexdigest() == work_pin["sha256"],
+        f"{prefix}public work metadata does not match its pinned digest",
+    )
+    try:
+        metadata = json.loads(metadata_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}public pinned work metadata is not valid JSON") from error
+    require(
+        isinstance(metadata, dict)
+        and metadata.get("title") == work_pin["title"]
+        and isinstance(metadata.get("sections"), list)
+        and isinstance(metadata.get("versions"), list),
+        f"{prefix}public pinned work metadata has an invalid shape",
+    )
+    section = next((
+        item for item in metadata["sections"]
+        if isinstance(item, dict)
+        and isinstance(item.get("ref"), str)
+        and item["ref"]
+        and isinstance(item.get("versions"), list)
+        and item["versions"]
+    ), None)
+    require(section is not None, f"{prefix}public pinned work metadata has no readable section")
+    require(len(section["versions"]) <= 13,
+            f"{prefix}public pinned section has too many edition pins")
+    pinned_editions: list[dict[str, object]] = []
+    for edition_pin in section["versions"]:
+        require(isinstance(edition_pin, dict),
+                f"{prefix}public pinned section has an invalid edition pin")
+        edition_index = edition_pin.get("v")
+        if isinstance(edition_index, str) and edition_index.isdecimal():
+            edition_index = int(edition_index)
+        require(
+            isinstance(edition_index, int)
+            and not isinstance(edition_index, bool)
+            and 0 <= edition_index < len(metadata["versions"])
+            and isinstance(edition_pin.get("sha256"), str)
+            and re.fullmatch(r"[a-f0-9]{64}", edition_pin["sha256"]) is not None,
+            f"{prefix}public pinned section refers to an invalid edition pin",
+        )
+        edition = metadata["versions"][edition_index]
+        require(isinstance(edition, dict),
+                f"{prefix}public pinned work has an invalid edition record")
+        pinned_editions.append(edition)
+
+    request_versions = section.get("request_versions")
+    if isinstance(request_versions, list) and request_versions:
+        require(
+            len(request_versions) <= 13
+            and len(request_versions) == len(pinned_editions)
+            and all(isinstance(value, str) and len(value) <= 512 for value in request_versions),
+            f"{prefix}public pinned section has invalid exact-edition requests",
+        )
+    else:
+        request_versions = []
+        for edition in pinned_editions:
+            request = edition.get("request")
+            if not isinstance(request, str):
+                language = edition.get("language")
+                edition_name = edition.get("edition")
+                require(isinstance(language, str) and isinstance(edition_name, str),
+                        f"{prefix}public pinned edition has no API request identity")
+                request = f"{language}|{edition_name}"
+            require(len(request) <= 512,
+                    f"{prefix}public pinned edition request is too long")
+            request_versions.append(request)
+    require(bool(request_versions), f"{prefix}public pinned section has no exact-edition requests")
+
+    reference = section.get("request")
+    if not isinstance(reference, str):
+        reference = section["ref"]
+    require(
+        isinstance(reference, str)
+        and bool(reference)
+        and len(reference) <= 360
+        and "/" not in reference,
+        f"{prefix}public pinned section has an invalid API reference",
+    )
+    encoded_reference = quote(reference.replace(" ", "_"), safe="")
+    query = urlencode([
+        ("fill_in_missing_segments", "0"),
+        *(("version", version) for version in request_versions),
+    ])
+    passage_path = f"/api/v3/texts/{encoded_reference}?{query}"
+    passage = public_get(
+        passage_path,
+        f"{prefix}real passage",
+        "application/json",
+        body_limit=12_000_000,
+    )
+    try:
+        passage_value = json.loads(passage)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HarnessError(f"{prefix}public real passage is not valid JSON") from error
+    require(
+        isinstance(passage_value, dict)
+        and passage_value.get("ref") == section["ref"]
+        and passage_value.get("indexTitle") == metadata["title"]
+        and passage_value.get("isSpanning") is False
+        and isinstance(passage_value.get("versions"), list)
+        and len(passage_value["versions"]) == len(section["versions"]),
+        f"{prefix}public passage response does not match its pinned metadata",
+    )
+    return [
+        f"{prefix}anonymous public PWA bootstrap config: 200 application/json",
+        f"{prefix}anonymous public PWA pin manifest: 200, digest matched",
+        f"{prefix}anonymous public pinned catalog: 200 application/json",
+        f"{prefix}anonymous public PWA library: 200, digest matched",
+        f"{prefix}anonymous public work metadata: 200, digest matched",
+        f"{prefix}anonymous public passage matching pinned metadata: 200 application/json",
+    ]
+
+
+def verify_public_reader_access(stage: str = "") -> list[str]:
+    prefix = f"{stage} " if stage else ""
+    status, access_mode = public_reader_session_status()
+    require(status == 204,
+            f"{prefix}public session status returned {status}, expected 204 without a cookie")
+    require(access_mode == "public",
+            f"{prefix}public session status did not identify public access mode")
+    return [
+        f"{prefix}public session status without cookie: 204, access mode public",
+        *verify_public_reader_data(stage),
+    ]
+
+
+def verify_public_reader_rate_limit() -> list[str]:
+    """Exhaust one forwarded client's bucket and check an independent one."""
+    with ThreadPoolExecutor(max_workers=PUBLIC_RATE_LIMIT_TEST_WORKERS) as executor:
+        results = list(executor.map(
+            lambda _index: public_reader_rate_limit_probe(PUBLIC_RATE_LIMIT_TEST_CLIENT),
+            range(PUBLIC_RATE_LIMIT_TEST_REQUESTS),
+        ))
+
+    require(all(status in (204, 429) for status, _retry_after in results),
+            "public Reader rate-limit probe returned an unexpected status")
+    limited = [retry_after for status, retry_after in results if status == 429]
+    require(bool(limited),
+            "public Reader rate-limit probe did not exceed the 90-request burst")
+    require(
+        all(retry_after is not None and re.fullmatch(r"[1-9][0-9]*", retry_after)
+            for retry_after in limited),
+        "public Reader rate-limit response did not include a positive Retry-After value",
+    )
+
+    other_status, other_retry_after = public_reader_rate_limit_probe(
+        PUBLIC_RATE_LIMIT_TEST_OTHER_CLIENT)
+    require(other_status == 204 and other_retry_after is None,
+            "a separate forwarded public client did not receive its own rate-limit bucket")
+    retry_after = limited[0]
+    return [
+        f"anonymous public rate-limit burst: HTTP 429 with Retry-After {retry_after}",
+        "anonymous public rate-limit forwarded-client isolation: separate client returned 204",
+    ]
+
+
 def verify_authenticated_reader_data(cookie: str, stage: str = "", *,
                                       cookie_name: str = DEFAULT_SESSION_COOKIE_NAME) -> list[str]:
     prefix = f"{stage} " if stage else ""
@@ -1306,6 +1679,10 @@ def verify_restarted_browser_session(
         "post-restart browser session status: 204",
         *verify_authenticated_reader_data(cookie, stage="post-restart", cookie_name=cookie_name),
     ]
+
+
+def verify_restarted_public_reader() -> list[str]:
+    return verify_public_reader_access(stage="post-restart")
 
 
 def verify_authenticated_browser_routes(
@@ -1380,7 +1757,11 @@ def stop_process_group(process: subprocess.Popen[bytes], *,
     process.wait(timeout=5)
 
 
-def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
+def result_gates(
+    passed: Iterable[str] = (),
+    *,
+    public_reader: bool = False,
+) -> list[dict[str, str]]:
     passed_ids = set(passed)
     return [
         {
@@ -1395,6 +1776,8 @@ def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
                 if gate in VERIFIED_BROWSER_GATES and gate in passed_ids
                 else "host HTTPS listener and isolated relay were ready; no Android request was recorded"
                 if gate in VERIFIED_ANDROID_PROBE_GATES and gate in passed_ids
+                else "verified after guest stop/start without a browser session in public mode"
+                if public_reader and gate in VERIFIED_RESTART_GATES and gate in passed_ids
                 else "verified after guest stop/start with the same browser session"
                 if gate in VERIFIED_RESTART_GATES and gate in passed_ids
                 else "verified by the isolated HTTP smoke" if gate in passed_ids
@@ -1406,8 +1789,11 @@ def result_gates(passed: Iterable[str] = ()) -> list[dict[str, str]]:
     ]
 
 
-def unrun_gate_count(passed: Iterable[str] = ()) -> int:
-    return sum(item["status"] == "not_run" for item in result_gates(passed))
+def unrun_gate_count(passed: Iterable[str] = (), *, public_reader: bool = False) -> int:
+    return sum(
+        item["status"] == "not_run"
+        for item in result_gates(passed, public_reader=public_reader)
+    )
 
 
 def persist_redacted_serial(source: Path, destination: Path,
@@ -1462,6 +1848,13 @@ def validate_android_probe_args(args: argparse.Namespace) -> None:
     require(args.android_peer_ip is not None and args.android_cert is not None and args.android_key is not None,
             "--android-print-probe requires --android-peer-ip, --android-cert, and --android-key")
     validate_android_probe_duration(args.android_probe_seconds)
+
+
+def validate_mode_options(args: argparse.Namespace) -> None:
+    require(not (args.public_reader and args.browser_secure_cookie),
+            "--public-reader cannot be combined with the invitation-backed --browser-secure-cookie probe")
+    require(not (args.public_reader and args.android_print_probe),
+            "--public-reader cannot be combined with the invitation-backed --android-print-probe")
 
 
 def android_probe_host_config(args: argparse.Namespace) -> tuple[str, str, Path, Path]:
@@ -1610,14 +2003,20 @@ def run_boot(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="reader-hermit-e2e-", dir=temp_root) as temp:
         work = Path(temp)
         os.chmod(work, 0o700)
-        state, browser_invite = create_fresh_state(work, admin, mint)
-        sensitive_values = [read_private_browser_invite(browser_invite)]
+        state, browser_invite = create_fresh_state(
+            work, admin, mint, create_browser_invite=not args.public_reader)
+        sensitive_values = (
+            [read_private_browser_invite(browser_invite)]
+            if browser_invite is not None else []
+        )
         android_uds = os.environ.get(ANDROID_PROBE_UDS_ENV) if args.android_print_probe else None
         android_invite = os.environ.get(ANDROID_PROBE_INVITE_ENV) if args.android_print_probe else None
         android_ready = os.environ.get(ANDROID_PROBE_READY_ENV) if args.android_print_probe else None
         if args.android_print_probe:
             require(android_uds is not None and android_invite is not None and android_ready is not None,
                     "Android probe requires its host-side private relay")
+            require(browser_invite is not None,
+                    "Android probe requires its disposable browser invitation")
             write_private_android_invite(browser_invite, Path(android_invite))
         # Hermit Uhyve cannot mkdir through the guest mapping. The host-side
         # fixture must provision nested durable parents before the first boot.
@@ -1653,14 +2052,14 @@ def run_boot(args: argparse.Namespace) -> int:
             "--memory", args.memory,
             "--cpus", str(args.cpus),
         ]
-        command.extend(guest_cookie_arguments(cookie_name))
+        command.extend(guest_cookie_arguments(cookie_name, public_reader=args.public_reader))
         process: subprocess.Popen[bytes] | None = None
         passed_gates: set[str] = set()
         http_checks: list[str] = []
         try:
             process = launch_guest(command, uhyve, serial, temp_root=work)
             wait_for_boot(process, serial, args.timeout)
-            http_checks = verify_http_routes()
+            http_checks = verify_http_routes(public_reader=args.public_reader)
             if args.android_print_probe:
                 with UnixSocketGuestRelay(Path(android_uds)):
                     mark_android_probe_ready(Path(android_ready))
@@ -1674,18 +2073,24 @@ def run_boot(args: argparse.Namespace) -> int:
                     "the harness did not automatically open or save an Android print preview",
                 ))
             else:
-                browser_checks, browser_session_material = verify_authenticated_browser_routes(
-                    browser_invite, sensitive_values, cookie_name=cookie_name)
-                http_checks.extend(browser_checks)
-                passed_gates = set(VERIFIED_HTTP_GATES)
-                if args.browser_secure_cookie:
-                    require(chrome is not None and openssl is not None
-                            and browser_uid is not None and browser_gid is not None,
-                            "secure-cookie probe inputs were not initialized")
-                    http_checks.extend(verify_secure_cookie_browser(
-                        browser_session_material, work, chrome, openssl,
-                        browser_uid, browser_gid, sensitive_values, cookie_name))
-                    passed_gates.update(VERIFIED_BROWSER_GATES)
+                if args.public_reader:
+                    http_checks.extend(verify_public_reader_access())
+                    passed_gates = set(VERIFIED_PUBLIC_HTTP_GATES)
+                else:
+                    require(browser_invite is not None,
+                            "invite-mode harness did not create a browser invitation")
+                    browser_checks, browser_session_material = verify_authenticated_browser_routes(
+                        browser_invite, sensitive_values, cookie_name=cookie_name)
+                    http_checks.extend(browser_checks)
+                    passed_gates = set(VERIFIED_HTTP_GATES)
+                    if args.browser_secure_cookie:
+                        require(chrome is not None and openssl is not None
+                                and browser_uid is not None and browser_gid is not None,
+                                "secure-cookie probe inputs were not initialized")
+                        http_checks.extend(verify_secure_cookie_browser(
+                            browser_session_material, work, chrome, openssl,
+                            browser_uid, browser_gid, sensitive_values, cookie_name))
+                        passed_gates.update(VERIFIED_BROWSER_GATES)
                 time.sleep(args.stability_seconds)
                 require(process.poll() is None,
                         "Hermit guest stopped after reporting readiness; see private serial.log")
@@ -1695,13 +2100,20 @@ def run_boot(args: argparse.Namespace) -> int:
                 restart_log_offset = serial.stat().st_size
                 process = launch_guest(command, uhyve, serial, temp_root=work, append_serial=True)
                 wait_for_boot(process, serial, args.timeout, restart_log_offset)
-                restart_checks = verify_restarted_browser_session(
-                    browser_session_material.cookie, cookie_name=cookie_name)
+                restart_checks = (
+                    verify_restarted_public_reader()
+                    if args.public_reader
+                    else verify_restarted_browser_session(
+                        browser_session_material.cookie, cookie_name=cookie_name)
+                )
                 http_checks.extend(restart_checks)
                 time.sleep(args.stability_seconds)
                 require(process.poll() is None,
                         "Hermit guest stopped after restart readiness; see private serial.log")
                 passed_gates.update(VERIFIED_RESTART_GATES)
+                if args.public_reader:
+                    http_checks.extend(verify_public_reader_rate_limit())
+                    passed_gates.update(VERIFIED_PUBLIC_RATE_LIMIT_GATES)
         finally:
             if process is not None:
                 stop_process_group(process)
@@ -1715,11 +2127,13 @@ def run_boot(args: argparse.Namespace) -> int:
     report = {
         "schema": (
             "reader-hermit-e2e-android-print-probe/v1" if args.android_print_probe
+            else "reader-hermit-e2e-public-reader/v1" if args.public_reader
             else "reader-hermit-e2e-browser/v1" if args.browser_secure_cookie
             else "reader-hermit-e2e-http/v1"
         ),
         "result": (
             "android_print_probe_ready" if args.android_print_probe
+            else "public_reader_smoke_pass" if args.public_reader
             else "http_and_browser_smoke_pass" if args.browser_secure_cookie
             else "http_smoke_pass"
         ),
@@ -1749,7 +2163,9 @@ def run_boot(args: argparse.Namespace) -> int:
             *([] if args.android_print_probe else [
                 "the same disposable state directory was used for both guest boots",
             ]),
-            "test invitation and role pairing validated before boot",
+            *(["public-reader mode created no browser invitation and sent no cookie"]
+              if args.public_reader else []),
+            "test enrollment invitation and role pairing validated before boot",
             "Hermit verified the pinned read-only catalog and opened its HTTP-only listener",
             "isolated network namespace had no default route before or after TAP setup",
             *http_checks,
@@ -1758,7 +2174,7 @@ def run_boot(args: argparse.Namespace) -> int:
              else "guest remained running through the configured stability interval after each boot"),
             "only the supplied Hermit Uhyve runner was launched; no Asterinas or host renderer fallback was invoked",
         ],
-        "gates": result_gates(passed_gates),
+        "gates": result_gates(passed_gates, public_reader=args.public_reader),
     }
     report_path = result_dir / "result.json"
     fd = os.open(report_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1768,7 +2184,7 @@ def run_boot(args: argparse.Namespace) -> int:
         output.flush()
         os.fsync(output.fileno())
     print(f"Hermit boot smoke passed; private evidence: {result_path_label(report_path)}")
-    print(f"Acceptance gates still unrun: {unrun_gate_count(passed_gates)}")
+    print(f"Acceptance gates still unrun: {unrun_gate_count(passed_gates, public_reader=args.public_reader)}")
     return 0
 
 
@@ -1790,6 +2206,8 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--manifest-sha256", required=True, help="lowercase SHA-256 pin")
     command.add_argument("--session-cookie-name",
                          help="custom guest cookie name for same-host parallel canaries")
+    command.add_argument("--public-reader", action="store_true",
+                         help="opt in to anonymous allowlisted reads and same-origin print-gate checks")
     command.add_argument("--result-dir", type=Path, required=True,
                          help="new private directory for serial.log and result.json")
     command.add_argument("--temp-root", type=Path, default=Path("/tmp"),
@@ -1835,6 +2253,7 @@ def main() -> int:
                 or valid_session_cookie_name(args.session_cookie_name),
                 "session cookie name is not a valid HTTP cookie token")
         validate_android_probe_args(args)
+        validate_mode_options(args)
         require(args.chrome_bin is None or args.browser_secure_cookie,
                 "--chrome-bin requires --browser-secure-cookie")
         return run_boot(args)

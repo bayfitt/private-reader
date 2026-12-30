@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import ipaddress
 import os
@@ -33,8 +34,41 @@ def snapshot_tree(root: Path) -> tuple[Path, str]:
     return snapshot, run.sha256(manifest)
 
 
+def public_pwa_fixture() -> dict[str, bytes]:
+    metadata = (
+        b'{"title":"Genesis","sections":[{"ref":"Genesis 1",'
+        b'"versions":[{"v":0,"sha256":"' + b"a" * 64 + b'"},'
+        b'{"v":1,"sha256":"' + b"b" * 64 + b'"}]}],'
+        b'"versions":[{"request":"hebrew","language":"he","edition":"Hebrew fixture"},'
+        b'{"request":"english","language":"en","edition":"English fixture"}]}'
+    )
+    library = b"var DJANGO_DATA_VARS = {\"toc\":[]};"
+    pins = (
+        '{"schema":1,"catalog_sha256":"'
+        + hashlib.sha256(library).hexdigest()
+        + '","works":[{"title":"Genesis","key":"0123456789abcdef01234567",'
+        + '"sha256":"' + hashlib.sha256(metadata).hexdigest() + '"}]}'
+    ).encode()
+    config = (
+        '{"schema":1,"library_pins_sha256":"'
+        + hashlib.sha256(pins).hexdigest()
+        + '"}'
+    ).encode()
+    return {
+        "/reader-data/private-reader-config.json": config,
+        "/reader-data/library-pins.json": pins,
+        "/reader-data/library/0123456789abcdef01234567.json": metadata,
+        "/library-data.js": library,
+        "/api/catalog.json": b'{"schema":1,"kind":"root"}',
+        "/api/v3/texts/Genesis_1?fill_in_missing_segments=0&version=hebrew&version=english": (
+            b'{"ref":"Genesis 1","indexTitle":"Genesis",'
+            b'"isSpanning":false,"versions":[{},{}]}'
+        ),
+    }
+
+
 class HarnessSafetyTests(unittest.TestCase):
-    def test_guest_startup_keeps_manifest_pin_before_explicit_cookie_argument(self) -> None:
+    def test_guest_startup_keeps_manifest_pin_and_forwards_public_cookie_options(self) -> None:
         if os.geteuid() != 0 or not os.access("/dev/kvm", os.R_OK | os.W_OK):
             self.skipTest("safe Uhyve argument capture requires root KVM access")
         repository = Path(run.__file__).resolve().parents[3]
@@ -89,6 +123,7 @@ class HarnessSafetyTests(unittest.TestCase):
                     "--cpus",
                     "1",
                     "--",
+                    "--public-reader",
                     "--session-cookie-name",
                     "private_reader_session_v20",
                 ],
@@ -103,7 +138,14 @@ class HarnessSafetyTests(unittest.TestCase):
             application_arguments = arguments[application_separator + 1 :]
             self.assertEqual(
                 application_arguments,
-                [pin, "--session-cookie-name", "private_reader_session_v20"],
+                [
+                    pin,
+                    "--trusted-proxy-ip",
+                    "10.254.250.1",
+                    "--public-reader",
+                    "--session-cookie-name",
+                    "private_reader_session_v20",
+                ],
             )
 
     def test_browser_session_post_sends_same_origin_provenance(self) -> None:
@@ -142,6 +184,254 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertEqual(headers["Origin"], "https://reader.test")
         self.assertEqual(headers["X-Private-Reader-Request"], "same-origin")
         self.assertEqual(headers["Sec-Fetch-Site"], "same-origin")
+
+    def test_public_session_status_and_reads_send_no_cookie(self) -> None:
+        requests: list[tuple[str, str, dict[str, str]]] = []
+        responses = [
+            (204, None, b""),
+            (200, "application/json", b'{"schema":1,"kind":"root"}'),
+            (200, "application/json", b'{}'),
+            (200, "application/json", b'{}'),
+            (200, "application/json", b'{}'),
+        ]
+
+        class Response:
+            def __init__(self, status: int, content_type: str | None, body: bytes) -> None:
+                self.status = status
+                self.content_type = content_type
+                self.body = body
+
+            def read(self, _limit: int) -> bytes:
+                return self.body
+
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                if name.casefold() == "x-private-reader-access-mode" and self.status == 204:
+                    return "public"
+                if name.casefold() == "content-type":
+                    return self.content_type or default
+                return default
+
+        class Connection:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def request(self, method: str, target: str, *, headers: dict[str, str]) -> None:
+                requests.append((method, target, headers))
+
+            def getresponse(self) -> Response:
+                return Response(*responses.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(run.http.client, "HTTPConnection", Connection):
+            status, access_mode = run.public_reader_session_status()
+            body = run.public_get("/api/catalog.json", "pinned catalog", "application/json")
+            bootstrap = run.public_get(
+                "/reader-data/private-reader-config.json", "PWA bootstrap config",
+                "application/json", body_limit=1_024)
+            pins = run.public_get(
+                "/reader-data/library-pins.json", "PWA library pins",
+                "application/json", body_limit=8_000_000)
+            metadata = run.public_get(
+                "/reader-data/library/0123456789abcdef01234567.json", "work metadata",
+                "application/json", body_limit=12_000_000)
+
+        self.assertEqual((status, access_mode), (204, "public"))
+        self.assertEqual(body, b'{"schema":1,"kind":"root"}')
+        self.assertEqual((bootstrap, pins, metadata), (b"{}", b"{}", b"{}"))
+        self.assertEqual([request[1] for request in requests], [
+            "/api/private-reader/web/session",
+            "/api/catalog.json",
+            "/reader-data/private-reader-config.json",
+            "/reader-data/library-pins.json",
+            "/reader-data/library/0123456789abcdef01234567.json",
+        ])
+        self.assertTrue(all("Cookie" not in headers for _, _, headers in requests))
+
+    def test_public_reader_access_checks_session_catalog_library_and_passage(self) -> None:
+        calls: list[tuple[str, str, str, int]] = []
+        fixtures = public_pwa_fixture()
+
+        def public_get(path: str, label: str, content_type: str,
+                       body_limit: int = 16 * 1024 * 1024) -> bytes:
+            calls.append((path, label, content_type, body_limit))
+            try:
+                return fixtures[path]
+            except KeyError as error:
+                raise AssertionError(f"unexpected public path: {path}") from error
+
+        with (
+            mock.patch.object(run, "public_reader_session_status", return_value=(204, "public")) as status,
+            mock.patch.object(run, "public_get", side_effect=public_get),
+        ):
+            checks = run.verify_public_reader_access()
+
+        status.assert_called_once_with()
+        self.assertEqual([call[0] for call in calls], [
+            "/reader-data/private-reader-config.json",
+            "/reader-data/library-pins.json",
+            "/api/catalog.json",
+            "/library-data.js",
+            "/reader-data/library/0123456789abcdef01234567.json",
+            "/api/v3/texts/Genesis_1?fill_in_missing_segments=0&version=hebrew&version=english",
+        ])
+        self.assertEqual(calls[0][3], 1_024)
+        self.assertEqual(calls[1][3], 8_000_000)
+        self.assertEqual(calls[3][3], 3_000_000)
+        self.assertEqual(calls[4][3], 12_000_000)
+        self.assertEqual(calls[5][3], 12_000_000)
+        self.assertIn("public session status without cookie: 204, access mode public", checks)
+        self.assertIn("anonymous public PWA bootstrap config: 200 application/json", checks)
+        self.assertIn("anonymous public PWA pin manifest: 200, digest matched", checks)
+        self.assertIn("anonymous public work metadata: 200, digest matched", checks)
+        self.assertIn(
+            "anonymous public passage matching pinned metadata: 200 application/json",
+            checks,
+        )
+
+    def test_public_rate_limit_probe_sends_no_cookie_and_forwards_test_client_ip(self) -> None:
+        recorded: dict[str, object] = {}
+
+        class Response:
+            status = 429
+
+            def read(self, _limit: int) -> bytes:
+                return b"Too many requests"
+
+            def getheader(self, name: str) -> str | None:
+                return "3" if name == "Retry-After" else None
+
+        class Connection:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def request(self, method: str, target: str, *, headers: dict[str, str]) -> None:
+                recorded.update(method=method, target=target, headers=headers)
+
+            def getresponse(self) -> Response:
+                return Response()
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(run.http.client, "HTTPConnection", Connection):
+            status, retry_after = run.public_reader_rate_limit_probe(
+                run.PUBLIC_RATE_LIMIT_TEST_CLIENT)
+
+        self.assertEqual((status, retry_after), (429, "3"))
+        self.assertEqual(recorded["method"], "GET")
+        self.assertEqual(recorded["target"], "/api/private-reader/web/session")
+        headers = recorded["headers"]
+        self.assertIsInstance(headers, dict)
+        self.assertEqual(headers["X-Forwarded-For"], run.PUBLIC_RATE_LIMIT_TEST_CLIENT)
+        self.assertNotIn("Cookie", headers)
+
+    def test_public_rate_limit_probe_checks_retry_after_and_forwarded_client_isolation(self) -> None:
+        counts: dict[str, int] = {}
+        lock = threading.Lock()
+
+        def probe(forwarded_client_ip: str) -> tuple[int, str | None]:
+            with lock:
+                counts[forwarded_client_ip] = counts.get(forwarded_client_ip, 0) + 1
+                count = counts[forwarded_client_ip]
+            if forwarded_client_ip == run.PUBLIC_RATE_LIMIT_TEST_CLIENT and count > 90:
+                return 429, "1"
+            return 204, None
+
+        with mock.patch.object(run, "public_reader_rate_limit_probe", side_effect=probe):
+            checks = run.verify_public_reader_rate_limit()
+
+        self.assertEqual(counts[run.PUBLIC_RATE_LIMIT_TEST_CLIENT],
+                         run.PUBLIC_RATE_LIMIT_TEST_REQUESTS)
+        self.assertEqual(counts[run.PUBLIC_RATE_LIMIT_TEST_OTHER_CLIENT], 1)
+        self.assertIn("anonymous public rate-limit burst: HTTP 429 with Retry-After 1", checks)
+        self.assertIn(
+            "anonymous public rate-limit forwarded-client isolation: separate client returned 204",
+            checks,
+        )
+
+    def test_public_rate_limit_probe_rejects_invalid_retry_after(self) -> None:
+        with mock.patch.object(run, "public_reader_rate_limit_probe", return_value=(429, "0")):
+            with self.assertRaisesRegex(run.HarnessError, "positive Retry-After"):
+                run.verify_public_reader_rate_limit()
+
+    def test_public_state_setup_does_not_issue_a_browser_invitation(self) -> None:
+        labels: list[str] = []
+
+        def run_private(argv: list[str | Path], label: str, **_kwargs: object) -> str:
+            labels.append(label)
+            if label == "initialize fresh broker":
+                Path(argv[2]).mkdir(mode=0o700)
+            elif label == "create fresh WireGuard hub keys":
+                Path(argv[2]).mkdir(mode=0o700)
+                return "nodekey:" + "a" * 64
+            elif label == "create fresh lab discovery key":
+                return "descriptor:x25519:" + "b" * 43
+            elif label == "issue one test invitation":
+                invitation = Path(argv[-2])
+                invitation.mkdir(mode=0o700)
+                (invitation / "bootstrap.json").write_text("{}", encoding="utf-8")
+            elif label == "create fresh durable state image":
+                Path(argv[-1]).write_bytes(b"disposable state image")
+            return ""
+
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(run, "run_private", side_effect=run_private):
+                _state, browser_invite = run.create_fresh_state(
+                    Path(temp), Path("admin"), Path("mint"), create_browser_invite=False)
+
+            self.assertIsNone(browser_invite)
+            self.assertNotIn("issue one disposable browser invitation", labels)
+            self.assertFalse((Path(temp) / "browser-invite.code").exists())
+
+    def test_public_print_probe_uses_no_cookie_and_checks_same_origin_provenance(self) -> None:
+        requests: list[dict[str, object]] = []
+        statuses = [400, 403]
+
+        class Response:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            def read(self, _limit: int) -> bytes:
+                return b""
+
+        class Connection:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def request(self, method: str, target: str, **kwargs: object) -> None:
+                requests.append({"method": method, "target": target, **kwargs})
+
+            def getresponse(self) -> Response:
+                return Response(statuses.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(run.http.client, "HTTPConnection", Connection):
+            checks = run.verify_print_route(public_reader=True)
+
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(item["method"] == "POST" for item in requests))
+        self.assertTrue(all(item["target"] == "/api/print/v1/render" for item in requests))
+        self.assertTrue(all(item["body"] == b"{}" for item in requests))
+        first_headers = requests[0]["headers"]
+        second_headers = requests[1]["headers"]
+        self.assertIsInstance(first_headers, dict)
+        self.assertIsInstance(second_headers, dict)
+        self.assertTrue(all("Cookie" not in item["headers"] for item in requests))
+        self.assertEqual(first_headers["Host"], "127.0.0.1")
+        self.assertEqual(first_headers["Origin"], "http://127.0.0.1")
+        self.assertEqual(first_headers["X-Private-Reader-Request"], "same-origin")
+        self.assertEqual(first_headers["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(second_headers["Host"], "127.0.0.1")
+        self.assertNotIn("Origin", second_headers)
+        self.assertIn(
+            "loopback same-origin public print request without cookie reached payload validation: 400",
+            checks,
+        )
+        self.assertIn("loopback public print request without same-origin provenance: 403", checks)
 
     def test_secure_cookie_browser_probe_sends_custom_provenance_marker(self) -> None:
         probe = run.browser_probe_html("invite", "session-id", "session-secret")
@@ -417,6 +707,39 @@ class HarnessSafetyTests(unittest.TestCase):
             - len(run.NOT_APPLICABLE_GATES),
         )
 
+    def test_public_reader_report_marks_only_anonymous_gates_passed(self) -> None:
+        gates = {
+            item["id"]: item
+            for item in run.result_gates(run.VERIFIED_PUBLIC_HTTP_GATES, public_reader=True)
+        }
+        for gate in run.VERIFIED_PUBLIC_HTTP_GATES:
+            self.assertEqual(gates[gate]["status"], "passed")
+        self.assertEqual(gates["public-reader-rate-limit"]["status"], "not_run")
+        for gate in (
+            "browser-session-http-contract",
+            "browser-invite-replay",
+            "authenticated-pinned-library-read",
+            "restart-recovery",
+            "pdf-rendering-parity",
+        ):
+            with self.subTest(gate=gate):
+                self.assertEqual(gates[gate]["status"], "not_run")
+        self.assertEqual(
+            run.unrun_gate_count(run.VERIFIED_PUBLIC_HTTP_GATES, public_reader=True),
+            len(run.GATE_REASONS)
+            - len(run.VERIFIED_PUBLIC_HTTP_GATES)
+            - len(run.NOT_APPLICABLE_GATES),
+        )
+
+        rate_limited = {
+            item["id"]: item
+            for item in run.result_gates(
+                run.VERIFIED_PUBLIC_HTTP_GATES | run.VERIFIED_PUBLIC_RATE_LIMIT_GATES,
+                public_reader=True,
+            )
+        }
+        self.assertEqual(rate_limited["public-reader-rate-limit"]["status"], "passed")
+
     def test_secure_cookie_probe_is_opt_in(self) -> None:
         argv = [
             "--guest", "guest",
@@ -545,6 +868,7 @@ class HarnessSafetyTests(unittest.TestCase):
         self.assertEqual(provenance["mode_flags"], {
             "browser_secure_cookie": False,
             "android_print_probe": True,
+            "public_reader": False,
         })
         self.assertEqual(set(provenance), {"source_sha256", "mode_flags"})
 
@@ -705,7 +1029,16 @@ finally:
         ]
         default_args = run.parser().parse_args(argv)
         self.assertIsNone(default_args.session_cookie_name)
+        self.assertFalse(default_args.public_reader)
         self.assertEqual(run.guest_cookie_arguments(run.DEFAULT_SESSION_COOKIE_NAME), [])
+
+        public_args = run.parser().parse_args(argv + ["--public-reader"])
+        self.assertTrue(public_args.public_reader)
+        run.validate_mode_options(public_args)
+        self.assertEqual(
+            run.guest_cookie_arguments(run.DEFAULT_SESSION_COOKIE_NAME, public_reader=True),
+            ["--", "--public-reader"],
+        )
 
         cookie_name = "private_reader_session_v20"
         canary_args = run.parser().parse_args(argv + ["--session-cookie-name", cookie_name])
@@ -715,9 +1048,27 @@ finally:
             run.guest_cookie_arguments(cookie_name),
             ["--", "--session-cookie-name", cookie_name],
         )
+        self.assertEqual(
+            run.guest_cookie_arguments(cookie_name, public_reader=True),
+            ["--", "--public-reader", "--session-cookie-name", cookie_name],
+        )
         for invalid in ("", "reader; Path=/", "a" * 129, "עברית-cookie"):
             with self.subTest(cookie_name=invalid):
                 self.assertFalse(run.valid_session_cookie_name(invalid))
+
+    def test_public_reader_mode_is_separate_from_invitation_probes(self) -> None:
+        argv = [
+            "--guest", "guest", "--runner", "runner", "--admin", "admin",
+            "--mint", "mint", "--uhyve", "uhyve", "--snapshot", "snapshot",
+            "--manifest-sha256", "0" * 64, "--result-dir", "result", "--ack-lab", run.ACK,
+            "--public-reader",
+        ]
+        secure_cookie = run.parser().parse_args(argv + ["--browser-secure-cookie"])
+        android_probe = run.parser().parse_args(argv + ["--android-print-probe"])
+        with self.assertRaisesRegex(run.HarnessError, "invitation-backed.*browser-secure-cookie"):
+            run.validate_mode_options(secure_cookie)
+        with self.assertRaisesRegex(run.HarnessError, "invitation-backed.*android-print-probe"):
+            run.validate_mode_options(android_probe)
 
     def test_browser_probe_uses_the_selected_cookie_name_without_exposing_it(self) -> None:
         document = run.browser_probe_html(
@@ -848,6 +1199,40 @@ finally:
             run.unrun_gate_count(recovered_gates),
             len(run.GATE_REASONS) - len(recovered_gates) - len(run.NOT_APPLICABLE_GATES),
         )
+
+        public_recovered = {
+            item["id"]: item
+            for item in run.result_gates(run.VERIFIED_RESTART_GATES, public_reader=True)
+        }
+        self.assertEqual(public_recovered["restart-recovery"]["status"], "passed")
+        self.assertEqual(
+            public_recovered["restart-recovery"]["reason"],
+            "verified after guest stop/start without a browser session in public mode",
+        )
+
+    def test_public_restart_probe_rechecks_anonymous_routes_without_a_session(self) -> None:
+        requests: list[tuple[str, str, str]] = []
+        fixtures = public_pwa_fixture()
+
+        def public_get(path: str, label: str, content_type: str,
+                       body_limit: int = 16 * 1024 * 1024) -> bytes:
+            requests.append((path, label, content_type))
+            try:
+                return fixtures[path]
+            except KeyError as error:
+                raise AssertionError(f"unexpected public path: {path}") from error
+
+        with (
+            mock.patch.object(run, "public_reader_session_status", return_value=(204, "public")) as status,
+            mock.patch.object(run, "public_get", side_effect=public_get),
+        ):
+            checks = run.verify_restarted_public_reader()
+
+        status.assert_called_once_with()
+        self.assertTrue(all(label.startswith("post-restart ") for _, label, _ in requests))
+        self.assertIn("post-restart public session status without cookie: 204, access mode public", checks)
+        self.assertIn("post-restart anonymous public PWA library: 200, digest matched", checks)
+        self.assertIn("post-restart anonymous public work metadata: 200, digest matched", checks)
 
     def test_restart_probe_reuses_session_for_library_and_passage_reads(self) -> None:
         cookie = "browser-session-" + "c" * 64

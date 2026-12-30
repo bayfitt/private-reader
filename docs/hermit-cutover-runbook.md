@@ -129,6 +129,95 @@ phone or emulator reading, real print preview, and route rollback remain open.
 The PWA print path uses the browser print dialog. The separate server PDF
 endpoint does not currently carry the PWA-selected commentary contract.
 
+## 2026-12-30 public-reader candidate update
+
+Candidate source commit `3e84d8f` adds opt-in `--public-reader` access for the
+PWA. In that mode, no invitation is required for the closed, read-only Reader
+snapshot routes. The browser print endpoint still requires same-origin
+provenance and its existing request validation. The invitation and other
+Reader transport workflows remain present. The candidate applies a per-client
+HTTP burst of 90 requests with a 90-per-minute refill, and a print burst of 2
+with one print request every 15 seconds. Prints also consume the general
+bucket. The table holds 4096 client buckets; when full, new addresses share a
+bounded overflow bucket. These in-memory limits reset on guest restart.
+
+The full-network and HTTP-only Hermit targets both built with the pinned
+`1.103.0-nightly-2026-12-26` toolchain. The focused browser HTTP suite passed
+19 tests. The PWA fixture passed its synthetic pairing, compression, control,
+and commentary-footer checks; it stubs `window.print()` and creates no PDF.
+Generated guest binaries and the temporary Cargo target were removed after
+the source was pushed, so deployment must rebuild from the recorded source
+commit and record its artifact digests privately.
+
+This access mode is not active on the current live route. The loaded
+`reader-hermit-pilot-guest.service` does not pass `--public-reader`, and a
+no-cookie session-status GET through the direct tailnet `:29443` route returned
+401. The default HTTPS PWA paths currently proxy through that second Serve
+listener. Since Tailscale Serve replaces `X-Forwarded-For` at each proxy hop,
+clients on the default two-hop path may share a rate-limit bucket. Rehearse a
+single-hop route before treating the per-client limits as effective for the
+default endpoint. No live route or guest was changed for this candidate.
+
+The isolated Uhyve no-invite smoke, PWA browser test against the public-mode
+guest, Android PWA use, and real print-preview acceptance remain open. The
+existing live invite-gated service is still the user-facing route.
+
+## 2026-12-30 loopback HTTP and bootstrap follow-up
+
+The public PWA mode does not require an invitation or browser cookie for the
+closed Reader read routes. Its in-memory limit is 90 general requests per IP
+in a burst, refilling at 90 per minute; server PDF renders have a burst of 2
+and refill one request per 15 seconds, and also consume the general bucket.
+The PWA's own print button calls the browser print dialog and does not call the
+server PDF endpoint.
+
+The public server-PDF route accepts same-origin provenance over HTTPS. For
+local and emulator use, it also accepts HTTP only for `localhost`,
+`127.0.0.1`, or `[::1]`, with the normalized Host authority matching Origin.
+Missing request markers or cross-site Fetch Metadata still fail closed, and
+browser invitation exchange remains HTTPS-only. The Rust browser HTTP suite
+passes 20/20 focused tests. The no-invite E2E harness contract suite passes
+56/56 mocked tests, including anonymous config, catalog, library pins, work
+metadata, passage, same-origin print validation, and post-restart reads. These
+contract tests do not prove a real Hermit guest or browser print preview.
+The PWA layout/print fixture also passed its paired-text, compression, control,
+and commentary-footer checks; it stubs `window.print()` and creates no PDF.
+
+The active Tailscale Serve root route is still tailnet-only and remains
+invite-gated; no guest or route was changed. The default `:443` table is
+missing `/library-data.js`, which the PWA fetches from `location.origin` to
+bootstrap the catalog. The unmatched request falls through to v9 instead of
+the public candidate. Route the PWA's Reader prefixes, including
+`/library-data.js`, directly to the pilot socket before cutover. The current
+two-hop `:443` to `:29443` route may collapse client IPs for rate limiting;
+direct proxying to the pilot socket is the proposed fix, pending a guest-side
+two-client verification. At the time of this note, the isolated guest smoke
+and emulator pass remained open because candidate guest/admin/mint artifacts
+were not yet available.
+
+## 2026-12-30 isolated public-reader guest smoke
+
+The isolated Uhyve smoke now passes with `public_reader_smoke_pass`. It
+created no browser invitation and sent no browser cookie for Reader access
+(the disposable fixture separately provisions its WireGuard test enrollment).
+Anonymous session status, PWA bootstrap config, pin manifest, pinned catalog,
+library, work metadata, and passage all returned successfully, with content
+digests matched. Same-origin loopback HTTP print provenance reached payload
+validation without a cookie; missing provenance was rejected. The same public
+reads passed after guest restart. The isolated namespace had no default route
+or public egress, and no Asterinas or host-renderer fallback ran. Exact
+artifact digests are retained in the private smoke evidence.
+
+This is isolated HTTP smoke evidence, not a live route cutover. One synthetic
+forwarded client exceeded its request burst and received HTTP 429 with a
+positive `Retry-After`; a second synthetic forwarded address retained its own
+bucket and received 204. This verifies the guest's trusted-proxy rate-limit
+path, but not client identity through the live Tailscale Serve route. The
+current Tailscale `:443` route remains invite-gated, still omits
+`/library-data.js`, and may collapse per-client identity through its second
+Serve hop. Android emulator UI and real browser print preview remain unrun.
+Twenty other production acceptance gates remain unrun.
+
 ## Private change record
 
 Keep this record in the operator's private change ticket. Do not put

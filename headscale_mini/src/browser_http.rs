@@ -122,6 +122,7 @@ pub(crate) trait RegistryAccess: Send + Sync + 'static {
 struct Request {
     method: String,
     target: String,
+    host: Option<String>,
     content_type: Option<String>,
     cookie: Option<String>,
     origin: Option<String>,
@@ -403,7 +404,7 @@ async fn handle_connection<App: RegistryAccess>(
         if !is_json_content_type(request.content_type.as_deref()) {
             return write_response(&mut stream, 415, "text/plain", b"", "").await;
         }
-        if public_reader && !has_same_origin_browser_provenance(&request) {
+        if public_reader && !has_public_print_provenance(&request) {
             return write_response(&mut stream, 403, "text/plain", b"", "").await;
         }
         match session_status_code_with_mode(
@@ -676,6 +677,91 @@ fn has_same_origin_browser_provenance(request: &Request) -> bool {
             .is_none_or(|site| site == "same-origin")
 }
 
+/// Public print requests may also come from the PWA's loopback-only HTTP
+/// development/test origin. Browsers treat localhost as a secure context, and
+/// the PWA deliberately accepts plain HTTP only for these loopback hosts.
+/// Keep invitation exchange and other state-changing routes HTTPS-only.
+fn has_public_print_provenance(request: &Request) -> bool {
+    let valid_origin = request.origin.as_deref().is_some_and(is_https_origin)
+        || request
+            .origin
+            .as_deref()
+            .zip(request.host.as_deref())
+            .is_some_and(|(origin, host)| {
+                is_loopback_http_origin(origin) && loopback_http_origin_matches_host(origin, host)
+            });
+    valid_origin
+        && request.same_origin_marker.as_deref() == Some(SAME_ORIGIN_VALUE)
+        && request
+            .sec_fetch_site
+            .as_deref()
+            .is_none_or(|site| site == "same-origin")
+}
+
+fn loopback_http_origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(origin_authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    match (
+        normalized_loopback_authority(origin_authority),
+        normalized_loopback_authority(host),
+    ) {
+        (Some(origin), Some(host)) => origin == host,
+        _ => false,
+    }
+}
+
+fn normalized_loopback_authority(authority: &str) -> Option<(String, u16)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || authority.contains(['/', '\\', '?', '#', '@'])
+    {
+        return None;
+    }
+
+    let valid_port = |port: &str| {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (address, suffix) = bracketed.split_once(']')?;
+        if address.parse::<std::net::Ipv6Addr>().ok()? != std::net::Ipv6Addr::LOCALHOST {
+            return None;
+        }
+        let port = if suffix.is_empty() {
+            80
+        } else {
+            valid_port(suffix.strip_prefix(':')?)?
+        };
+        return Some(("::1".to_owned(), port));
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) if !port.contains(':') => (host, Some(port)),
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "localhost".to_owned()
+    } else if host.parse::<std::net::Ipv4Addr>().ok()? == std::net::Ipv4Addr::LOCALHOST {
+        "127.0.0.1".to_owned()
+    } else {
+        return None;
+    };
+    Some((host, port.map_or(Some(80), valid_port)?))
+}
+
+fn is_loopback_http_origin(value: &str) -> bool {
+    value
+        .strip_prefix("http://")
+        .and_then(normalized_loopback_authority)
+        .is_some()
+}
+
 fn is_https_origin(value: &str) -> bool {
     let Some(authority) = value.strip_prefix("https://") else {
         return false;
@@ -824,7 +910,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     let mut same_origin_marker = None;
     let mut forwarded_for = None;
     let mut content_length = None;
-    let mut host_seen = false;
+    let mut host = None;
     for line in lines {
         let (name, value) = line.split_once(':').context("malformed HTTP header")?;
         let value = value.trim_matches([' ', '\t']);
@@ -867,11 +953,11 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
             ensure!(forwarded_for.is_none(), "duplicate X-Forwarded-For header");
             forwarded_for = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("host") {
-            ensure!(!host_seen && !value.is_empty(), "invalid Host header");
-            host_seen = true;
+            ensure!(host.is_none() && !value.is_empty(), "invalid Host header");
+            host = Some(value.to_owned());
         }
     }
-    ensure!(host_seen, "missing Host header");
+    ensure!(host.is_some(), "missing Host header");
     let content_length = content_length.unwrap_or(0);
     let initial_body = &bytes[header_end..];
     ensure!(
@@ -891,6 +977,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     Ok(Request {
         method: method.to_owned(),
         target: target.to_owned(),
+        host,
         content_type,
         cookie: cookie_header,
         origin,
@@ -987,9 +1074,10 @@ async fn write_response(
 mod tests {
     use super::{
         derived_session_token, handle_logout_post, handle_session_post,
-        has_same_origin_browser_provenance, is_empty_json_object, is_json_content_type,
-        is_private_path, parse_startup_args, read_request, session_cookie, session_status,
-        session_status_code, session_status_code_with_mode, trusted_client_ip, valid_cookie_name,
+        has_public_print_provenance, has_same_origin_browser_provenance, is_empty_json_object,
+        is_json_content_type, is_private_path, parse_startup_args, read_request, session_cookie,
+        session_status, session_status_code, session_status_code_with_mode, trusted_client_ip,
+        valid_cookie_name,
         valid_hex, valid_session_token, RegistryAccess, Request, RequestRateLimiter,
         StartupOptions, PRINT_ROUTE,
     };
@@ -1405,6 +1493,7 @@ mod tests {
         Request {
             method: "POST".to_owned(),
             target: "/api/private-reader/web/session/logout".to_owned(),
+            host: Some("reader.example.test".to_owned()),
             content_type: Some("application/json".to_owned()),
             cookie: None,
             origin: origin.map(str::to_owned),
@@ -1421,6 +1510,7 @@ mod tests {
         Request {
             method: "POST".to_owned(),
             target: "/api/private-reader/web/session".to_owned(),
+            host: Some("reader.example.test".to_owned()),
             content_type: Some("application/json".to_owned()),
             cookie: None,
             origin: Some(origin.to_owned()),
@@ -1444,6 +1534,62 @@ mod tests {
             Some("same-site"),
         );
         assert!(!has_same_origin_browser_provenance(&sibling));
+    }
+
+    #[test]
+    fn public_print_provenance_accepts_loopback_http_but_not_remote_http() {
+        for (origin, host) in [
+            ("https://reader.example.test", "reader.example.test"),
+            ("http://localhost", "localhost"),
+            ("http://localhost:8080", "localhost:8080"),
+            ("http://127.0.0.1:8080", "127.0.0.1:8080"),
+            ("http://[::1]:8080", "[::1]:8080"),
+            ("http://LOCALHOST:80", "localhost"),
+        ] {
+            let mut request =
+                request_with_provenance(Some(origin), Some("same-origin"), Some("same-origin"));
+            request.host = Some(host.to_owned());
+            assert!(has_public_print_provenance(&request), "{origin}");
+        }
+
+        for (origin, host) in [
+            ("http://reader.example.test", "reader.example.test"),
+            ("http://127.0.0.2", "127.0.0.2"),
+            ("http://localhost.example.test", "localhost.example.test"),
+            ("http://localhost:99999", "localhost:99999"),
+            ("http://localhost/path", "localhost"),
+            ("http://localhost:8080", "localhost:8081"),
+            ("http://localhost", "127.0.0.1"),
+        ] {
+            let mut request =
+                request_with_provenance(Some(origin), Some("same-origin"), Some("same-origin"));
+            request.host = Some(host.to_owned());
+            assert!(!has_public_print_provenance(&request), "{origin}");
+        }
+
+        let loopback = request_with_provenance(
+            Some("http://localhost:8080"),
+            Some("same-origin"),
+            Some("same-origin"),
+        );
+        assert!(!has_same_origin_browser_provenance(&loopback));
+
+        let mut missing_marker = request_with_provenance(
+            Some("http://localhost:8080"),
+            None,
+            Some("same-origin"),
+        );
+        missing_marker.host = Some("localhost:8080".to_owned());
+        assert!(!has_public_print_provenance(&missing_marker));
+
+        let mut sibling = request_with_provenance(
+            Some("http://localhost:8080"),
+            Some("same-origin"),
+            Some("same-site"),
+        );
+        sibling.host = Some("localhost:8080".to_owned());
+        sibling.sec_fetch_site = Some("same-site".to_owned());
+        assert!(!has_public_print_provenance(&sibling));
     }
 
     #[test]
