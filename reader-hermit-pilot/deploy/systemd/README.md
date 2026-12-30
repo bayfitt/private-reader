@@ -42,10 +42,10 @@ Tailscale Serve or Funnel route.
 Use one Tailscale Serve proxy hop to the pilot socket. Tailscale Serve replaces
 `X-Forwarded-For` with the connection source address at each proxy hop, so a
 Serve-to-Serve chain can collapse all clients behind the second proxy into one
-rate-limit key. This host's existing default HTTPS Reader paths pass through a
-second Serve listener at `:29443`; per-client rate limiting must be verified on
-the direct tailnet port or after routing the default paths directly to the
-socket. See [Tailscale Serve's forwarded-header implementation](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go#L1133-L1145).
+rate-limit key. On 2026-12-30, `tailscale serve status` showed the default
+HTTPS Reader route and the `:29443` route both proxying directly to the pilot
+socket. Recheck the Serve map after any route change and keep the default route
+direct. See [Tailscale Serve's forwarded-header implementation](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go#L1133-L1145).
 
 ## Unit roles
 
