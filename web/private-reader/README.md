@@ -43,6 +43,14 @@ The pinned Reader link metadata includes source-backed commentary relationships 
 
 The scoped browser regression fixture (`python3 -B tests/pwa_reader_print_reflow.py`) checks the actual local Rust WASM screen planner, plan-to-DOM row/track/reference/text/x/baseline/scale mapping, Hebrew/transliteration row pairing, English compression, missing or malformed WASM failure, font hashes, hidden print controls, bottom-page commentary and long-note continuation, font readiness, and restoration of the reading view after the print call. It stubs the browser print call and creates no PDF, so device print-sheet and printer-driver pagination still need a manual check.
 
+Set `READER_SHABBAT_TEST_BASE_URL` to a Reader HTTPS origin; the pinned Shabbat 2a row check uses the current candidate transliteration WASM against exact editions served by that Reader API:
+
+```sh
+READER_SHABBAT_TEST_BASE_URL='https://reader-host.example' python3 -B tests/shabbat_2a_pinned_pair_regression.py
+```
+
+It verifies the Hebrew, English, and vocalized-companion digests, exact Hebrew/companion word boundaries for all seven rows, and nonempty one-to-one WASM transliteration. It emits only row references and counts, keeps fetched text in memory, and creates no PDF. This check does not exercise browser pagination or the Android print sheet.
+
 ## Shared layout module
 
 `layout-wasm/reader_layout_wasm.wasm` is a bounded C-ABI wrapper around `reader_gpu::reading::build_comments`. The PWA loads and initializes it before opening a passage, then uses its placements for both continuous screen reading and the existing PWA print-page flow. A missing or invalid module, invalid plan, or plan/source mismatch clears the passage and leaves a reader status message; there is no JavaScript wrapping fallback. The module exposes screen placements only. PWA page fitting and bottom commentary remain browser code, and the native PDF paginator remains a separate Rust path.
