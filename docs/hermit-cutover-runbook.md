@@ -47,13 +47,20 @@ separate PWA browser print path or a real Android print preview.
 ## Current evidence and open gates
 
 The current checkout is at source `3f169f5`. Its refreshed Hermit guest
-passed the isolated Uhyve E2E harness against a read-only snapshot with 3,784
+passed the isolated Uhyve E2E harness against a read-only snapshot with 3,940
 shards and fresh disposable broker, invitation, and session state. The result
 was `http_and_browser_smoke_pass`: five gates passed, one not applicable, and
 15 not run. Authenticated pinned catalog and passage reads and the
 Secure/HttpOnly browser cookie survived a guest restart. The test had no
 default route, public egress, Asterinas access, or host-renderer fallback. It
 used no production invitation or production state and created no PDF.
+
+The saved isolated E2E result reports `http_and_browser_smoke_pass` with schema
+`reader-hermit-e2e-browser/v1`, matching the checked-in runner's
+`--browser-secure-cookie` mode. The result does not record its producing
+runner revision or invocation, so retain it as run-specific evidence and
+record both on the next reproducible run. It marks Android and PDF-rendering
+parity as not run.
 
 The tailnet-only HTTPS canary at `:30443` serves the installable shell,
 manifest, service worker and both declared PNG icon sizes. A read-only live
