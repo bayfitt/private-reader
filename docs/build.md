@@ -72,6 +72,8 @@ Use the pinned full-network build and isolated smoke workflow in the [Hermit bac
 
 Use [reader-snapshot](../reader-hermit-pilot/reader-snapshot/) for read-only snapshot access. The Debian exporter opens a local Turso database read-only and streams records into immutable snapshots. The operator console uses a separate embedded Turso database on Debian. Arti's Hermit directory cache uses in-memory redb; its onion identity stays in the guest's durable state. See [reader-sizes](../headscale_mini/tools/reader-sizes/README.md) for the Android length index. Only hashes and byte counts enter this index.
 
+As of 2026-12-31, the exporter and operator pin Turso `0.9.0-pre.10`. Upstream has published the newer `v0.9.0-pre.13` prerelease. Keep the current exact pin until the operator database has a verified private backup and a restore/compatibility check against the proposed version; do not move either manifest or lockfile independently. See the [upstream release list](https://github.com/tursodatabase/turso/releases).
+
 ## Broker, guest and operator
 
 ```sh
