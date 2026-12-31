@@ -7,12 +7,20 @@ use std::time::Duration;
 const MAX_REQUEST_LINE: usize = 16 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const SNAPSHOT_ENV: &str = "READER_SHABBAT_TEST_SNAPSHOT_DIR";
+const PORT_ENV: &str = "READER_SHABBAT_TEST_PORT";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_dir = std::env::var_os(SNAPSHOT_ENV)
         .ok_or("READER_SHABBAT_TEST_SNAPSHOT_DIR must name an existing snapshot directory")?;
     let snapshot = Arc::new(Snapshot::open_with_cache_budget(snapshot_dir, 16 * 1024 * 1024)?);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    // Keep the default ephemeral port for isolated tests. A supervised canary
+    // may pin a loopback port so its reverse SSH tunnel survives restarts.
+    let port = match std::env::var(PORT_ENV) {
+        Ok(value) => value.parse::<u16>()?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => return Err(Box::new(error)),
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     println!("PORT={}", listener.local_addr()?.port());
     std::io::stdout().flush()?;
 
