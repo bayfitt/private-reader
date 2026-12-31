@@ -2159,7 +2159,15 @@ function hasValidWordPair(hebrewWords, latinWords) {
   return hebrewWords.length > 0 && hebrewWords.length === latinWords.length && hebrewWords.every((word, index) => {
     const source = sourceWordValue(word).trim();
     const latin = String(latinWords[index] || "").trim();
-    return Boolean(source && latin) && !/\s/u.test(latin) && !/[\u0590-\u05ff]/u.test(latin);
+    if (!source || !latin || /[\u0590-\u05ff]/u.test(latin)) return false;
+    const sourceParts = source.split("־").filter(Boolean);
+    const latinParts = latin.split(/[־\s]+/u).filter(Boolean);
+    // Android treats a maqaf compound as one source token. Its transliterator
+    // may retain maqaf in the marked projection or emit spaces in the plain
+    // projection, so allow those internal separators only when every source
+    // component still has exactly one Latin component.
+    return latinParts.length === 1 || (sourceParts.length === latinParts.length &&
+      source.split("־").every(part => part.trim()) && latin.split(/[־\s]+/u).every(part => part.trim()));
   });
 }
 

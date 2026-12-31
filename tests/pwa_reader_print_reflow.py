@@ -998,6 +998,11 @@ async function run() {
     const gereshLatin = await app().transliterateVerse(transliterator, gereshInput);
     const gereshPairPassesOneToOne = gereshLatin === "gmo'" &&
       app().hasValidWordPair(app().sourceWordParts(gereshInput), [gereshLatin]);
+    const maqafInput = "אָב־בֵּן";
+    const maqafLatin = await app().transliterateVerse(transliterator, maqafInput);
+    const maqafPairPassesOneToOne = app().hasValidWordPair(app().sourceWordParts(maqafInput), [maqafLatin]) &&
+      maqafLatin.split(/[־\s]+/u).filter(Boolean).length === 2 &&
+      !app().hasValidWordPair(app().sourceWordParts(maqafInput), ["one two three"]);
     const expectedPrimaryVersions = [
       "he|Wikisource Talmud Bavli",
       "en|William Davidson Edition - English"
@@ -1071,7 +1076,7 @@ async function run() {
         safeEmphasisMapped &&
         sessionCsrfUiErrorsPreserveState && publicSessionControlsCorrect &&
         verifiedCompanionWordRows && companionMismatchRejected && missingCompanionRowRejected &&
-        companionRequestSeparated && attributionStaysAtPageBottom && gereshPairPassesOneToOne &&
+        companionRequestSeparated && attributionStaysAtPageBottom && gereshPairPassesOneToOne && maqafPairPassesOneToOne &&
         printTrackSettingsApplied && printColumnMaskUpdates && allPrintColumnsCanBeRestored &&
         allPrintColumnsEnabledForAlignment &&
         sparseSelectionDoesNotPrintDisabledText &&
@@ -1186,7 +1191,7 @@ async function run() {
       sparseSelectionDoesNotPrintDisabledText,
       serviceWorkerCacheRevised,
       print: { successfulPrintCalls, successfulPageCount: successfulPrintPages.length, printedEnglishRowsLatinScript: successfulPrintPages.every(page => page.printedEnglishRowsLatinScript), oversizedPrintCalls, oversizedPageCount: oversizedPages.length, pages: oversizedPageSummary, oversizedCommentaryContinued, oversizedContinuationPages: oversizedContinuationPages.length, oversizedFooterComplete: oversizedFooterText === normalized(oversizedCommentary), oversizedFooterTextLength: oversizedFooterText.length, oversizedCommentaryLength: oversizedCommentary.length, printWaitedForFonts, fontReadyAtPrint, beforePrintRebuilt, cssHidesControls, afterPrintClean, sourceRowsRestored, screenAlignmentRejected, printAlignmentRejected },
-      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, shabbatPrimaryVersionsPinned, shabbatCompanionVersionPinned, companionRequestSeparated, attributionStaysAtPageBottom, gereshLatin, gereshPairPassesOneToOne },
+      companion: { verifiedCompanionWordRows, companionMismatchRejected, missingCompanionRowRejected, shabbatPrimaryVersionsPinned, shabbatCompanionVersionPinned, companionRequestSeparated, attributionStaysAtPageBottom, gereshLatin, gereshPairPassesOneToOne, maqafLatin, maqafPairPassesOneToOne },
       pdfCreated: false
     };
     output.textContent = JSON.stringify(result, null, 2);
