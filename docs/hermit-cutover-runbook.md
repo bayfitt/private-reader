@@ -300,6 +300,28 @@ Until the backup source and restore path are verified, the v25 snapshot must
 not replace the live route. Keep the existing route unchanged while resolving
 that recovery gate and arranging an actual Android print-preview check.
 
+## 2026-12-31 current-shell candidate and guest smoke
+
+After the print right-edge safety adjustment, a separate shell-only candidate
+was refreshed from the complete v25 library snapshot. The exporter verified
+all 3,784 shards and the snapshot maps, while preserving the full catalog,
+metadata, and pinned commentary objects. The candidate is sealed read-only and
+has not been attached to a guest or route.
+
+The candidate passed the isolated Hermit public-reader E2E with fresh
+disposable state in a namespace with no default route or public egress. The
+run verified anonymous bootstrap and allowlisted reads, print-request
+provenance, a rate-limit 429 with `Retry-After`, separate forwarded-client
+buckets, and recovery after guest restart. It did not invoke Asterinas or a
+host PDF renderer.
+
+The snapshot-backed Shabbat 2a browser check passed all seven paired rows,
+English fitting, four real commentary notes, and eight bottom-of-page
+footers. This browser check stubs `window.print()` and creates no PDF. The
+real Android system print preview has not been repeated against this candidate.
+The live default tailnet route still serves the earlier v21 shell. The backup
+and restore gate remains open, so keep the live route unchanged.
+
 ## Private change record
 
 Keep this record in the operator's private change ticket. Do not put
