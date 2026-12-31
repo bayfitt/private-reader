@@ -288,9 +288,12 @@ The browser test stubs `window.print()` and creates no PDF. It proves the
 candidate's print-document layout, not Android system print-preview behavior
 or a finished Shabbos PDF. The live tailnet service still serves the v21 PWA
 shell, and its Shabbat 2a related-commentary response currently has no links.
-The v25 snapshot has not been deployed. Candidate per-IP read and print limits
-are verified in source; the exact running guest's limiter behavior remains to
-be matched to its deployed binary.
+The v25 snapshot has not been deployed. The active guest binary is tied to the
+tracked public-reader source. Earlier checks through the primary tailnet route
+returned 429 with `Retry-After` for a throttled client while a second tailnet
+client received 204, verifying separate read buckets on the active runtime.
+The print quota is source-proven, but no fresh live print-burst test was run
+during this pass.
 
 The production backup, backup-chain, and Glacier units are currently failed.
 Until the backup source and restore path are verified, the v25 snapshot must
