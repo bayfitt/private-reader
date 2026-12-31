@@ -1,0 +1,11 @@
+[package]
+name = "pwa-snapshot-api-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+reader-snapshot = { path = "../../reader-hermit-pilot/reader-snapshot", features = ["api"] }

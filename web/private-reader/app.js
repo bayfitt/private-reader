@@ -4211,6 +4211,11 @@ function renderPrintCommentaryFooter(footer, references, notes = state.commentar
   }
 }
 
+function setPrintPageReferenceAnchors(page) {
+  const references = [...new Set(page.references.filter(reference => typeof reference === "string" && reference.length > 0))];
+  page.page.dataset.printReferenceAnchors = JSON.stringify(references);
+}
+
 function makePrintCommentaryPage(includeHeading, referenceText) {
   const page = document.createElement("article");
   page.className = "print-commentary-page";
@@ -4222,7 +4227,9 @@ function makePrintCommentaryPage(includeHeading, referenceText) {
   footer.hidden = true;
   el("printDocument").append(page);
   page.append(body, footer);
-  return { page, body, footer, references: [] };
+  const printPage = { page, body, footer, references: [] };
+  setPrintPageReferenceAnchors(printPage);
+  return printPage;
 }
 
 function printPageFits(page) {
@@ -4336,6 +4343,7 @@ function appendPrintCommentaryUnits(firstPage, units, pageReference, pageNumber,
     }
     const selected = units.slice(cursor, bestEnd);
     page.references = bestReferences;
+    setPrintPageReferenceAnchors(page);
     renderPrintCommentaryFooter(
       page.footer,
       bestReferences,
@@ -4427,6 +4435,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       const cloned = sourceRow.cloneNode(true);
       page.body.append(cloned);
       page.references.push(entry.row.reference || "");
+      setPrintPageReferenceAnchors(page);
       renderPrintCommentaryFooter(page.footer, page.references, notes, false, pageUsesCompanion());
       if (printPageFits(page)) {
         next += 1;
@@ -4436,6 +4445,7 @@ function buildPrintPages(entries, geometry, overrides, notes = state.commentary.
       if (!firstRowOnPage) {
         cloned.remove();
         page.references.pop();
+        setPrintPageReferenceAnchors(page);
         renderPrintCommentaryFooter(page.footer, page.references, notes, false, pageUsesCompanion());
         if (printPageFits(page)) break;
       }

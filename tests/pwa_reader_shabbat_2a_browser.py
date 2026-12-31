@@ -20,11 +20,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socketserver
+import selectors
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 
@@ -42,11 +44,14 @@ window.__shabbatBrowserFixture = {
   printPassage,
   loadLayoutPlanner,
   loadTransliterator,
+  loadMetadata,
+  fetchVerifiedSection,
   transliterateVerse,
   sourceWordParts,
   sourceWordValue,
   hasValidWordPair,
   alignCompanionRows,
+  matchingCommentaryAnchorReferences,
   setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; },
   getLastLayoutPlan: () => lastPassageLayoutPlan
 };
@@ -167,34 +172,79 @@ async function run() {
     await reader.loadLayoutPlanner();
     mark("transliteration_wasm_load");
     const transliterator = await reader.loadTransliterator();
-    mark("pinned_pair_generation");
-    const sourceRows = source.rows.map(row => ({ reference: row.reference, hebrew: row.hebrew, english: row.english }));
-    const companionRows = new Map(source.rows.map(row => [row.reference, row.companion]));
-    const aligned = reader.alignCompanionRows(sourceRows, companionRows);
-    if (!aligned) throw new Error("companion alignment rejected");
-    const rows = await Promise.all(sourceRows.map(async row => {
-      const hebrewParts = reader.sourceWordParts(row.hebrew);
-      const companionParts = aligned.get(row.reference) || [];
-      const latin = await Promise.all(companionParts.map(parts =>
-        reader.transliterateVerse(transliterator,
-          reader.sourceWordValue(parts).replace(/[\u0591-\u05af\u05bd]/gu, ""))));
-      if (!reader.hasValidWordPair(hebrewParts, latin)) throw new Error("pair gate rejected");
-      return {
-        ...row,
-        transliteration: latin.join(" "),
-        transliterationWords: latin,
-        transliterationCantillationWords: [...latin],
-        alignmentSource: "verified-vocalized-companion"
-      };
-    }));
+    let rows;
+    let activePin;
+    let activeMetadata;
+    let sectionIndex = 0;
+    let pinnedTextDigestsVerified = source.pinned_text_digests_verified === true;
+    let relatedLinkCount = 0;
+    let selectableCommentaryCount = 0;
+    let commentaryTitle = "";
+    if (source.mode === "snapshot") {
+      mark("snapshot_catalog_ready");
+      while ((!reader.state.catalogReady || !reader.state.byTitle.has("Shabbat")) && Date.now() - started < 45000) await wait(50);
+      activePin = reader.state.byTitle.get("Shabbat");
+      if (!reader.state.catalogReady || !activePin) throw new Error("verified catalog unavailable");
+      mark("snapshot_metadata_load");
+      activeMetadata = await reader.loadMetadata(activePin);
+      mark("snapshot_metadata_loaded");
+      sectionIndex = activeMetadata.sections.findIndex(section => clean(section.ref) === "Shabbat 2a");
+      if (sectionIndex < 0) throw new Error("section unavailable");
+      mark("snapshot_section_ready");
+      mark("snapshot_verified_text");
+      rows = await reader.fetchVerifiedSection(activeMetadata, sectionIndex);
+      if (!Array.isArray(rows) || !rows.length) throw new Error("verified section unavailable");
+      pinnedTextDigestsVerified = true;
+      const related = await fetch(`/api/related/${encodeURIComponent(activeMetadata.sections[sectionIndex].ref.replaceAll(" ", "_"))}`, { cache: "no-store" })
+        .then(response => { if (!response.ok) throw new Error("related metadata unavailable"); return response.json(); });
+      const expectedReferences = new Set(rows.map(row => row.reference));
+      const commentaryTitles = [...new Set((related.links || []).filter(link =>
+        link && link.type === "commentary" && typeof link.index_title === "string" &&
+        typeof link.sourceRef === "string" && reader.state.byTitle.has(link.index_title) &&
+        (link.sourceRef.startsWith(`${link.index_title} `) || link.sourceRef.startsWith(`${link.index_title}, `)) &&
+        reader.matchingCommentaryAnchorReferences(link.anchorRef, expectedReferences).length > 0)
+        .map(link => link.index_title))].sort((left, right) => left.localeCompare(right));
+      relatedLinkCount = (related.links || []).length;
+      selectableCommentaryCount = commentaryTitles.length;
+      commentaryTitle = commentaryTitles[0] || "";
+      if (!commentaryTitle) throw new Error("pinned commentary unavailable");
+      reader.state.commentary.ref = activeMetadata.sections[sectionIndex].ref;
+      reader.state.commentary.selected = new Set([commentaryTitle]);
+      reader.state.commentary.notes = [];
+      reader.state.activeWork = { pin: activePin, metadata: activeMetadata };
+    } else {
+      mark("pinned_pair_generation");
+      const sourceRows = source.rows.map(row => ({ reference: row.reference, hebrew: row.hebrew, english: row.english }));
+      const companionRows = new Map(source.rows.map(row => [row.reference, row.companion]));
+      const aligned = reader.alignCompanionRows(sourceRows, companionRows);
+      if (!aligned) throw new Error("companion alignment rejected");
+      rows = await Promise.all(sourceRows.map(async row => {
+        const hebrewParts = reader.sourceWordParts(row.hebrew);
+        const companionParts = aligned.get(row.reference) || [];
+        const latin = await Promise.all(companionParts.map(parts =>
+          reader.transliterateVerse(transliterator,
+            reader.sourceWordValue(parts).replace(/[\u0591-\u05af\u05bd]/gu, ""))));
+        if (!reader.hasValidWordPair(hebrewParts, latin)) throw new Error("pair gate rejected");
+        return {
+          ...row,
+          transliteration: latin.join(" "),
+          transliterationWords: latin,
+          transliterationCantillationWords: [...latin],
+          alignmentSource: "verified-vocalized-companion"
+        };
+      }));
+      activePin = { title: "Shabbat" };
+      activeMetadata = { title: "Shabbat", sections: [{ ref: "Shabbat 2a" }] };
+    }
+    const expectedRefs = rows.map(row => row.reference);
+    const allExpectedPairsValid = rows.every(row => !row.hebrew.trim() ||
+      reader.hasValidWordPair(reader.sourceWordParts(row.hebrew), row.transliterationWords || []));
+    if (!allExpectedPairsValid) throw new Error("verified one-to-one pair gate rejected");
 
     mark("screen_render");
     reader.state.catalogReady = true;
-    reader.state.activeSectionIndex = 0;
-    reader.state.activeWork = {
-      pin: { title: "Shabbat" },
-      metadata: { title: "Shabbat", sections: [{ ref: "Shabbat 2a" }] }
-    };
+    reader.state.activeSectionIndex = sectionIndex;
+    reader.state.activeWork = { pin: activePin, metadata: activeMetadata };
     Object.assign(reader.state.settings, {
       layout: "continuous",
       columnMask: 7,
@@ -215,7 +265,6 @@ async function run() {
     doc.getElementById("passageReference").textContent = "Shabbat 2a";
     reader.renderPassage();
     await wait(100);
-    const expectedRefs = source.rows.map(row => row.reference);
     const screen = inspectRows(reader, doc.getElementById("passageContent"), rows);
     const screenRefs = screen.details.map(row => row.reference);
     const screenRowsExact = screen.count === expectedRefs.length &&
@@ -223,14 +272,16 @@ async function run() {
     const screenPlan = englishPlanMatchesDom(doc.getElementById("passageContent"), reader.getLastLayoutPlan());
 
     mark("commentary_setup");
-    const notes = rows.map(row => ({
-      anchorRef: row.reference,
-      sourceTitle: "Synthetic Commentary",
-      sourceRef: "Synthetic Commentary 1:1",
-      rows: [{ english: "Synthetic footer note." }]
-    }));
-    reader.setPrintCommentaryLoader(async () => notes);
-    reader.state.commentary.selected = new Set(["Synthetic Commentary"]);
+    if (source.mode !== "snapshot") {
+      const notes = rows.map(row => ({
+        anchorRef: row.reference,
+        sourceTitle: "Synthetic Commentary",
+        sourceRef: "Synthetic Commentary 1:1",
+        rows: [{ english: "Synthetic footer note." }]
+      }));
+      reader.setPrintCommentaryLoader(async () => notes);
+      reader.state.commentary.selected = new Set(["Synthetic Commentary"]);
+    }
     mark("print_settings_setup");
     reader.state.printSettings = {
       scope: "section",
@@ -250,6 +301,7 @@ async function run() {
     mark("print_stub_setup");
     let printCalls = 0;
     let printPages = [];
+    let commentaryNotesOnlyInFooter = false;
     frame.contentWindow.print = () => {
       printCalls += 1;
       const root = doc.getElementById("printDocument");
@@ -264,17 +316,45 @@ async function run() {
         const footerRect = footer?.getBoundingClientRect();
         const printed = inspectRows(reader, page.querySelector(".print-page-body"), rows);
         const references = printed.details.map(row => row.reference);
+        const notes = [...(footer?.querySelectorAll(".print-commentary-note") || [])];
+        const noteAnchors = notes.map(note => {
+          const reference = note.querySelector(".print-commentary-reference")?.textContent || "";
+          return reference.split(" · ", 1)[0].trim();
+        });
+        let pageAnchorRefs = [];
+        try {
+          const parsedAnchors = JSON.parse(page.dataset.printReferenceAnchors || "[]");
+          if (Array.isArray(parsedAnchors) && parsedAnchors.every(reference => typeof reference === "string")) {
+            pageAnchorRefs = parsedAnchors;
+          }
+        } catch { /* Invalid test metadata fails the page-reference gate below. */ }
+        const pageReferenceSet = new Set(pageAnchorRefs);
+        const expectedReferenceSet = new Set(expectedRefs);
+        const pageAnchorsValid = printed.count > 0
+          ? JSON.stringify(pageAnchorRefs) === JSON.stringify(references)
+          : pageAnchorRefs.length > 0 && pageAnchorRefs.every(reference =>
+            reader.matchingCommentaryAnchorReferences(reference, expectedReferenceSet).length > 0);
+        const noteAnchorsMatchRows = pageAnchorsValid && noteAnchors.every(anchor =>
+          reader.matchingCommentaryAnchorReferences(anchor, pageReferenceSet).length > 0);
+        const footerBottomDelta = footerRect ? Number((pageRect.bottom - footerRect.bottom).toFixed(2)) : null;
         return {
           row_count: printed.count,
           row_refs: references,
+          page_reference_anchors: pageAnchorRefs,
           row_word_counts: printed.details.map(row => ({ reference: row.reference, word_count: row.paired_words })),
           rows_exact: printed.count === references.length && printed.details.every(row => row.row_ok),
           footer_visible: Boolean(footer && !footer.hidden),
-          footer_matches_rows: Boolean(footer && references.every(reference => footer.textContent.includes(reference))),
-          footer_at_bottom: Boolean(footerRect && Math.abs(pageRect.bottom - footerRect.bottom) <= 2),
+          commentary_anchors_match_page_rows: noteAnchorsMatchRows,
+          commentary_note_count: notes.length,
+          page_height_px: Number(pageRect.height.toFixed(2)),
+          footer_height_px: footerRect ? Number(footerRect.height.toFixed(2)) : null,
+          footer_bottom_delta_px: footerBottomDelta,
+          footer_at_bottom: Boolean(footerRect && Math.abs(footerBottomDelta) <= 2),
           footer_overflow: Boolean(footer && footer.scrollHeight > footer.clientHeight + 2)
         };
       });
+      commentaryNotesOnlyInFooter = [...root.querySelectorAll(".print-commentary-note")].every(note =>
+        Boolean(note.closest(".print-commentary-footer")) && !note.closest(".print-page-body"));
       frame.contentWindow.dispatchEvent(new Event("afterprint"));
     };
     mark("print_call");
@@ -284,21 +364,28 @@ async function run() {
     const printRowsExact = printCalls === 1 && JSON.stringify(printedRefs) === JSON.stringify(expectedRefs) &&
       printPages.filter(page => page.row_count > 0).every(page => page.rows_exact);
     const footers = printPages.filter(page => page.footer_visible);
+    const commentaryNoteCount = printPages.reduce((count, page) => count + page.commentary_note_count, 0);
+    const commentaryPages = printPages.filter(page => page.commentary_note_count > 0);
     const printFootersAtBottom = footers.length > 0 && footers.every(page =>
-      page.footer_matches_rows && page.footer_at_bottom && !page.footer_overflow);
+      page.footer_at_bottom && !page.footer_overflow);
+    const commentaryAnchorsMatchPageRows = commentaryPages.length > 0 && commentaryPages.every(page =>
+      page.commentary_anchors_match_page_rows);
     const printDocumentClean = doc.getElementById("printDocument").hidden &&
       doc.getElementById("printDocument").children.length === 0;
     const result = {
-      ok: source.source_digests_verified === true && screenRowsExact && screenPlan.matches &&
-        printRowsExact && printFootersAtBottom && printDocumentClean,
+      ok: pinnedTextDigestsVerified && allExpectedPairsValid && screenRowsExact && screenPlan.matches &&
+        printRowsExact && commentaryNoteCount > 0 && printFootersAtBottom && commentaryAnchorsMatchPageRows &&
+        commentaryNotesOnlyInFooter && printDocumentClean,
       section: "Shabbat 2a",
-      source_digests_verified: source.source_digests_verified === true,
+      mode: source.mode === "snapshot" ? "v25_snapshot" : "pinned_https_fixture",
+      pinned_text_digests_verified: pinnedTextDigestsVerified,
       row_count: expectedRefs.length,
       row_refs: expectedRefs,
       screen: {
         rendered_row_count: screen.count,
         row_refs_exact: JSON.stringify(screenRefs) === JSON.stringify(expectedRefs),
         one_to_one_word_map: screenRowsExact,
+        source_pairs_valid: allExpectedPairsValid,
         paired_word_counts: screen.details.map(row => ({ reference: row.reference, word_count: row.paired_words })),
         english_fits: screen.details.every(row => row.english_fits),
         english_scale_valid: screen.details.every(row => row.english_scale_valid),
@@ -313,13 +400,31 @@ async function run() {
         one_to_one_word_map: printRowsExact,
         paired_word_counts: printPages.flatMap(page => page.row_word_counts),
         english_fits: printPages.filter(page => page.row_count > 0).every(page => page.rows_exact),
-        commentary_footer_count: footers.length,
-        footer_matches_page_rows: footers.length > 0 && footers.every(page => page.footer_matches_rows),
+        visible_footer_page_count: footers.length,
+        commentary_pages_with_notes: commentaryPages.length,
+        commentary_note_count: commentaryNoteCount,
+        commentary_anchors_match_page_rows: commentaryAnchorsMatchPageRows,
         footer_at_page_bottom: printFootersAtBottom,
         no_footer_overflow: footers.length > 0 && footers.every(page => !page.footer_overflow),
+        commentary_notes_only_in_footer: commentaryNotesOnlyInFooter,
+        page_layouts: printPages.map(page => ({
+          row_refs: page.row_refs,
+          page_reference_anchors: page.page_reference_anchors,
+          row_count: page.row_count,
+          commentary_note_count: page.commentary_note_count,
+          footer_visible: page.footer_visible,
+          page_height_px: page.page_height_px,
+          footer_height_px: page.footer_height_px,
+          footer_bottom_delta_px: page.footer_bottom_delta_px,
+          footer_at_bottom: page.footer_at_bottom,
+          commentary_anchors_match_page_rows: page.commentary_anchors_match_page_rows,
+          footer_overflow: page.footer_overflow
+        })),
         print_document_clean: printDocumentClean
       },
-      synthetic_commentary: true,
+      related_link_count: relatedLinkCount,
+      selectable_commentary_count: selectableCommentaryCount,
+      synthetic_commentary: source.mode !== "snapshot",
       passage_text_emitted: false,
       pdf_created: false
     };
@@ -397,84 +502,196 @@ def find_chrome(explicit: str | None) -> str:
     raise RuntimeError("chrome_missing")
 
 
+def start_snapshot_adapter(snapshot_dir: str) -> tuple[subprocess.Popen[str], str]:
+    target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if not target_dir:
+        raise RuntimeError("snapshot_target_missing")
+    if not Path(snapshot_dir).is_dir():
+        raise RuntimeError("snapshot_unavailable")
+    manifest = ROOT / "tests" / "pwa_snapshot_api_helper" / "Cargo.toml"
+    build_env = os.environ.copy()
+    build_env["CARGO_TARGET_DIR"] = target_dir
+    build_env.pop("CARGO_BUILD_TARGET", None)
+    try:
+        built = subprocess.run(
+            ["cargo", "build", "--offline", "--manifest-path", str(manifest)],
+            env=build_env,
+            capture_output=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError("snapshot_helper_build_failed") from error
+    if built.returncode != 0:
+        raise RuntimeError("snapshot_helper_build_failed")
+
+    executable = Path(target_dir) / "debug" / "pwa-snapshot-api-helper"
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError("snapshot_helper_missing")
+    helper_env = os.environ.copy()
+    helper_env["READER_SHABBAT_TEST_SNAPSHOT_DIR"] = snapshot_dir
+    process = subprocess.Popen(
+        [str(executable)],
+        env=helper_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    assert process.stdout is not None
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        ready = selector.select(timeout=300)
+        line = process.stdout.readline().strip() if ready else ""
+    finally:
+        selector.close()
+    if not line.startswith("PORT="):
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+        raise RuntimeError("snapshot_adapter_start_failed")
+    try:
+        port = int(line.removeprefix("PORT="))
+    except ValueError as error:
+        process.terminate()
+        process.wait(timeout=5)
+        process.stdout.close()
+        raise RuntimeError("snapshot_adapter_start_failed") from error
+    return process, f"http://127.0.0.1:{port}"
+
+
+def stop_snapshot_adapter(process: subprocess.Popen[str] | None) -> None:
+    if process is None:
+        return
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+    if process.stdout is not None:
+        process.stdout.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome", help="Headless Chrome/Chromium executable")
     args = parser.parse_args()
+    snapshot_dir = os.environ.get("READER_SHABBAT_TEST_SNAPSHOT_DIR", "").strip()
+    snapshot_mode = bool(snapshot_dir)
     base_url = os.environ.get("READER_SHABBAT_TEST_BASE_URL", "").strip()
-    parsed = urlsplit(base_url)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+    parsed = urlsplit(base_url) if base_url else None
+    if not snapshot_mode and (parsed is None or parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password):
         print(json.dumps({"ok": False, "stage": "https_origin_required", "passage_text_emitted": False, "pdf_created": False}))
         return 2
     try:
-        rows = pinned_rows(base_url)
         chrome = find_chrome(args.chrome)
+        rows = [] if snapshot_mode else pinned_rows(base_url)
     except Exception:
         print(json.dumps({"ok": False, "stage": "pinned_source_or_chrome_unavailable", "passage_text_emitted": False, "pdf_created": False}))
         return 2
 
-    data = json.dumps({"source_digests_verified": True, "rows": rows}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    fixture = {"mode": "snapshot"} if snapshot_mode else {"pinned_text_digests_verified": True, "rows": rows}
+    data = json.dumps(fixture, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     app_js = (PWA / "app.js").read_text(encoding="utf-8") + "\n" + APP_HOOK
-    with tempfile.TemporaryDirectory(prefix="reader-shabbat-browser-") as temporary:
-        root = Path(temporary)
-        (root / "reader").symlink_to(PWA, target_is_directory=True)
+    adapter_process: subprocess.Popen[str] | None = None
+    adapter_url = ""
+    if snapshot_mode:
+        try:
+            adapter_process, adapter_url = start_snapshot_adapter(snapshot_dir)
+        except Exception:
+            print(json.dumps({"ok": False, "stage": "snapshot_adapter_unavailable", "passage_text_emitted": False, "pdf_created": False}))
+            return 2
 
-        class Handler(http.server.SimpleHTTPRequestHandler):
-            def log_message(self, _format: str, *_args: object) -> None:
-                pass
+    completed: subprocess.CompletedProcess[str] | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="reader-shabbat-browser-") as temporary:
+            root = Path(temporary)
+            (root / "reader").symlink_to(PWA, target_is_directory=True)
 
-            def reply(self, body: bytes, content_type: str) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+            class Handler(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, _format: str, *_args: object) -> None:
+                    pass
 
-            def do_GET(self) -> None:
-                path = urlsplit(self.path).path
-                if path == "/fixture.html":
-                    self.reply(FIXTURE_HTML.encode("utf-8"), "text/html; charset=utf-8")
-                elif path == "/fixture-data.json":
-                    self.reply(data, "application/json; charset=utf-8")
-                elif path == "/reader/app.js":
-                    self.reply(app_js.encode("utf-8"), "text/javascript; charset=utf-8")
-                else:
-                    super().do_GET()
+                def reply(self, body: bytes, content_type: str, status: int = 200) -> None:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
 
-        handler = lambda *server_args, **server_kwargs: Handler(*server_args, directory=str(root), **server_kwargs)
-        with QuietServer(("127.0.0.1", 0), handler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            url = f"http://127.0.0.1:{server.server_address[1]}/fixture.html"
-            command = [
-                chrome,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-service-worker",
-                "--disable-cache",
-                "--no-first-run",
-                "--no-default-browser-check",
-                f"--user-data-dir={root / 'chrome-profile'}",
-                "--window-size=1280,1000",
-                "--virtual-time-budget=60000",
-                "--dump-dom",
-                url,
-            ]
-            try:
-                completed = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
-            except subprocess.TimeoutExpired:
-                completed = None
-            finally:
-                server.shutdown()
-                thread.join(timeout=2)
+                def proxy_snapshot(self) -> None:
+                    try:
+                        request = urllib.request.Request(f"{adapter_url}{self.path}", headers={"Accept": self.headers.get("Accept", "*/*")})
+                        with urllib.request.urlopen(request, timeout=60) as response:
+                            body = response.read()
+                            status = response.status
+                            content_type = response.headers.get("Content-Type", "application/octet-stream")
+                    except urllib.error.HTTPError as response:
+                        body = response.read()
+                        status = response.code
+                        content_type = response.headers.get("Content-Type", "application/octet-stream")
+                    except (OSError, urllib.error.URLError):
+                        self.reply(b"", "text/plain; charset=utf-8", 502)
+                        return
+                    self.reply(body, content_type, status)
+
+                def do_GET(self) -> None:
+                    path = urlsplit(self.path).path
+                    if path == "/fixture.html":
+                        self.reply(FIXTURE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    elif path == "/fixture-data.json":
+                        self.reply(data, "application/json; charset=utf-8")
+                    elif path == "/reader/app.js":
+                        self.reply(app_js.encode("utf-8"), "text/javascript; charset=utf-8")
+                    elif snapshot_mode and (path.startswith("/api/") or path.startswith("/reader-data/") or path == "/library-data.js" or path.startswith("/static/")):
+                        self.proxy_snapshot()
+                    else:
+                        super().do_GET()
+
+            handler = lambda *server_args, **server_kwargs: Handler(*server_args, directory=str(root), **server_kwargs)
+            with QuietServer(("127.0.0.1", 0), handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = f"http://127.0.0.1:{server.server_address[1]}/fixture.html"
+                command = [
+                    chrome,
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    "--disable-background-networking",
+                    "--disable-default-apps",
+                    "--disable-service-worker",
+                    "--disable-cache",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={root / 'chrome-profile'}",
+                    "--window-size=1280,1000",
+                    "--virtual-time-budget=60000",
+                    "--dump-dom",
+                    url,
+                ]
+                try:
+                    completed = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+                except subprocess.TimeoutExpired:
+                    completed = None
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=2)
+    finally:
+        stop_snapshot_adapter(adapter_process)
 
     if completed is None or completed.returncode != 0:
-        print(json.dumps({"ok": False, "stage": "headless_chromium_failed", "passage_text_emitted": False, "pdf_created": False}))
+        print(json.dumps({"ok": False, "stage": "headless_chromium_failed", "mode": "v25_snapshot" if snapshot_mode else "pinned_https_fixture", "passage_text_emitted": False, "pdf_created": False}))
         return 1
     parsed_dom = ResultParser()
     parsed_dom.feed(completed.stdout)
