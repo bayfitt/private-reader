@@ -273,6 +273,30 @@ preview, and included no passage text in a PDF. No successful Shabbos PDF or
 page-bottom commentary pagination has been verified. The broader production
 acceptance gates listed above remain open.
 
+## 2026-12-31 v25 Shabbat print snapshot verification
+
+The v25 browser test now runs against the read-only candidate snapshot through
+the PWA's public bootstrap, pinned metadata, verified section loader, related
+commentary list, and unmodified commentary loader. Its final Chromium run
+passed all seven Shabbat 2a row checks, Hebrew/transliteration one-to-one
+pairing, English fitting, and layout-plan checks. Four real commentary notes
+were placed in four bottom footers. All eight footer pages were at the page
+bottom with a 0 px measured delta and no overflow; continuation pages retained
+the source-row anchors. Screen controls stayed out of the print document.
+
+The browser test stubs `window.print()` and creates no PDF. It proves the
+candidate's print-document layout, not Android system print-preview behavior
+or a finished Shabbos PDF. The live tailnet service still serves the v21 PWA
+shell, and its Shabbat 2a related-commentary response currently has no links.
+The v25 snapshot has not been deployed. Candidate per-IP read and print limits
+are verified in source; the exact running guest's limiter behavior remains to
+be matched to its deployed binary.
+
+The production backup, backup-chain, and Glacier units are currently failed.
+Until the backup source and restore path are verified, the v25 snapshot must
+not replace the live route. Keep the existing route unchanged while resolving
+that recovery gate and arranging an actual Android print-preview check.
+
 ## Private change record
 
 Keep this record in the operator's private change ticket. Do not put
