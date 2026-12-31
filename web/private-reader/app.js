@@ -3320,7 +3320,10 @@ function layoutRequest(rows, widthOverride, baseSizeOverride, printLayout) {
     ? printLayout.trackSizesPt.map(size => size / printLayout.baseSizePt)
     : state.settings.trackScales.slice();
   const layout = {
-    width: usableCssWidth * unitsPerCssPixel + 14 * (printing ? 1 : screenDensity),
+    // Print rendering uses a 14-point right-edge safety band because browser
+    // font metrics can exceed the Rust planner's width by a few pixels.
+    // Screen layout keeps its native 7-unit inset compensation unchanged.
+    width: usableCssWidth * unitsPerCssPixel + (printing ? -14 : 14 * screenDensity),
     height: printing
       ? Math.max(1, (printLayout.contentHeightPt || 1000) + 14)
       : Math.max(1, window.innerHeight * screenDensity),

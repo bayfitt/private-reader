@@ -50,6 +50,8 @@ const rows = Array.from({length: 14}, (_, index) => ({
 
 function inspectPassage(root) {
   const verses = [...root.querySelectorAll(".verse-row")];
+  const printBody = root.matches?.(".print-page-body") ? root.getBoundingClientRect() : null;
+  const printSafeRight = printBody ? printBody.right - 14 * 96 / 72 : Number.POSITIVE_INFINITY;
   const details = verses.map(verse => {
     const lines = [...verse.querySelectorAll(".verse-line")];
     let pairedWordCursor = 0;
@@ -82,7 +84,8 @@ function inspectPassage(root) {
         pairedWordsExact,
         englishScale: englishBody ? Number(englishBody.style.getPropertyValue("--line-scale-x")) : null,
         englishHeight: bounds?.height || 0, lineHeight,
-        englishRight: bounds?.right || 0, columnRight: columnBounds?.right || 0
+        englishRight: bounds?.right || 0, columnRight: columnBounds?.right || 0,
+        printSafeRight
       };
     });
     const trackText = selector => normalized([...verse.querySelectorAll(selector)].map(node => node.textContent).join(" "));
@@ -92,7 +95,8 @@ function inspectPassage(root) {
       allTracksPaired: lineDetails.length > 0 && lineDetails.every(line => line.hebrew && line.latin && line.english),
       pairedWordCount: pairedWordCursor,
       linePairsExact: lineDetails.length > 0 && lineDetails.every(line => line.pairedWordsExact) && pairedWordCursor === heWords.length,
-      englishFits: lineDetails.every(line => line.englishHeight <= line.lineHeight + 2 && line.englishRight <= line.columnRight + 2),
+      englishFits: lineDetails.every(line => line.englishHeight <= line.lineHeight + 2 &&
+        line.englishRight <= line.columnRight + 2 && line.englishRight <= line.printSafeRight + 2),
       hebrewText: trackText(".hebrew-column .line-body"),
       latinText: trackText(".transliteration-column .line-body"),
       englishText: trackText(".english-column .line-body"),
@@ -433,6 +437,10 @@ async function run() {
     const printSpecSans = reader.layoutRequestForFixture(rows, 500, 12, {
       columnMask: 7, fontFamily: "sans", trackSizesPt: [12, 10, 8], baseSizePt: 12, contentHeightPt: 700
     });
+    const printLayoutReservesClipMargin = Math.abs(printSpec.request.layout.width - 361) < 0.000001 &&
+      printSpec.request.layout.density === 1 &&
+      Math.abs(printSpecSans.request.layout.width - 361) < 0.000001 &&
+      printSpecSans.request.layout.density === 1;
     const printColumnGapUsesPoints = Math.abs(printSpec.request.options.column_gap_dp - reader.state.settings.columnSpacing * 0.75) < 0.000001 &&
       Math.abs(printSpecSans.request.options.column_gap_dp - reader.state.settings.columnSpacing * 0.75) < 0.000001;
     const printFontPlannerMapping = printSpec.request.layout.face === 1 && printSpec.request.layout.english_font === 5 &&
@@ -832,6 +840,7 @@ async function run() {
           printedTracks,
           linePairsExact: printed.details.length > 0 && printed.details.every(verse => verse.linePairsExact),
           rowsPairedAndFitted: printed.details.every(verse => verse.allTracksPaired && verse.linePairsExact && verse.englishFits),
+          printBodyEnglishSafe: printed.details.every(verse => verse.englishFits),
           printedRowsExact,
           printedEnglishRowsLatinScript,
           footerVisible: Boolean(footer && !footer.hidden && footer.textContent.includes("Synthetic Commentary")),
@@ -1018,7 +1027,7 @@ async function run() {
         responsiveReflow && orientationReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping && englishOverflowContinuationRenders &&
         unsupportedHebrewChoicesDisabled && staleHebrewChoiceRemapped && selectedEmptyTrackFallsBackToAvailable &&
-        unavailableLatinFallbackWithheld && printColumnGapUsesPoints &&
+        unavailableLatinFallbackWithheld && printLayoutReservesClipMargin && printColumnGapUsesPoints &&
         printFontPlannerMapping &&
         screenLinePairsExact &&
         lineSpacingRangeMatchesAndroid && lineSpacingHundredthPersists &&
@@ -1081,7 +1090,7 @@ async function run() {
       screenRowsExact,
       screenLinePairsExact,
       englishCompressionApplied,
-      sharedLayout: { missingPlanFailsClosed, malformedWasmFailsClosed, sharedPlanToDomExact, planDomFailureReason: sharedPlanToDomFailureReason, sharedRequestMapping, englishOverflowContinuationRenders, overflowPairedRowCount: pairedRowCount, englishContinuationRowCount: englishContinuationRows.length, pairedTracksStillOneToOne, continuationIsEnglishOnly, unsupportedHebrewChoicesDisabled, staleHebrewChoiceRemapped, selectedEmptyTrackFallsBackToAvailable, unavailableLatinFallbackWithheld, printColumnGapUsesPoints, printFontPlannerMapping },
+      sharedLayout: { missingPlanFailsClosed, malformedWasmFailsClosed, sharedPlanToDomExact, planDomFailureReason: sharedPlanToDomFailureReason, sharedRequestMapping, englishOverflowContinuationRenders, overflowPairedRowCount: pairedRowCount, englishContinuationRowCount: englishContinuationRows.length, pairedTracksStillOneToOne, continuationIsEnglishOnly, unsupportedHebrewChoicesDisabled, staleHebrewChoiceRemapped, selectedEmptyTrackFallsBackToAvailable, unavailableLatinFallbackWithheld, printLayoutReservesClipMargin, printColumnGapUsesPoints, printFontPlannerMapping },
       resizeLayoutDebug,
       plannerLimits: { transliterationEmergencyScale, transliterationCompressionWarningVisible, nativeHyphenationMapped, safeEmphasisMapped },
       controlParity: {
