@@ -433,6 +433,9 @@ async function run() {
   } catch (error) {
     const failure = safeFail(stage);
     failure.error_type = String(error?.name || "Error");
+    if (failure.error_type === "ReaderError" && typeof error?.message === "string") {
+      failure.reader_error = error.message.slice(0, 160);
+    }
     output.textContent = JSON.stringify(failure);
     document.body.dataset.result = "fail";
   }
