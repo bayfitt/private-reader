@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v23-shabbat-companion";
+const CACHE = "private-reader-shell-v24-maqaf-compound-pairing";
 const SHELL = [
   "./",
   "./index.html",

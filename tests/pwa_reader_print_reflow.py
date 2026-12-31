@@ -272,7 +272,7 @@ async function run() {
       inviteSessionKeepsSignOut && inviteSettingsKeepSignOut;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v23-shabbat-companion";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v24-maqaf-compound-pairing";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /\.\/icons\/reader-native-512\.png/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
@@ -293,6 +293,7 @@ async function run() {
         "private-reader-shell-v21-installable-512-icon",
         "private-reader-shell-v22-public-read",
         "private-reader-shell-v23-shabbat-companion",
+        "private-reader-shell-v24-maqaf-compound-pairing",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -304,14 +305,15 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 6 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 7 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-layout-995c62fb") &&
       deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
       deletedWorkerCaches.includes("private-reader-shell-v22-public-read") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v23-shabbat-companion") &&
+      deletedWorkerCaches.includes("private-reader-shell-v23-shabbat-companion") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v24-maqaf-compound-pairing") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
