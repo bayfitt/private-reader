@@ -1,4 +1,4 @@
-const CACHE = "private-reader-shell-v24-maqaf-compound-pairing";
+const CACHE = "private-reader-shell-v26-touchable-controls";
 const SHELL = [
   "./",
   "./index.html",

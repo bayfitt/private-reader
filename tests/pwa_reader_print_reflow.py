@@ -169,6 +169,40 @@ async function run() {
     const reader = app();
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
+    const savedCatalogState = {
+      byTitle: reader.state.byTitle,
+      catalogToc: reader.state.catalogToc,
+      catalogPinnedPresence: reader.state.catalogPinnedPresence
+    };
+    const catalogPinnedWork = { title: "Pinned catalog fixture" };
+    const catalogTitleMap = new Map([[catalogPinnedWork.title, catalogPinnedWork]]);
+    const originalCatalogHas = catalogTitleMap.has.bind(catalogTitleMap);
+    let catalogPinLookups = 0;
+    catalogTitleMap.has = title => { catalogPinLookups += 1; return originalCatalogHas(title); };
+    const emptyCatalogLeaves = Array.from({ length: 6000 }, (_, index) => ({ title: `Unpinned fixture ${index}` }));
+    const catalogFixture = [{
+      category: "Talmud",
+      contents: [{ category: "Deep fixture branch", contents: [...emptyCatalogLeaves, { title: catalogPinnedWork.title }] }]
+    }, { category: "Empty fixture branch", contents: [] }];
+    reader.state.byTitle = catalogTitleMap;
+    reader.state.catalogToc = catalogFixture;
+    reader.state.catalogPinnedPresence = null;
+    const catalogPresenceBefore = reader.catalogPinnedPresenceMap();
+    const catalogRootNodes = reader.pinnedCatalogNodes(catalogFixture);
+    const catalogNestedNodes = reader.pinnedCatalogNodes(catalogFixture[0].contents);
+    const catalogPinnedLeaves = reader.pinnedCatalogNodes(catalogFixture[0].contents[0].contents);
+    const catalogPinLookupCountAfterFirstTraversal = catalogPinLookups;
+    const catalogPresenceAfter = reader.catalogPinnedPresenceMap();
+    const catalogCacheVerified = catalogPresenceBefore === catalogPresenceAfter &&
+      catalogPinLookupCountAfterFirstTraversal === emptyCatalogLeaves.length + 1 &&
+      catalogPinLookups === catalogPinLookupCountAfterFirstTraversal &&
+      catalogRootNodes.length === 1 && catalogRootNodes[0].category === "Talmud" &&
+      catalogNestedNodes.length === 1 && catalogNestedNodes[0].category === "Deep fixture branch" &&
+      catalogPinnedLeaves.length === 1 && catalogPinnedLeaves[0].work === catalogPinnedWork &&
+      !reader.catalogHasPinnedWork(catalogFixture[1].contents);
+    reader.state.byTitle = savedCatalogState.byTitle;
+    reader.state.catalogToc = savedCatalogState.catalogToc;
+    reader.state.catalogPinnedPresence = savedCatalogState.catalogPinnedPresence;
     const tailnetHttpOrigin = reader.validateOrigin("http://100.64.1.2");
     const tailnetHttpPortOrigin = reader.validateOrigin("http://100.64.0.10:8080");
     const tailnetDnsHttpOrigin = reader.validateOrigin("http://reader.tailc4051b.ts.net");
@@ -272,7 +306,7 @@ async function run() {
       inviteSessionKeepsSignOut && inviteSettingsKeepSignOut;
 
     const serviceWorkerSource = await fetch("./reader/sw.js").then(response => response.text());
-    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v24-maqaf-compound-pairing";/u.test(serviceWorkerSource) &&
+    const serviceWorkerCacheRevised = /const CACHE = "private-reader-shell-v26-touchable-controls";/u.test(serviceWorkerSource) &&
       /\.\/layout-wasm\/reader_layout_wasm\.wasm/u.test(serviceWorkerSource) &&
       /\.\/icons\/reader-native-512\.png/u.test(serviceWorkerSource) &&
       /key\.startsWith\("private-reader-shell-"\)/u.test(serviceWorkerSource);
@@ -294,6 +328,7 @@ async function run() {
         "private-reader-shell-v22-public-read",
         "private-reader-shell-v23-shabbat-companion",
         "private-reader-shell-v24-maqaf-compound-pairing",
+        "private-reader-shell-v25-library-search-startup",
         "other-app-shell-cache"
       ]),
       delete: name => {
@@ -305,7 +340,7 @@ async function run() {
     let serviceWorkerActivation;
     serviceWorkerActivate({ waitUntil(promise) { serviceWorkerActivation = promise; } });
     await serviceWorkerActivation;
-    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 7 &&
+    const foreignSameOriginCachePreserved = deletedWorkerCaches.length === 9 &&
       deletedWorkerCaches.includes("private-reader-shell-v18-menu-size") &&
       deletedWorkerCaches.includes("private-reader-shell-v19-immersive-reading") &&
       deletedWorkerCaches.includes("private-reader-shell-v20-session-csrf") &&
@@ -313,7 +348,9 @@ async function run() {
       deletedWorkerCaches.includes("private-reader-shell-v21-installable-512-icon") &&
       deletedWorkerCaches.includes("private-reader-shell-v22-public-read") &&
       deletedWorkerCaches.includes("private-reader-shell-v23-shabbat-companion") &&
-      !deletedWorkerCaches.includes("private-reader-shell-v24-maqaf-compound-pairing") &&
+      deletedWorkerCaches.includes("private-reader-shell-v24-maqaf-compound-pairing") &&
+      deletedWorkerCaches.includes("private-reader-shell-v25-library-search-startup") &&
+      !deletedWorkerCaches.includes("private-reader-shell-v26-touchable-controls") &&
       !deletedWorkerCaches.includes("other-app-shell-cache");
     await doc.fonts.ready;
     doc.body.dataset.readerView = "reader";
@@ -329,8 +366,9 @@ async function run() {
     const launcherDefaultStyle = win.getComputedStyle(controlsLauncher);
     const toolbarDefaultStyle = win.getComputedStyle(readerToolbar);
     const passageDefaultStyle = win.getComputedStyle(passageContent);
-    const readingChromeInitiallyHidden = launcherDefaultStyle.opacity === "0" &&
-      launcherDefaultStyle.pointerEvents === "none" &&
+    const launcherInitiallyTouchAccessible = Number.parseFloat(launcherDefaultStyle.opacity) > 0 &&
+      launcherDefaultStyle.pointerEvents === "auto";
+    const readingChromeInitiallyHidden =
       toolbarDefaultStyle.position === "fixed" && toolbarDefaultStyle.opacity === "0" &&
       toolbarDefaultStyle.visibility === "hidden" &&
       win.getComputedStyle(topbar).display === "none" &&
@@ -1037,10 +1075,11 @@ async function run() {
     const landscapeViewport = win.innerWidth > win.innerHeight;
     const landscapeFillsViewport = Number.parseFloat(win.getComputedStyle(doc.getElementById("readerView")).minHeight) >= win.innerHeight - 1 &&
       Number.parseFloat(win.getComputedStyle(passage).minHeight) >= win.innerHeight - 1;
+    const landscapeLauncherStyle = win.getComputedStyle(controlsLauncher);
     const landscapeChromeHidden = win.getComputedStyle(topbar).display === "none" &&
       win.getComputedStyle(passageHeading).display === "none" &&
       win.getComputedStyle(readerToolbar).opacity === "0" &&
-      win.getComputedStyle(controlsLauncher).opacity === "0";
+      Number.parseFloat(landscapeLauncherStyle.opacity) > 0 && landscapeLauncherStyle.pointerEvents === "auto";
     frame.style.width = "480px";
     frame.style.height = "900px";
     win.dispatchEvent(new Event("resize"));
@@ -1052,7 +1091,7 @@ async function run() {
       portraitViewport && portraitFillsViewport;
 
     const result = {
-      ok: readingChromeInitiallyHidden && launcherHadFocus && launcherFocusReveals && launcherExpandedReveals &&
+      ok: readingChromeInitiallyHidden && launcherInitiallyTouchAccessible && launcherHadFocus && launcherFocusReveals && launcherExpandedReveals &&
         readerOriginPolicy && httpSha256FallbackWorks &&
         touchMenuOpens && touchMenuCloses &&
         responsiveReflow && orientationReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
@@ -1086,10 +1125,13 @@ async function run() {
         serviceWorkerCacheRevised && foreignSameOriginCachePreserved && afterPrintClean && oversizedCommentaryContinued && sourceRowsRestored &&
         rangeAnchorMapping && reversedRangeRejected && oversizedRangeRejected && sourceRangeExpansion &&
         rangeFooterMatchesCoveredRow && rangeFooterSkipsUncoveredRow &&
-        screenAlignmentRejected && printAlignmentRejected,
+        screenAlignmentRejected && printAlignmentRejected && catalogCacheVerified,
       reflow: { narrowWidth, wideWidth, narrowLines, wideLines, anchorReference, anchorTopBefore, anchorTopAfter, storedAnchorBeforeResize, scrollBeforeResize, scrollAfterResize, currentAnchor: currentAnchorAfterResize, reflowWaitMs, responsiveReflow, anchorPreserved },
       readingChrome: {
         initiallyHidden: readingChromeInitiallyHidden,
+        launcherInitiallyTouchAccessible,
+        launcherDefaultOpacity: launcherDefaultStyle.opacity,
+        launcherDefaultPointerEvents: launcherDefaultStyle.pointerEvents,
         launcherFocusReveals,
         launcherFocusOpacity,
         launcherFocusPointerEvents,
@@ -1130,6 +1172,7 @@ async function run() {
         orientationReflow
       },
       serviceWorkerCache: { serviceWorkerCacheRevised, foreignSameOriginCachePreserved, deletedWorkerCaches },
+      catalogCache: { catalogCacheVerified, uniquePinnedLookups: catalogPinLookupCountAfterFirstTraversal, lookupCountAfterRepeat: catalogPinLookups },
       commentaryRanges: { rangeAnchorMapping, reversedRangeRejected, oversizedRangeRejected, sourceRangeExpansion, rangeFooterMatchesCoveredRow, rangeFooterSkipsUncoveredRow },
       screenRowsExact,
       screenLinePairsExact,
@@ -1341,7 +1384,7 @@ def main() -> int:
         # its Cargo target cache into this short-lived browser fixture.
         shutil.copytree(PWA, reader_copy, ignore=shutil.ignore_patterns("target"))
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, validateOrigin, sha256, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, matchCommentaryAnchorReferences: matchingCommentaryAnchorReferences, matchCommentarySourceRows: matchingCommentarySourceRows, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, validateOrigin, sha256, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, pinnedCatalogNodes, catalogHasPinnedWork, catalogPinnedPresenceMap, matchCommentaryAnchorReferences: matchingCommentaryAnchorReferences, matchCommentarySourceRows: matchingCommentarySourceRows, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:
@@ -1349,7 +1392,7 @@ def main() -> int:
             thread.start()
             url = f"http://127.0.0.1:{server.server_address[1]}/fixture.html"
             command = [
-                chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                chrome, "--headless=new", "--no-sandbox", "--disable-gpu",
                 "--disable-background-networking", "--disable-default-apps", "--no-first-run", "--no-default-browser-check",
                 f"--user-data-dir={temp / 'chrome-profile'}", "--virtual-time-budget=60000", "--dump-dom", url
             ]
@@ -1380,6 +1423,9 @@ def main() -> int:
                 print(completed.stdout[start:end + 6])
             else:
                 print(completed.stdout[-2500:])
+            if completed.stderr:
+                print("Browser stderr:")
+                print(completed.stderr[-4000:])
             return 1
         start = completed.stdout.find('<pre id="result">')
         end = completed.stdout.find("</pre>", start)

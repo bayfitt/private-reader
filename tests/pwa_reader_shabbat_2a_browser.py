@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Headless Chromium regression for the real pinned Shabbat 2a PWA rows.
 
-Run with:
-    READER_SHABBAT_TEST_BASE_URL=https://<reader-origin> \
+Run with HTTPS or a Tailscale IPv4 HTTP endpoint for pinned API fixtures:
+    READER_SHABBAT_TEST_BASE_URL=http://100.64.0.1:18789 \
+        python3 -B tests/pwa_reader_shabbat_2a_browser.py
+
+Run the real PWA catalog, pinned passage, related links, and commentary requests
+through a same-origin local proxy to the live endpoint:
+    READER_SHABBAT_TEST_PROXY_BASE_URL=http://100.64.0.1:18789 \
         python3 -B tests/pwa_reader_shabbat_2a_browser.py
 
 The three source editions are fetched and digest-checked by the sibling
@@ -16,6 +21,7 @@ from __future__ import annotations
 import argparse
 import html.parser
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -40,6 +46,10 @@ import shabbat_2a_pinned_pair_regression as pinned  # noqa: E402
 APP_HOOK = r"""
 window.__shabbatBrowserFixture = {
   state,
+  defaultPrintSettings: {
+    textSizePt: DEFAULT_PRINT_SETTINGS.textSizePt,
+    trackSizesPt: [...DEFAULT_PRINT_SETTINGS.trackSizesPt]
+  },
   renderPassage,
   printPassage,
   loadLayoutPlanner,
@@ -180,7 +190,7 @@ async function run() {
     let relatedLinkCount = 0;
     let selectableCommentaryCount = 0;
     let commentaryTitle = "";
-    if (source.mode === "snapshot") {
+    if (source.mode === "snapshot" || source.mode === "live_api_proxy") {
       mark("snapshot_catalog_ready");
       while ((!reader.state.catalogReady || !reader.state.byTitle.has("Shabbat")) && Date.now() - started < 45000) await wait(50);
       activePin = reader.state.byTitle.get("Shabbat");
@@ -271,8 +281,30 @@ async function run() {
       JSON.stringify(screenRefs) === JSON.stringify(expectedRefs) && screen.details.every(row => row.row_ok);
     const screenPlan = englishPlanMatchesDom(doc.getElementById("passageContent"), reader.getLastLayoutPlan());
 
+    mark("print_control_check");
+    const printReduceButton = doc.getElementById("printTextSizeSmaller");
+    const defaultPrintTextSizePt = reader.defaultPrintSettings.textSizePt;
+    const defaultPrintTrackSizesPt = [...reader.defaultPrintSettings.trackSizesPt];
+    reader.state.printSettings = {
+      ...reader.state.printSettings,
+      textSizePt: 12,
+      trackSizesPt: [13, 12, 10]
+    };
+    const printControlBefore = [...reader.state.printSettings.trackSizesPt];
+    printReduceButton?.click();
+    const printControlAfter = [...reader.state.printSettings.trackSizesPt];
+    const reduceAllPrintTextWorks = Boolean(printReduceButton &&
+      printReduceButton.getAttribute("aria-label") === "Make all print text smaller" &&
+      reader.state.printSettings.textSizePt === 11 &&
+      printControlAfter.length === 3 && printControlAfter.every((size, index) => size < printControlBefore[index]) &&
+      doc.getElementById("printTextSize").value === "11");
+    const printControlsReady = defaultPrintTextSizePt === 12 &&
+      JSON.stringify(defaultPrintTrackSizesPt) === JSON.stringify([12, 12, 12]) &&
+      reduceAllPrintTextWorks;
+    if (!printControlsReady) throw new Error("print text controls failed their default or reduce-all check");
+
     mark("commentary_setup");
-    if (source.mode !== "snapshot") {
+    if (source.mode === "pinned_api_fixture") {
       const notes = rows.map(row => ({
         anchorRef: row.reference,
         sourceTitle: "Synthetic Commentary",
@@ -285,17 +317,17 @@ async function run() {
     mark("print_settings_setup");
     reader.state.printSettings = {
       scope: "section",
-      paper: "custom",
+      paper: "letter",
       orientation: "portrait",
       customWidth: 200,
       customHeight: 150,
-      margins: { top: 8, bottom: 8, inside: 8, outside: 8 },
+      margins: { top: 12, bottom: 12, inside: 10, outside: 10 },
       binding: "left",
-      gutterMm: 0,
-      textSizePt: 14,
-      trackSizesPt: [16, 12, 9],
+      gutterMm: 6,
+      textSizePt: 12,
+      trackSizesPt: [12, 12, 12],
       columnMask: 7,
-      fontFamily: "serif",
+      fontFamily: "sans",
       pageSizeOverrides: ""
     };
     mark("print_stub_setup");
@@ -374,10 +406,10 @@ async function run() {
       doc.getElementById("printDocument").children.length === 0;
     const result = {
       ok: pinnedTextDigestsVerified && allExpectedPairsValid && screenRowsExact && screenPlan.matches &&
-        printRowsExact && commentaryNoteCount > 0 && printFootersAtBottom && commentaryAnchorsMatchPageRows &&
+        printControlsReady && printRowsExact && commentaryNoteCount > 0 && printFootersAtBottom && commentaryAnchorsMatchPageRows &&
         commentaryNotesOnlyInFooter && printDocumentClean,
       section: "Shabbat 2a",
-      mode: source.mode === "snapshot" ? "v25_snapshot" : "pinned_https_fixture",
+      mode: source.mode === "live_api_proxy" ? "live_api_proxy" : source.mode === "snapshot" ? "v26_snapshot" : "pinned_api_fixture",
       pinned_text_digests_verified: pinnedTextDigestsVerified,
       row_count: expectedRefs.length,
       row_refs: expectedRefs,
@@ -391,6 +423,11 @@ async function run() {
         english_scale_valid: screen.details.every(row => row.english_scale_valid),
         english_scale_matches_wasm_plan: screenPlan.matches,
         english_compression_observed: screenPlan.compressed
+      },
+      print_controls: {
+        default_text_size_pt: defaultPrintTextSizePt,
+        default_track_sizes_pt: defaultPrintTrackSizesPt,
+        reduce_all_button_works: reduceAllPrintTextWorks
       },
       print: {
         print_calls: printCalls,
@@ -424,7 +461,7 @@ async function run() {
       },
       related_link_count: relatedLinkCount,
       selectable_commentary_count: selectableCommentaryCount,
-      synthetic_commentary: source.mode !== "snapshot",
+      synthetic_commentary: source.mode === "pinned_api_fixture",
       passage_text_emitted: false,
       pdf_created: false
     };
@@ -588,19 +625,41 @@ def main() -> int:
     args = parser.parse_args()
     snapshot_dir = os.environ.get("READER_SHABBAT_TEST_SNAPSHOT_DIR", "").strip()
     snapshot_mode = bool(snapshot_dir)
+    proxy_base_url = os.environ.get("READER_SHABBAT_TEST_PROXY_BASE_URL", "").strip().rstrip("/")
+    live_proxy_mode = bool(proxy_base_url)
+    if snapshot_mode and live_proxy_mode:
+        print(json.dumps({"ok": False, "stage": "snapshot_and_live_proxy_are_mutually_exclusive", "passage_text_emitted": False, "pdf_created": False}))
+        return 2
     base_url = os.environ.get("READER_SHABBAT_TEST_BASE_URL", "").strip()
     parsed = urlsplit(base_url) if base_url else None
-    if not snapshot_mode and (parsed is None or parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password):
-        print(json.dumps({"ok": False, "stage": "https_origin_required", "passage_text_emitted": False, "pdf_created": False}))
+    tailnet_http = False
+    if parsed and parsed.scheme == "http" and parsed.hostname:
+        try:
+            tailnet_http = ipaddress.IPv4Address(parsed.hostname) in ipaddress.IPv4Network("100.64.0.0/10")
+        except ipaddress.AddressValueError:
+            tailnet_http = False
+    if live_proxy_mode:
+        proxy_parsed = urlsplit(proxy_base_url)
+        proxy_tailnet_http = False
+        if proxy_parsed.scheme == "http" and proxy_parsed.hostname:
+            try:
+                proxy_tailnet_http = ipaddress.IPv4Address(proxy_parsed.hostname) in ipaddress.IPv4Network("100.64.0.0/10")
+            except ipaddress.AddressValueError:
+                proxy_tailnet_http = False
+        if (proxy_parsed.scheme != "https" and not proxy_tailnet_http) or not proxy_parsed.netloc or proxy_parsed.username or proxy_parsed.password or proxy_parsed.path not in ("", "/") or proxy_parsed.query or proxy_parsed.fragment:
+            print(json.dumps({"ok": False, "stage": "https_or_tailnet_http_proxy_origin_required", "passage_text_emitted": False, "pdf_created": False}))
+            return 2
+    elif not snapshot_mode and (parsed is None or (parsed.scheme != "https" and not tailnet_http) or not parsed.netloc or parsed.username or parsed.password):
+        print(json.dumps({"ok": False, "stage": "https_or_tailnet_http_origin_required", "passage_text_emitted": False, "pdf_created": False}))
         return 2
     try:
         chrome = find_chrome(args.chrome)
-        rows = [] if snapshot_mode else pinned_rows(base_url)
+        rows = [] if snapshot_mode or live_proxy_mode else pinned_rows(base_url)
     except Exception:
         print(json.dumps({"ok": False, "stage": "pinned_source_or_chrome_unavailable", "passage_text_emitted": False, "pdf_created": False}))
         return 2
 
-    fixture = {"mode": "snapshot"} if snapshot_mode else {"pinned_text_digests_verified": True, "rows": rows}
+    fixture = {"mode": "live_api_proxy" if live_proxy_mode else "snapshot"} if snapshot_mode or live_proxy_mode else {"pinned_text_digests_verified": True, "rows": rows}
     data = json.dumps(fixture, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     app_js = (PWA / "app.js").read_text(encoding="utf-8") + "\n" + APP_HOOK
     adapter_process: subprocess.Popen[str] | None = None
@@ -611,6 +670,8 @@ def main() -> int:
         except Exception:
             print(json.dumps({"ok": False, "stage": "snapshot_adapter_unavailable", "passage_text_emitted": False, "pdf_created": False}))
             return 2
+    elif live_proxy_mode:
+        adapter_url = proxy_base_url
 
     completed: subprocess.CompletedProcess[str] | None = None
     try:
@@ -631,7 +692,7 @@ def main() -> int:
                     if body:
                         self.wfile.write(body)
 
-                def proxy_snapshot(self) -> None:
+                def proxy_api(self) -> None:
                     try:
                         request = urllib.request.Request(f"{adapter_url}{self.path}", headers={"Accept": self.headers.get("Accept", "*/*")})
                         with urllib.request.urlopen(request, timeout=60) as response:
@@ -655,8 +716,8 @@ def main() -> int:
                         self.reply(data, "application/json; charset=utf-8")
                     elif path == "/reader/app.js":
                         self.reply(app_js.encode("utf-8"), "text/javascript; charset=utf-8")
-                    elif snapshot_mode and (path.startswith("/api/") or path.startswith("/reader-data/") or path == "/library-data.js" or path.startswith("/static/")):
-                        self.proxy_snapshot()
+                    elif (snapshot_mode or live_proxy_mode) and (path.startswith("/api/") or path.startswith("/reader-data/") or path == "/library-data.js" or path.startswith("/static/")):
+                        self.proxy_api()
                     else:
                         super().do_GET()
 
@@ -694,7 +755,8 @@ def main() -> int:
         stop_snapshot_adapter(adapter_process)
 
     if completed is None or completed.returncode != 0:
-        print(json.dumps({"ok": False, "stage": "headless_chromium_failed", "mode": "v25_snapshot" if snapshot_mode else "pinned_https_fixture", "passage_text_emitted": False, "pdf_created": False}))
+        mode = "live_api_proxy" if live_proxy_mode else "v26_snapshot" if snapshot_mode else "pinned_api_fixture"
+        print(json.dumps({"ok": False, "stage": "headless_chromium_failed", "mode": mode, "passage_text_emitted": False, "pdf_created": False}))
         return 1
     parsed_dom = ResultParser()
     parsed_dom.feed(completed.stdout)

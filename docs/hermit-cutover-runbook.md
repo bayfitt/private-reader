@@ -322,6 +322,24 @@ real Android system print preview has not been repeated against this candidate.
 The live default tailnet route still serves the earlier v21 shell. The backup
 and restore gate remains open, so keep the live route unchanged.
 
+## 2026-12-31 WSL Android print-preview canary
+
+The current PWA shell and a staged English-edition Shabbat 2a section were
+opened in the dedicated Android API 36 emulator through a loopback-only WSL
+HTTP canary. With the normal 18 pt print default, the PWA stopped at its
+page-fit safety gate. Reducing the canary's print size to 12 pt allowed the
+Android print dialog to render three pages. The PWA's one-to-one Hebrew and
+transliteration print check passed for that section, and screen controls were
+not present in the print pages. The preview was canceled without saving a PDF.
+
+This was a WSL-served PWA and staged-section canary; its remaining APIs still
+proxied to the live Debian service. The WSL listener was bound to loopback and
+was not reachable by the phone or other tailnet clients. The live
+`/api/related/Shabbat_2a` response contained no commentary links, so this
+preview did not verify page-bottom commentary. The 12 pt value was a local
+emulator setting; the tracked PWA default remains 18 pt. No production route
+or service changed.
+
 ## Private change record
 
 Keep this record in the operator's private change ticket. Do not put
@@ -441,3 +459,64 @@ backup and restore references, accepted state changes, and any incident in the
 private change record. Keep the previous deployment and verified backup until
 the approved retention window ends. A guest restart or successful shell
 response alone does not complete production acceptance.
+
+## 2026-12-31 live HTTP and recovery follow-up
+
+A read-only check of the live Tailscale HTTP route returned `204` for the
+no-cookie public session check and `200` for `/reader/`, the service worker,
+library bootstrap, and pinned-library data. This confirms that anonymous
+Reader access is active on the current route. The source limiter remains
+90 read requests in a burst with a 90-per-minute refill; server PDF requests
+have a burst of 2 and refill one per 15 seconds, while also consuming the read
+bucket. No load test was run during this follow-up.
+
+The live service-worker cache label is `private-reader-shell-v21-installable-512-icon`.
+The tracked shell is v24 and its app, CSS, and service-worker hashes differ
+from the live route. `/api/related/Shabbat_2a` currently returns no related
+items. The verified v25 print snapshot remains undeployed, so live commentary
+footers and the current shell's print behavior are not established by the
+candidate snapshot tests.
+
+The current working PWA source now defaults to 12 pt and provides an `A−`
+button that reduces all three print tracks together. The browser fixture passed
+against the v25 snapshot with Letter portrait, all three columns, seven
+verified Shabbat 2a rows, and real commentary: it produced three measured
+print pages, put both selected notes in page-bottom footers, and measured
+zero-pixel footer deltas with no overflow. Hebrew/transliteration pairing and
+English fit passed. The fixture stubs `window.print()` and creates no PDF.
+These source and browser results do not deploy the shell or prove Android
+system print-preview behavior.
+
+The WSL emulator endpoint remains unavailable: Windows reports Debian WSL as
+running, but direct SSH does not complete its banner handshake and WSL command
+execution times out. The Android preview check therefore remains open.
+
+The latest local Restic run saved partial snapshots but exited with status 3
+after it could not read an SSHFS-backed source. The backup
+chain stopped at that local backup step, before its verification and cloud
+stages. Do not refresh the live shell or snapshot until the backup scope and
+consistent Reader-state restore path are resolved.
+
+## 2026-12-31 direct WSL live-commentary follow-up
+
+The tailnet-only WSL canary's live Reader API now returns pinned commentary
+links and serves exact-version commentary text. The updated browser harness
+proxies the live API through a same-origin local test server and passed its
+Shabbat 2a checks for seven pinned rows, exact Hebrew/transliteration pairing,
+English layout, two real commentary notes, and page-bottom footer placement
+across three measured pages. It stubs `window.print()` and creates no PDF.
+
+An Android-shell probe reached the WSL URL, but Chrome retained its recorded
+ANR, so v26 rendering and Android system print preview remain unverified. This
+check was against the WSL shell bridge and a read-only Debian snapshot helper;
+it did not attach the v26 snapshot to a Hermit guest or change the production
+route. The live commentary result supersedes earlier zero-link observations
+from an older API snapshot, but it does not close the backup, restore,
+single-writer, rollback, persistence, or real-print gates.
+
+The separate responsive print/reflow fixture also passes on the current v26
+PWA source, including anchor preservation, paired rows, hidden print controls,
+and synthetic footer continuation. It stubs `window.print()` and creates no
+PDF. A second attached Android emulator lacks the Android `activity` and
+`package` services, while the first retains the Chrome ANR; Android rendering
+and real system print preview therefore remain unverified.

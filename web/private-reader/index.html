@@ -228,10 +228,13 @@
               <label class="setting-field" for="printBinding"><span>Binding</span><select id="printBinding"><option value="left">Left-bound</option><option value="right">Right-bound</option></select></label>
               <label class="setting-field" for="printGutter"><span>Spine gutter · mm</span><input id="printGutter" type="number" min="0" max="254" step="0.5" inputmode="decimal"></label>
             </div>
-            <label class="setting-field" for="printTextSize">
-              <span>Default print text size · pt</span>
-              <input id="printTextSize" type="number" min="8" max="48" step="1" inputmode="decimal">
-            </label>
+            <div class="print-size-control">
+              <label class="setting-field" for="printTextSize">
+                <span>Default print text size · pt</span>
+                <input id="printTextSize" type="number" min="8" max="48" step="1" inputmode="decimal">
+              </label>
+              <button class="secondary-button" id="printTextSizeSmaller" type="button" aria-label="Make all print text smaller" title="Reduce every print text size by one point">A−</button>
+            </div>
             <p class="field-hint">Scales the Hebrew, transliteration, and English print sizes together. Set each track size below for a finer adjustment.</p>
             <fieldset class="print-column-options">
               <legend>Print columns</legend>

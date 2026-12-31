@@ -118,8 +118,8 @@ const DEFAULT_PRINT_SETTINGS = {
   margins: { top: 12, bottom: 12, inside: 10, outside: 10 },
   binding: "left",
   gutterMm: 6,
-  textSizePt: 18,
-  trackSizesPt: [18, 18, 18],
+  textSizePt: 12,
+  trackSizesPt: [12, 12, 12],
   columnMask: 7,
   fontFamily: "sans",
   pageSizeOverrides: ""
@@ -130,6 +130,7 @@ const state = {
   pins: null,
   byTitle: new Map(),
   catalogToc: null,
+  catalogPinnedPresence: null,
   catalogTrail: [],
   catalogReady: false,
   apiOrigin: location.origin,
@@ -904,6 +905,28 @@ function persistPrintSettings() {
   syncPrintControls();
 }
 
+function setPrintTextSize(value) {
+  const next = Math.round(value * 10) / 10;
+  const previous = state.printSettings.textSizePt;
+  if (!Number.isFinite(next) || next < 8 || next > 48 || !Number.isFinite(previous) || previous <= 0) return false;
+  const ratio = next / previous;
+  state.printSettings.trackSizesPt = state.printSettings.trackSizesPt
+    .map(size => Math.round(clamp(size * ratio, 8, 48) * 10) / 10);
+  state.printSettings.textSizePt = next;
+  persistPrintSettings();
+  return true;
+}
+
+function reduceAllPrintText() {
+  const previous = state.printSettings.textSizePt;
+  const next = Math.max(8, Math.round((previous - 1) * 10) / 10);
+  if (next >= previous) {
+    showToast("Print text is already at the smallest size.");
+    return;
+  }
+  setPrintTextSize(next);
+}
+
 function sortedPrintPresetNames() {
   return Object.keys(state.printPresets).sort((left, right) => left.localeCompare(right, undefined, { sensitivity: "base" }));
 }
@@ -1445,6 +1468,7 @@ async function fetchCatalog() {
   if (!Array.isArray(catalog.toc)) throw new ReaderError("The verified library catalog has no table of contents.");
   state.catalogReady = true;
   state.catalogToc = catalog.toc;
+  state.catalogPinnedPresence = null;
   state.catalogTrail = [];
   return catalog;
 }
@@ -1488,6 +1512,7 @@ function showInvitation(message = "Use an invitation to open your library.") {
   state.pins = null;
   state.byTitle.clear();
   state.catalogToc = null;
+  state.catalogPinnedPresence = null;
   state.catalogTrail = [];
   state.activeWork = null;
   state.activeSectionIndex = -1;
@@ -1747,12 +1772,11 @@ function renderLibrary() {
   const path = ["All books", ...state.catalogTrail.map(item => item.category)].join(" / ");
   el("libraryPath").childNodes[0].nodeValue = `${path} · `;
   el("workCount").textContent = `${count} catalog works`;
-  const works = [...state.byTitle.values()].filter(work => {
-    if (!query) return true;
-    const searchable = `${work.title} ${work.heTitle || ""} ${(work.categories || []).join(" ")}`.toLocaleLowerCase();
-    return searchable.includes(query);
-  }).sort((left, right) => left.title.localeCompare(right.title));
   if (query) {
+    const works = [...state.byTitle.values()].filter(work => {
+      const searchable = `${work.title} ${work.heTitle || ""} ${(work.categories || []).join(" ")}`.toLocaleLowerCase();
+      return searchable.includes(query);
+    }).sort((left, right) => left.title.localeCompare(right.title));
     const group = document.createElement("ul");
     group.className = "book-list";
     for (const work of works.slice(0, 300)) group.append(makeWorkButton(work));
@@ -1793,12 +1817,12 @@ function renderLibrary() {
 
 function pinnedCatalogNodes(nodes) {
   if (!Array.isArray(nodes)) return [];
+  const presence = catalogPinnedPresenceMap();
   const output = [];
   for (const node of nodes) {
     if (!node || typeof node !== "object") continue;
     if (Array.isArray(node.contents)) {
-      const contents = pinnedCatalogNodes(node.contents);
-      if (contents.length) output.push({
+      if (presence.get(node.contents) === true) output.push({
         kind: "category",
         category: typeof node.category === "string" ? node.category : "Other works",
         heCategory: typeof node.heCategory === "string" ? node.heCategory : "",
@@ -1810,6 +1834,34 @@ function pinnedCatalogNodes(nodes) {
     if (work) output.push({ kind: "work", work });
   }
   return output;
+}
+
+function catalogHasPinnedWork(nodes) {
+  if (!Array.isArray(nodes)) return false;
+  return catalogPinnedPresenceMap().get(nodes) === true;
+}
+
+function catalogPinnedPresenceMap() {
+  const cached = state.catalogPinnedPresence;
+  if (cached?.catalog === state.catalogToc && cached.byTitle === state.byTitle) return cached.presence;
+  const presence = new WeakMap();
+  const visit = nodes => {
+    if (!Array.isArray(nodes)) return false;
+    let hasPinnedWork = false;
+    for (const node of nodes) {
+      if (!node || typeof node !== "object") continue;
+      const nodeHasPinnedWork = Array.isArray(node.contents)
+        ? visit(node.contents)
+        : state.byTitle.has(node.title);
+      presence.set(node, nodeHasPinnedWork);
+      if (nodeHasPinnedWork) hasPinnedWork = true;
+    }
+    presence.set(nodes, hasPinnedWork);
+    return hasPinnedWork;
+  };
+  visit(state.catalogToc || []);
+  state.catalogPinnedPresence = { catalog: state.catalogToc, byTitle: state.byTitle, presence };
+  return presence;
 }
 
 function makeCategoryButton(category) {
@@ -5021,15 +5073,14 @@ function bindEvents() {
         return;
       }
       if (key === "textSizePt") {
-        const previous = state.printSettings.textSizePt;
-        const ratio = value / previous;
-        state.printSettings.trackSizesPt = state.printSettings.trackSizesPt
-          .map(size => Math.round(clamp(size * ratio, 8, 48) * 10) / 10);
+        setPrintTextSize(value);
+        return;
       }
       state.printSettings[key] = value;
       persistPrintSettings();
     });
   }
+  el("printTextSizeSmaller").addEventListener("click", reduceAllPrintText);
   for (const side of ["top", "bottom", "inside", "outside"]) {
     const id = `printMargin${side[0].toUpperCase()}${side.slice(1)}`;
     el(id).addEventListener("change", () => {
