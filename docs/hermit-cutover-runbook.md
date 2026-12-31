@@ -520,3 +520,25 @@ and synthetic footer continuation. It stubs `window.print()` and creates no
 PDF. A second attached Android emulator lacks the Android `activity` and
 `package` services, while the first retains the Chrome ANR; Android rendering
 and real system print preview therefore remain unverified.
+
+## 2026-12-31 direct-endpoint recovery and live-route recheck
+
+A later check found the current production Tailscale Serve route still
+serving the v21 PWA shell. Its no-cookie session returned 204, but
+`/api/related/Shabbat_2a` returned an empty set. The production route was not
+changed.
+
+The direct WSL HTTP canary continued to serve its shell, but its upstream API
+forward had stopped; API requests returned 599 until the loopback-only SSH
+forward was restored. After recovery, the session route returned 204 and the
+related route returned 81 links. The live-API browser fixture passed again
+with seven pinned rows and two real commentary notes in page-bottom footers
+across three measured pages. It stubs `window.print()` and creates no PDF.
+
+This recovery exposed an availability gap: the WSL canary service is
+transient and its Debian-to-WSL API forward is currently a manually started
+process. The direct route remains a test canary, not a durable production
+deployment. The current 12 pt print controls and all-track `A−` control are
+on the public branch at source commit `073bb371`; real Android print preview,
+durable service recovery, the production snapshot's commentary coverage,
+and the backup/restore and rollback gates remain open.
