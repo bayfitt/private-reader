@@ -42,13 +42,15 @@ assets, database, or generated snapshot.
     unset PRIVATE_READER_ASSETS_ROOT PRIVATE_READER_WEB_ROOT
 
 When only the browser shell changes, preserve the existing pinned library data
-with the shell-only refresh mode. It writes a new candidate and never
-overwrites its input:
+with the Turso-free shell refresh command. It replaces only the 17 allowlisted
+PWA shell objects, verifies the source and resulting snapshot, writes a new
+candidate, and never overwrites its input:
 
-    export PRIVATE_READER_WEB_ROOT="$PWD/web/private-reader"
-    cargo run --locked --manifest-path reader-hermit-pilot/reader-snapshot/exporter/Cargo.toml -- --refresh-pwa-shell-snapshot /path/to/current/snapshot /path/to/new/shell-candidate
-    unset PRIVATE_READER_WEB_ROOT
+    cargo run --locked --manifest-path reader-hermit-pilot/Cargo.toml -p reader-snapshot --features builder --bin reader-snapshot-shell-refresh -- /path/to/current/snapshot /path/to/new/shell-candidate "$PWD/web/private-reader"
     sha256sum /path/to/new/shell-candidate/manifest.bin
+
+This command uses the existing snapshot builder and `gzip`; it does not build
+the database exporter or connect to Turso.
 
 Make every candidate non-writable before mounting it in the guest, or use a
 read-only mount. Keep the prior guest, snapshot, and manifest digest together
