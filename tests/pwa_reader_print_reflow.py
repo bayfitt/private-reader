@@ -169,6 +169,29 @@ async function run() {
     const reader = app();
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
+    const tailnetHttpOrigin = reader.validateOrigin("http://100.64.1.2");
+    const tailnetHttpPortOrigin = reader.validateOrigin("http://100.64.0.10:8080");
+    const tailnetDnsHttpOrigin = reader.validateOrigin("http://reader.tailc4051b.ts.net");
+    const tailnetDnsHttpPortOrigin = reader.validateOrigin("http://reader.tailc4051b.ts.net:8080");
+    const loopbackHttpOrigin = reader.validateOrigin("http://127.0.0.1:8080");
+    const httpsOrigin = reader.validateOrigin("https://reader.example.test");
+    let publicLanHttpRejected = false;
+    let publicDnsHttpRejected = false;
+    let malformedTailnetDnsHttpRejected = false;
+    try { reader.validateOrigin("http://192.168.4.10"); } catch { publicLanHttpRejected = true; }
+    try { reader.validateOrigin("http://reader.example.test"); } catch { publicDnsHttpRejected = true; }
+    try { reader.validateOrigin("http://reader.ts.net"); } catch { malformedTailnetDnsHttpRejected = true; }
+    const readerOriginPolicy = tailnetHttpOrigin === "http://100.64.1.2" &&
+      tailnetHttpPortOrigin === "http://100.64.0.10:8080" &&
+      tailnetDnsHttpOrigin === "http://reader.tailc4051b.ts.net" &&
+      tailnetDnsHttpPortOrigin === "http://reader.tailc4051b.ts.net:8080" &&
+      loopbackHttpOrigin === "http://127.0.0.1:8080" &&
+      httpsOrigin === "https://reader.example.test" &&
+      publicLanHttpRejected && publicDnsHttpRejected && malformedTailnetDnsHttpRejected;
+    const sha256Empty = await reader.sha256(new win.TextEncoder().encode(""), null);
+    const sha256Abc = await reader.sha256(new win.TextEncoder().encode("abc"), null);
+    const httpSha256FallbackWorks = sha256Empty === "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
+      sha256Abc === "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     await wait(150);
     const rangeAnchorReferences = reader.matchCommentaryAnchorReferences(
       "Fixture Work 1:2-3", new Set([rows[1].reference, rows[2].reference]));
@@ -1023,6 +1046,7 @@ async function run() {
 
     const result = {
       ok: readingChromeInitiallyHidden && launcherHadFocus && launcherFocusReveals && launcherExpandedReveals &&
+        readerOriginPolicy && httpSha256FallbackWorks &&
         touchMenuOpens && touchMenuCloses &&
         responsiveReflow && orientationReflow && anchorPreserved && screenRowsExact && englishCompressionApplied && printGood &&
         missingPlanFailsClosed && malformedWasmFailsClosed && sharedPlanToDomExact && sharedRequestMapping && englishOverflowContinuationRenders &&
@@ -1072,6 +1096,19 @@ async function run() {
         passagePaddingLeft: passageDefaultStyle.paddingLeft,
         passagePaddingRight: passageDefaultStyle.paddingRight
       },
+      readerOriginPolicy: {
+        tailnetHttpOrigin,
+        tailnetHttpPortOrigin,
+        tailnetDnsHttpOrigin,
+        tailnetDnsHttpPortOrigin,
+        loopbackHttpOrigin,
+        httpsOrigin,
+        publicLanHttpRejected,
+        publicDnsHttpRejected,
+        malformedTailnetDnsHttpRejected
+      },
+      httpSha256FallbackWorks,
+      sha256FallbackVectors: { empty: sha256Empty, abc: sha256Abc },
       sessionCsrf: { invite403RemainsRetryable, logout403DoesNotSignOutLocally },
       publicSessionControls: {
         publicReadOnlyHidesSignOut, publicSettingsHideSignOut,
@@ -1297,7 +1334,7 @@ def main() -> int:
         # its Cargo target cache into this short-lived browser fixture.
         shutil.copytree(PWA, reader_copy, ignore=shutil.ignore_patterns("target"))
         app_path = reader_copy / "app.js"
-        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, matchCommentaryAnchorReferences: matchingCommentaryAnchorReferences, matchCommentarySourceRows: matchingCommentarySourceRows, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
+        app_path.write_text(app_path.read_text(encoding="utf-8") + "\nwindow.__fixtureApi = { state, readDisplaySettings, applyReaderSettings, renderPassage, printPassage, reflowPassageForViewport, redeemInvitation, signOutBrowser, browserSessionIsActive, syncSessionControls, openSettings, validateOrigin, sha256, getReflowAnchor: () => readerReflowAnchor, setPrintCommentaryLoader: loader => { loadPrintCommentary = loader; }, normalizePrintSettings, printDimensions, validatePrintLayout, syncPrintControls, layoutRequestForFixture: layoutRequest, loadLayoutPlanner, loadTransliterator, transliterateVerse, sourceWordParts, hasValidWordPair, instantiateLayoutPlannerForFixture: instantiateLayoutPlanner, alignCompanionRows, textRequestPath, renderPrintCommentaryFooter, matchCommentaryAnchorReferences: matchingCommentaryAnchorReferences, matchCommentarySourceRows: matchingCommentarySourceRows, getLastLayoutPlan: () => lastPassageLayoutPlan, getLastLayoutRequest: () => lastPassageLayoutRequest };\n", encoding="utf-8")
         (temp / "fixture.html").write_text(FIXTURE, encoding="utf-8")
         handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(temp), **kwargs)
         with ReusableServer(("127.0.0.1", 0), handler) as server:

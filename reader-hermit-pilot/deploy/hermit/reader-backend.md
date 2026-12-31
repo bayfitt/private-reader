@@ -69,13 +69,15 @@ certificate-checked HTTPS, shell and service-worker hashes, anonymous denial on
 data and print routes, and same-origin browser requests. For `--public-reader`,
 verify anonymous reads from the snapshot allowlist, no invitation screen,
 HTTP 404 for off-allowlist paths, HTTP 429 at the documented limits, accepted
-same-origin print requests, and rejected cross-origin print requests. Browser
-session exchange and logout still require an HTTPS Origin and
-X-Private-Reader-Request: same-origin. When present, Sec-Fetch-Site must equal
-same-origin. Logout additionally requires an application/json body containing
-an empty object. The backend does not emit CORS allow headers. Verify these
-headers through the actual HTTPS proxy; a source-level test alone does not
-establish proxy behavior.
+same-origin print requests, and rejected cross-origin print requests. Public
+print requests may use HTTPS, loopback HTTP, or HTTP from a Tailscale IPv4
+address in `100.64.0.0/10` or a valid `*.ts.net` hostname; remote HTTP requires
+an exact matching Origin and Host. Browser session exchange and logout still
+require an HTTPS Origin and X-Private-Reader-Request: same-origin. When
+present, Sec-Fetch-Site must equal same-origin. Logout additionally requires
+an application/json body containing an empty object. The backend does not emit
+CORS allow headers. Verify these headers through the actual gateway; a
+source-level test alone does not establish proxy behavior.
 
 The guest defaults to the session cookie name `private_reader_session`. When
 testing two backend versions on different HTTPS ports of the same hostname,

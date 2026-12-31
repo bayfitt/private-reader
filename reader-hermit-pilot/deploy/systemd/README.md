@@ -26,10 +26,12 @@ concurrent HTTP requests and one PDF render at a time. Restarting the guest
 resets these in-memory limits; clients behind the same NAT share a quota.
 
 Public PDF requests require same-origin browser provenance. HTTPS origins are
-accepted for the tailnet PWA. HTTP origins are accepted only for `localhost`,
-`127.0.0.1`, and `[::1]`, matching the PWA's loopback-only HTTP allowance for
-local and emulator testing. Non-loopback HTTP origins are rejected, and the
-invitation exchange remains HTTPS-only.
+accepted for the tailnet PWA. HTTP origins are accepted for `localhost`,
+`127.0.0.1`, and `[::1]` during local testing, and for Tailscale IPv4
+addresses in `100.64.0.0/10` or valid `*.ts.net` names when the Origin and
+Host authorities match exactly. Other remote HTTP origins are rejected. The
+same-origin marker and Fetch Metadata check remain required, and invitation
+exchange stays HTTPS-only.
 
 Per-client limits depend on the trusted HTTPS proxy identity. Public mode is
 accepted only with static IPv4 TAP networking. The Uhyve runner passes the
@@ -46,6 +48,12 @@ rate-limit key. On 2026-12-30, `tailscale serve status` showed the default
 HTTPS Reader route and the `:29443` route both proxying directly to the pilot
 socket. Recheck the Serve map after any route change and keep the default route
 direct. See [Tailscale Serve's forwarded-header implementation](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go#L1133-L1145).
+
+A tailnet-only HTTP route may be added beside HTTPS with Tailscale Serve. The
+PWA accepts HTTP only from Tailscale IPv4 addresses or valid `*.ts.net` names;
+the backend print guard requires the same exact Origin and Host. Remote HTTP
+can read and browser-print but cannot install the service worker or work
+offline. The systemd templates do not create or manage either Serve route.
 
 ## Unit roles
 

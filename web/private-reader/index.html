@@ -474,8 +474,8 @@
         <details class="advanced-settings">
           <summary>Connection help for support</summary>
           <label class="field-label" for="serverOrigin">Reader service address</label>
-          <input class="text-field" id="serverOrigin" type="url" inputmode="url" spellcheck="false" placeholder="https://reader.example.com">
-          <p class="field-hint">The app normally connects to the secure address you opened. Only change this if support gave you a different Reader service address.</p>
+          <input class="text-field" id="serverOrigin" type="url" inputmode="url" spellcheck="false" placeholder="https://reader.example.com or http://100.64.1.2">
+          <p class="field-hint">Use HTTPS, localhost for local testing, or an HTTP Tailscale IPv4 or *.ts.net address. Remote HTTP works in the browser but does not support offline installation.</p>
           <div class="settings-actions">
             <button class="secondary-button" id="checkServerButton" type="button">Check connection</button>
             <button class="primary-button compact" id="saveServerButton" type="button">Save address</button>

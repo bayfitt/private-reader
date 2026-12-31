@@ -677,10 +677,12 @@ fn has_same_origin_browser_provenance(request: &Request) -> bool {
             .is_none_or(|site| site == "same-origin")
 }
 
-/// Public print requests may also come from the PWA's loopback-only HTTP
-/// development/test origin. Browsers treat localhost as a secure context, and
-/// the PWA deliberately accepts plain HTTP only for these loopback hosts.
-/// Keep invitation exchange and other state-changing routes HTTPS-only.
+/// Public print requests may come from loopback HTTP used by local tests or
+/// from an HTTP Tailscale address. Remote HTTP is restricted to an exact Host
+/// match for either an address in Tailscale's 100.64.0.0/10 range or a
+/// Tailscale *.ts.net name. The same-origin marker and Fetch Metadata check
+/// still reject cross-origin browser requests. Keep invitation exchange and
+/// other state-changing routes HTTPS-only.
 fn has_public_print_provenance(request: &Request) -> bool {
     let valid_origin = request.origin.as_deref().is_some_and(is_https_origin)
         || request
@@ -688,7 +690,8 @@ fn has_public_print_provenance(request: &Request) -> bool {
             .as_deref()
             .zip(request.host.as_deref())
             .is_some_and(|(origin, host)| {
-                is_loopback_http_origin(origin) && loopback_http_origin_matches_host(origin, host)
+                (is_loopback_http_origin(origin) && loopback_http_origin_matches_host(origin, host))
+                    || tailnet_http_origin_matches_host(origin, host)
             });
     valid_origin
         && request.same_origin_marker.as_deref() == Some(SAME_ORIGIN_VALUE)
@@ -760,6 +763,83 @@ fn is_loopback_http_origin(value: &str) -> bool {
         .strip_prefix("http://")
         .and_then(normalized_loopback_authority)
         .is_some()
+}
+
+fn tailnet_http_origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(origin_authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    match (
+        normalized_tailnet_http_authority(origin_authority),
+        normalized_tailnet_http_authority(host),
+    ) {
+        (Some(origin), Some(host)) => origin == host,
+        _ => false,
+    }
+}
+
+fn normalized_tailnet_http_authority(authority: &str) -> Option<(String, u16)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || authority.contains(['/', '\\', '?', '#', '@'])
+    {
+        return None;
+    }
+
+    let (host, raw_port) = match authority.split_once(':') {
+        Some((host, port)) if !port.contains(':') => (host, Some(port)),
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    let normalized_host = if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+        let octets = address.octets();
+        if octets[0] != 100 || !(64..=127).contains(&octets[1]) {
+            return None;
+        }
+        address.to_string()
+    } else if is_tailscale_dns_hostname(host) {
+        host.to_ascii_lowercase()
+    } else {
+        return None;
+    };
+    let port = if let Some(raw_port) = raw_port {
+        if raw_port.is_empty() || !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let port = raw_port.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        port
+    } else {
+        80
+    };
+    Some((normalized_host, port))
+}
+
+fn is_tailscale_dns_hostname(hostname: &str) -> bool {
+    if !hostname.is_ascii() || hostname.len() > 253 {
+        return false;
+    }
+    let labels: Vec<_> = hostname.split('.').collect();
+    if labels.len() < 4
+        || !labels[labels.len() - 2].eq_ignore_ascii_case("ts")
+        || !labels[labels.len() - 1].eq_ignore_ascii_case("net")
+    {
+        return false;
+    }
+    labels.iter().all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    })
 }
 
 fn is_https_origin(value: &str) -> bool {
@@ -1077,9 +1157,8 @@ mod tests {
         has_public_print_provenance, has_same_origin_browser_provenance, is_empty_json_object,
         is_json_content_type, is_private_path, parse_startup_args, read_request, session_cookie,
         session_status, session_status_code, session_status_code_with_mode, trusted_client_ip,
-        valid_cookie_name,
-        valid_hex, valid_session_token, RegistryAccess, Request, RequestRateLimiter,
-        StartupOptions, PRINT_ROUTE,
+        valid_cookie_name, valid_hex, valid_session_token, RegistryAccess, Request,
+        RequestRateLimiter, StartupOptions, PRINT_ROUTE,
     };
     use crate::state;
     use std::{
@@ -1537,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn public_print_provenance_accepts_loopback_http_but_not_remote_http() {
+    fn public_print_provenance_accepts_loopback_and_tailnet_http_only_for_matching_host() {
         for (origin, host) in [
             ("https://reader.example.test", "reader.example.test"),
             ("http://localhost", "localhost"),
@@ -1545,6 +1624,21 @@ mod tests {
             ("http://127.0.0.1:8080", "127.0.0.1:8080"),
             ("http://[::1]:8080", "[::1]:8080"),
             ("http://LOCALHOST:80", "localhost"),
+            ("http://100.64.1.2", "100.64.1.2"),
+            ("http://100.64.1.2:8080", "100.64.1.2:8080"),
+            ("http://100.64.0.1:80", "100.64.0.1"),
+            (
+                "http://reader.tailc4051b.ts.net",
+                "reader.tailc4051b.ts.net",
+            ),
+            (
+                "http://reader.tailc4051b.ts.net:8080",
+                "reader.tailc4051b.ts.net:8080",
+            ),
+            (
+                "http://READER.TAILC4051B.TS.NET:80",
+                "reader.tailc4051b.ts.net",
+            ),
         ] {
             let mut request =
                 request_with_provenance(Some(origin), Some("same-origin"), Some("same-origin"));
@@ -1554,12 +1648,31 @@ mod tests {
 
         for (origin, host) in [
             ("http://reader.example.test", "reader.example.test"),
+            ("http://reader.ts.net", "reader.ts.net"),
+            ("http://ts.net", "ts.net"),
+            ("http://bad-.tailc4051b.ts.net", "bad-.tailc4051b.ts.net"),
+            (
+                "http://reader..tailc4051b.ts.net",
+                "reader..tailc4051b.ts.net",
+            ),
             ("http://127.0.0.2", "127.0.0.2"),
             ("http://localhost.example.test", "localhost.example.test"),
             ("http://localhost:99999", "localhost:99999"),
             ("http://localhost/path", "localhost"),
             ("http://localhost:8080", "localhost:8081"),
             ("http://localhost", "127.0.0.1"),
+            ("http://192.168.4.10", "192.168.4.10"),
+            ("http://100.63.255.255", "100.63.255.255"),
+            ("http://100.128.0.1", "100.128.0.1"),
+            ("http://100.64.1.2", "100.64.1.2:8080"),
+            ("http://100.64.1.2:0", "100.64.1.2:0"),
+            ("http://100.64.1.2:99999", "100.64.1.2:99999"),
+            ("http://100.64.1.2/path", "100.64.1.2"),
+            (
+                "http://reader.tailc4051b.ts.net:8080",
+                "reader.tailc4051b.ts.net:8081",
+            ),
+            ("http://reader.tailc4051b.ts.net", "other.tailc4051b.ts.net"),
         ] {
             let mut request =
                 request_with_provenance(Some(origin), Some("same-origin"), Some("same-origin"));
@@ -1574,11 +1687,15 @@ mod tests {
         );
         assert!(!has_same_origin_browser_provenance(&loopback));
 
-        let mut missing_marker = request_with_provenance(
-            Some("http://localhost:8080"),
-            None,
+        let tailnet_http = request_with_provenance(
+            Some("http://100.64.1.2"),
+            Some("same-origin"),
             Some("same-origin"),
         );
+        assert!(!has_same_origin_browser_provenance(&tailnet_http));
+
+        let mut missing_marker =
+            request_with_provenance(Some("http://localhost:8080"), None, Some("same-origin"));
         missing_marker.host = Some("localhost:8080".to_owned());
         assert!(!has_public_print_provenance(&missing_marker));
 

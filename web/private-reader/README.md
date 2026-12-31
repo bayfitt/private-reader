@@ -1,14 +1,14 @@
 # Private Reader PWA
 
-This browser reader is a cross-platform companion to the Android Private Reader. It uses the same pinned catalog, per-work metadata, and exact-edition text API. The PWA shell is installable and caches only its own static files. Passage text is fetched on demand and is not written to browser storage.
+This browser reader is a cross-platform companion to the Android Private Reader. It uses the same pinned catalog, per-work metadata, and exact-edition text API. Over HTTPS the PWA shell can be installed and caches only its own static files. Passage text is fetched on demand and is not written to browser storage.
 
-The web manifest declares 192×192 and 512×512 PNGs derived from the Android launcher artwork, and the service worker precaches both. The PWA regression checks the declared dimensions and cached icon paths; a real Android home-screen install still needs device verification.
+The web manifest declares 192×192 and 512×512 PNGs derived from the Android launcher artwork, and the service worker precaches both. Remote HTTP over Tailscale supports reading and browser printing but cannot install the service worker or work offline. The PWA uses a local SHA-256 implementation when the browser withholds Web Crypto from an insecure HTTP origin. The PWA regression checks the declared dimensions and cached icon paths; a real Android home-screen install still needs device verification.
 
 The original PWA code is dual-licensed under MIT OR Apache-2.0. The licenses in this directory apply only to that code; the Android project keeps its existing license. The embedded CIE colour-matching data is separately licensed under CC BY-SA 4.0 and attributed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). The private pin manifest and work metadata remain deployment data and are not part of this directory.
 
 ## Required routes
 
-Serve this directory at `/reader/` over HTTPS and expose these routes on the PWA origin:
+Serve this directory at `/reader/` over HTTPS, or on a tailnet-only Tailscale Serve HTTP route, and expose these routes on the PWA origin:
 
 - `/reader-data/private-reader-config.json` — deployment-generated JSON with `schema: 1` and `library_pins_sha256`.
 - `/reader-data/library-pins.json` — the matching Private Reader pin manifest.
@@ -17,7 +17,7 @@ Serve this directory at `/reader/` over HTTPS and expose these routes on the PWA
 - `/api/related/<reference>` — commentary link metadata for a section; the route does not include linked text.
 - `/api/v3/texts/<reference>` — exact edition text, with no fill from another edition.
 
-The browser verifies the private config format, pin-file digest, catalog digest, metadata digest, and exact text tree digest. It rejects redirects and oversized or mismatched responses. Keep the pin manifest and metadata behind the Reader service.
+The browser verifies the private config format, pin-file digest, catalog digest, metadata digest, and exact text tree digest. It rejects redirects and oversized or mismatched responses. HTTP origins are accepted only for loopback, Tailscale IPv4 addresses in `100.64.0.0/10`, or valid `*.ts.net` hostnames. Keep the pin manifest and metadata behind the Reader service.
 
 ## Android appearance
 
@@ -89,4 +89,10 @@ The repository includes a Hermit backend guide and a cutover runbook. A build or
 
 ## Local preview
 
-Run a static server from this directory, then open its localhost URL. The browser can install the shell on localhost, but reading requires the private routes above. A synthetic end-to-end preview can be run from the Debian task workspace without using private library content.
+Run a static server from this directory, then open its localhost URL. The
+browser can install the shell on localhost, but reading requires the Reader
+routes above. Remote HTTP is accepted only for a Tailscale IPv4 service address
+in `100.64.0.0/10` or a valid `*.ts.net` host; browsers can read and print from that route but will not
+install the service worker or cache the shell offline. A synthetic
+end-to-end preview can be run from the Debian task workspace without using
+private library content.
